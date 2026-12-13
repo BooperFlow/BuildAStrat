@@ -44,6 +44,14 @@ impl Client {
             }
         }
     }
+    /// Дождаться сообщения лобби (подключение принято).
+    fn lobby(&mut self) {
+        loop {
+            if let ServerMsg::Lobby { .. } = self.next() {
+                return;
+            }
+        }
+    }
     fn rejected(&mut self) -> String {
         loop {
             match self.next() {
@@ -66,6 +74,7 @@ fn fog_filtering_and_reconnect() {
     let srv = start(cfg(0)).unwrap();
     let port = srv.port;
     let mut a = Client::join(port, "Аня", None);
+    a.lobby();
     let mut b = Client::join(port, "Боря", None);
     let (pa, _) = a.welcome();
     let (pb, tok_b) = b.welcome();
@@ -114,7 +123,9 @@ fn continue_from_save_by_name() {
     let port = srv.port;
     // Боря заходит первым (он хост), Аня — вторая
     let mut b = Client::join(port, "Боря", None);
+    b.lobby();
     let mut a = Client::join(port, "аня", None);
+    a.lobby();
     // посторонний не может занять место в сохранённой партии
     let mut x = Client::join(port, "Чужак", None);
     assert!(x.rejected().contains("сохранённой"));

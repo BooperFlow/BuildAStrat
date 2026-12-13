@@ -187,13 +187,13 @@ impl Server {
             self.publish(vec![GameEvent::PlayerReturned { player: pid8 }]);
             return;
         }
-        if self.alive() >= self.cfg.max_humans {
-            send(&mut writer, &ServerMsg::Rejected("Свободных мест нет".into()));
-            return;
-        }
         let seats = self.seats();
         if !seats.is_empty() && !seats.iter().any(|s| same_name(&s, &name)) && self.alive() > 0 {
             send(&mut writer, &ServerMsg::Rejected(format!("Это продолжение сохранённой игры. Войдите под именем: {}", seats.join(", "))));
+            return;
+        }
+        if self.alive() >= self.cfg.max_humans {
+            send(&mut writer, &ServerMsg::Rejected("Свободных мест нет".into()));
             return;
         }
         if self.conns.iter().any(|c| c.alive && same_name(&c.name, &name)) {
