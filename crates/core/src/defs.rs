@@ -11,10 +11,17 @@ pub enum Terrain {
     Hills,
     Desert,
     Mountains,
+    /// Мелководье: моря у берега, озёра.
     Water,
+    /// Глубокий океан — только для крупных кораблей.
+    Ocean,
 }
 
 impl Terrain {
+    pub fn is_water(self) -> bool {
+        matches!(self, Terrain::Water | Terrain::Ocean)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Terrain::Plains => "Равнина",
@@ -22,7 +29,8 @@ impl Terrain {
             Terrain::Hills => "Холмы",
             Terrain::Desert => "Пустыня",
             Terrain::Mountains => "Горы",
-            Terrain::Water => "Вода",
+            Terrain::Water => "Мелководье",
+            Terrain::Ocean => "Океан",
         }
     }
 
@@ -31,12 +39,12 @@ impl Terrain {
         match self {
             Terrain::Plains | Terrain::Desert => Some(2),
             Terrain::Forest | Terrain::Hills => Some(4),
-            Terrain::Mountains | Terrain::Water => None,
+            Terrain::Mountains | Terrain::Water | Terrain::Ocean => None,
         }
     }
 
     pub fn buildable(self) -> bool {
-        !matches!(self, Terrain::Mountains | Terrain::Water)
+        !matches!(self, Terrain::Mountains | Terrain::Water | Terrain::Ocean)
     }
 
     pub fn defense_bonus(self) -> i32 {
@@ -44,6 +52,91 @@ impl Terrain {
             Terrain::Forest | Terrain::Hills => 2,
             _ => 0,
         }
+    }
+}
+
+/// Полезные ископаемые в клетке (нефть — отдельно, `Tile::oil`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Deposit {
+    Iron,
+    Coal,
+    Uranium,
+}
+
+impl Deposit {
+    pub fn name(self) -> &'static str {
+        match self {
+            Deposit::Iron => "Железная руда",
+            Deposit::Coal => "Уголь",
+            Deposit::Uranium => "Уран",
+        }
+    }
+
+    pub fn material(self) -> Material {
+        match self {
+            Deposit::Iron => Material::Ore,
+            Deposit::Coal => Material::Coal,
+            Deposit::Uranium => Material::Uranium,
+        }
+    }
+}
+
+/// Сырьё и продукция на национальном складе (как в Hearts of Iron:
+/// из сырья делается сталь, из стали — снаряжение и корабли).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Material {
+    Ore,
+    Coal,
+    Uranium,
+    Steel,
+    Equipment,
+}
+
+impl Material {
+    pub const ALL: [Material; 5] = [Material::Ore, Material::Coal, Material::Uranium, Material::Steel, Material::Equipment];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Material::Ore => "Руда",
+            Material::Coal => "Уголь",
+            Material::Uranium => "Уран",
+            Material::Steel => "Сталь",
+            Material::Equipment => "Снаряжение",
+        }
+    }
+}
+
+/// Склад материалов игрока.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Stock {
+    pub ore: i64,
+    pub coal: i64,
+    pub uranium: i64,
+    pub steel: i64,
+    pub equipment: i64,
+}
+
+impl Stock {
+    pub fn get(&self, m: Material) -> i64 {
+        match m {
+            Material::Ore => self.ore,
+            Material::Coal => self.coal,
+            Material::Uranium => self.uranium,
+            Material::Steel => self.steel,
+            Material::Equipment => self.equipment,
+        }
+    }
+
+    pub fn add(&mut self, m: Material, v: i64) {
+        let f = match m {
+            Material::Ore => &mut self.ore,
+            Material::Coal => &mut self.coal,
+            Material::Uranium => &mut self.uranium,
+            Material::Steel => &mut self.steel,
+            Material::Equipment => &mut self.equipment,
+        };
+        *f = (*f + v).max(0);
     }
 }
 
@@ -122,6 +215,11 @@ pub enum BuildingKind {
     NuclearPlant,
     MissileSilo,
     HydroPlant,
+    Mine,
+    SteelMill,
+    MilitaryFactory,
+    Shipyard,
+    Port,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +227,10 @@ pub enum Requirement {
     None,
     NearWater,
     OnOil,
+    /// На клетке с залежью (рудник).
+    OnDeposit,
+    /// На побережье: рядом море или океан.
+    Coastal,
 }
 
 #[derive(Debug)]
@@ -163,6 +265,10 @@ pub struct BuildingDef {
     pub workers: i64,
     /// Сколько жителей вмещает (жильё и города).
     pub housing: i64,
+    /// Стоимость постройки в стали.
+    pub steel: i64,
+    /// Переработка материалов за ход: (материал, −расход / +выпуск).
+    pub io: &'static [(Material, i64)],
 }
 
 const BASE: BuildingDef = BuildingDef {
@@ -187,6 +293,8 @@ const BASE: BuildingDef = BuildingDef {
     tech: Some(Tech::Electrification),
     workers: 0,
     housing: 0,
+    steel: 5,
+    io: &[],
 };
 
 const CITY_HALL: BuildingDef = BuildingDef {
@@ -200,6 +308,8 @@ const CITY_HALL: BuildingDef = BuildingDef {
     priority: 0,
     tech: None,
     housing: 6,
+    steel: 0,
+    workers: 2,
     ..BASE
 };
 const TOWN: BuildingDef = BuildingDef {
@@ -213,6 +323,8 @@ const TOWN: BuildingDef = BuildingDef {
     priority: 0,
     tech: None,
     housing: 4,
+    steel: 0,
+    workers: 1,
     ..BASE
 };
 const SUPPLY_DEPOT: BuildingDef = BuildingDef {
@@ -223,6 +335,7 @@ const SUPPLY_DEPOT: BuildingDef = BuildingDef {
     defense: 3,
     priority: 4,
     workers: 1,
+    steel: 5,
     ..BASE
 };
 const RESEARCH_LAB: BuildingDef = BuildingDef {
@@ -233,11 +346,12 @@ const RESEARCH_LAB: BuildingDef = BuildingDef {
     science: 4,
     priority: 5,
     workers: 2,
+    steel: 10,
     ..BASE
 };
 const NUCLEAR_PLANT: BuildingDef = BuildingDef {
     name: "АЭС",
-    desc: "Атомная электростанция: очень много энергии без топлива, нужна вода.",
+    desc: "Атомная электростанция: очень много энергии; нужны вода и 1 уран за ход.",
     cost: 200,
     hp: 25,
     water_in: 2,
@@ -245,6 +359,70 @@ const NUCLEAR_PLANT: BuildingDef = BuildingDef {
     priority: 3,
     tech: Some(Tech::NuclearPower),
     workers: 3,
+    steel: 40,
+    io: &[(Material::Uranium, -1)],
+    ..BASE
+};
+const MINE: BuildingDef = BuildingDef {
+    name: "Рудник",
+    desc: "Добывает то, что лежит в клетке: железную руду, уголь или уран (3 за ход на склад).",
+    cost: 50,
+    power_in: 1,
+    workers: 2,
+    req: Requirement::OnDeposit,
+    priority: 2,
+    steel: 0,
+    ..BASE
+};
+const STEEL_MILL: BuildingDef = BuildingDef {
+    name: "Сталелитейный завод",
+    desc: "Руда и уголь → сталь. Сталь нужна для зданий и кораблей.",
+    cost: 80,
+    hp: 18,
+    power_in: 3,
+    workers: 3,
+    priority: 3,
+    steel: 10,
+    io: &[(Material::Ore, -2), (Material::Coal, -1), (Material::Steel, 3)],
+    ..BASE
+};
+const MILITARY_FACTORY: BuildingDef = BuildingDef {
+    name: "Военный завод",
+    desc: "Сталь → снаряжение. Снаряжение нужно для сухопутных войск.",
+    cost: 90,
+    hp: 18,
+    power_in: 2,
+    workers: 3,
+    priority: 4,
+    steel: 15,
+    io: &[(Material::Steel, -2), (Material::Equipment, 3)],
+    ..BASE
+};
+const SHIPYARD: BuildingDef = BuildingDef {
+    name: "Верфь",
+    desc: "Строит корабли на соседней воде. Только на побережье.",
+    cost: 110,
+    hp: 22,
+    defense: 3,
+    power_in: 2,
+    workers: 3,
+    req: Requirement::Coastal,
+    priority: 4,
+    steel: 25,
+    tech: Some(Tech::Shipbuilding),
+    ..BASE
+};
+const PORT: BuildingDef = BuildingDef {
+    name: "Порт",
+    desc: "Торговля и рыболовство (+доход); рядом ремонтируются корабли. Только на побережье.",
+    cost: 70,
+    hp: 18,
+    money: 6,
+    workers: 2,
+    req: Requirement::Coastal,
+    priority: 5,
+    steel: 10,
+    tech: Some(Tech::Shipbuilding),
     ..BASE
 };
 const HYDRO_PLANT: BuildingDef = BuildingDef {
@@ -256,6 +434,7 @@ const HYDRO_PLANT: BuildingDef = BuildingDef {
     req: Requirement::NearWater,
     priority: 1,
     workers: 1,
+    steel: 15,
     ..BASE
 };
 const MISSILE_SILO: BuildingDef = BuildingDef {
@@ -268,6 +447,7 @@ const MISSILE_SILO: BuildingDef = BuildingDef {
     priority: 4,
     tech: Some(Tech::NuclearWeapons),
     workers: 2,
+    steel: 40,
     ..BASE
 };
 const HOUSING: BuildingDef = BuildingDef {
@@ -291,6 +471,7 @@ const OFFICE: BuildingDef = BuildingDef {
     priority: 6,
     tech: Some(Tech::Services),
     workers: 3,
+    steel: 15,
     ..BASE
 };
 const POWER_PLANT: BuildingDef = BuildingDef {
@@ -302,6 +483,7 @@ const POWER_PLANT: BuildingDef = BuildingDef {
     power_out: 12,
     priority: 3,
     workers: 2,
+    steel: 15,
     ..BASE
 };
 const SOLAR: BuildingDef = BuildingDef {
@@ -311,6 +493,8 @@ const SOLAR: BuildingDef = BuildingDef {
     power_out: 3,
     priority: 1,
     tech: Some(Tech::Photovoltaics),
+    steel: 10,
+    workers: 1,
     ..BASE
 };
 const WATER_PUMP: BuildingDef = BuildingDef {
@@ -323,6 +507,7 @@ const WATER_PUMP: BuildingDef = BuildingDef {
     priority: 2,
     tech: Some(Tech::WaterSupply),
     workers: 1,
+    steel: 8,
     ..BASE
 };
 const OIL_WELL: BuildingDef = BuildingDef {
@@ -335,6 +520,7 @@ const OIL_WELL: BuildingDef = BuildingDef {
     priority: 2,
     tech: Some(Tech::OilDrilling),
     workers: 1,
+    steel: 10,
     ..BASE
 };
 const REFINERY: BuildingDef = BuildingDef {
@@ -349,6 +535,7 @@ const REFINERY: BuildingDef = BuildingDef {
     priority: 3,
     tech: Some(Tech::Refining),
     workers: 3,
+    steel: 20,
     ..BASE
 };
 const MILITARY_BASE: BuildingDef = BuildingDef {
@@ -361,16 +548,22 @@ const MILITARY_BASE: BuildingDef = BuildingDef {
     priority: 4,
     tech: Some(Tech::MilitaryScience),
     workers: 2,
+    steel: 15,
     ..BASE
 };
 
 impl BuildingKind {
     /// Что продаётся в магазине.
-    pub const SHOP: [BuildingKind; 13] = [
+    pub const SHOP: [BuildingKind; 18] = [
         BuildingKind::Housing,
         BuildingKind::ResearchLab,
         BuildingKind::SupplyDepot,
         BuildingKind::HydroPlant,
+        BuildingKind::Mine,
+        BuildingKind::SteelMill,
+        BuildingKind::MilitaryFactory,
+        BuildingKind::Shipyard,
+        BuildingKind::Port,
         BuildingKind::Office,
         BuildingKind::SolarPlant,
         BuildingKind::PowerPlant,
@@ -399,6 +592,11 @@ impl BuildingKind {
             BuildingKind::NuclearPlant => &NUCLEAR_PLANT,
             BuildingKind::MissileSilo => &MISSILE_SILO,
             BuildingKind::HydroPlant => &HYDRO_PLANT,
+            BuildingKind::Mine => &MINE,
+            BuildingKind::SteelMill => &STEEL_MILL,
+            BuildingKind::MilitaryFactory => &MILITARY_FACTORY,
+            BuildingKind::Shipyard => &SHIPYARD,
+            BuildingKind::Port => &PORT,
         }
     }
 
@@ -415,6 +613,11 @@ pub enum UnitKind {
     Tank,
     Artillery,
     Settlers,
+    PatrolBoat,
+    Transport,
+    Destroyer,
+    Submarine,
+    Cruiser,
 }
 
 #[derive(Debug)]
@@ -438,7 +641,41 @@ pub struct UnitDef {
     /// Радиус обзора (туман войны).
     pub sight: i32,
     pub tech: Option<Tech>,
+    /// Корабль (ходит по воде).
+    pub naval: bool,
+    /// Может выходить в открытый океан.
+    pub deep: bool,
+    /// Стоимость в снаряжении (сухопутные) и стали (корабли).
+    pub equipment: i64,
+    pub steel: i64,
+    /// Сколько сухопутных юнитов перевозит.
+    pub capacity: usize,
+    /// Скрытный: враг видит только вплотную.
+    pub stealth: bool,
 }
+
+const LAND: UnitDef = UnitDef {
+    name: "",
+    desc: "",
+    cost: 0,
+    hp: 10,
+    atk: 0,
+    def: 0,
+    range: 1,
+    moves: 4,
+    uses_fuel: false,
+    upkeep: 1,
+    needs_base: false,
+    recruits: 1,
+    sight: 2,
+    tech: None,
+    naval: false,
+    deep: false,
+    equipment: 0,
+    steel: 0,
+    capacity: 0,
+    stealth: false,
+};
 
 const INFANTRY: UnitDef = UnitDef {
     name: "Пехота",
@@ -455,6 +692,12 @@ const INFANTRY: UnitDef = UnitDef {
     sight: 2,
     tech: None,
     recruits: 1,
+    naval: false,
+    deep: false,
+    equipment: 2,
+    steel: 0,
+    capacity: 0,
+    stealth: false,
 };
 const APC: UnitDef = UnitDef {
     name: "БТР",
@@ -471,6 +714,12 @@ const APC: UnitDef = UnitDef {
     sight: 3,
     tech: Some(Tech::Motorization),
     recruits: 1,
+    naval: false,
+    deep: false,
+    equipment: 4,
+    steel: 0,
+    capacity: 0,
+    stealth: false,
 };
 const TANK: UnitDef = UnitDef {
     name: "Танк",
@@ -487,6 +736,12 @@ const TANK: UnitDef = UnitDef {
     sight: 2,
     tech: Some(Tech::Armor),
     recruits: 1,
+    naval: false,
+    deep: false,
+    equipment: 8,
+    steel: 0,
+    capacity: 0,
+    stealth: false,
 };
 const ARTILLERY: UnitDef = UnitDef {
     name: "Артиллерия",
@@ -503,6 +758,12 @@ const ARTILLERY: UnitDef = UnitDef {
     sight: 3,
     tech: Some(Tech::MilitaryScience),
     recruits: 1,
+    naval: false,
+    deep: false,
+    equipment: 5,
+    steel: 0,
+    capacity: 0,
+    stealth: false,
 };
 
 const SETTLERS: UnitDef = UnitDef {
@@ -520,10 +781,120 @@ const SETTLERS: UnitDef = UnitDef {
     sight: 2,
     tech: Some(Tech::Urbanization),
     recruits: 2,
+    naval: false,
+    deep: false,
+    equipment: 1,
+    steel: 0,
+    capacity: 0,
+    stealth: false,
+};
+
+const PATROL_BOAT: UnitDef = UnitDef {
+    name: "Катер",
+    desc: "Быстрый прибрежный катер. Только мелководье.",
+    cost: 40,
+    hp: 10,
+    atk: 4,
+    def: 3,
+    moves: 8,
+    uses_fuel: true,
+    recruits: 1,
+    tech: Some(Tech::Shipbuilding),
+    naval: true,
+    steel: 10,
+    needs_base: true,
+    ..LAND
+};
+const TRANSPORT: UnitDef = UnitDef {
+    name: "Десантный корабль",
+    desc: "Перевозит 2 сухопутных юнита (посадка и высадка — с соседней клетки). Только мелководье.",
+    cost: 50,
+    hp: 12,
+    def: 2,
+    range: 0,
+    moves: 6,
+    uses_fuel: true,
+    recruits: 1,
+    tech: Some(Tech::Shipbuilding),
+    naval: true,
+    steel: 15,
+    capacity: 2,
+    needs_base: true,
+    ..LAND
+};
+const DESTROYER: UnitDef = UnitDef {
+    name: "Эсминец",
+    desc: "Основной боевой корабль: бьёт на 2 клетки, ходит по океану.",
+    cost: 90,
+    hp: 18,
+    atk: 7,
+    def: 5,
+    range: 2,
+    moves: 8,
+    uses_fuel: true,
+    upkeep: 2,
+    recruits: 2,
+    sight: 3,
+    tech: Some(Tech::NavalWarfare),
+    naval: true,
+    deep: true,
+    steel: 25,
+    needs_base: true,
+    ..LAND
+};
+const SUBMARINE: UnitDef = UnitDef {
+    name: "Подлодка",
+    desc: "Скрытная: враг видит её только вплотную. Сильный удар, слабая защита.",
+    cost: 90,
+    hp: 12,
+    atk: 9,
+    def: 3,
+    moves: 6,
+    uses_fuel: true,
+    upkeep: 2,
+    recruits: 2,
+    tech: Some(Tech::NavalWarfare),
+    naval: true,
+    deep: true,
+    steel: 25,
+    stealth: true,
+    needs_base: true,
+    ..LAND
+};
+const CRUISER: UnitDef = UnitDef {
+    name: "Крейсер",
+    desc: "Тяжёлый корабль: обстрел берега на 3 клетки.",
+    cost: 160,
+    hp: 30,
+    atk: 10,
+    def: 8,
+    range: 3,
+    moves: 6,
+    uses_fuel: true,
+    upkeep: 3,
+    recruits: 3,
+    sight: 3,
+    tech: Some(Tech::HeavyNavy),
+    naval: true,
+    deep: true,
+    steel: 45,
+    needs_base: true,
+    ..LAND
 };
 
 impl UnitKind {
-    pub const SHOP: [UnitKind; 5] = [UnitKind::Infantry, UnitKind::Apc, UnitKind::Tank, UnitKind::Artillery, UnitKind::Settlers];
+    pub const SHOP: [UnitKind; 10] = [
+        UnitKind::Infantry,
+        UnitKind::Apc,
+        UnitKind::Tank,
+        UnitKind::Artillery,
+        UnitKind::Settlers,
+        UnitKind::PatrolBoat,
+        UnitKind::Transport,
+        UnitKind::Destroyer,
+        UnitKind::Submarine,
+        UnitKind::Cruiser,
+    ];
 
     pub fn def(self) -> &'static UnitDef {
         match self {
@@ -532,6 +903,11 @@ impl UnitKind {
             UnitKind::Tank => &TANK,
             UnitKind::Artillery => &ARTILLERY,
             UnitKind::Settlers => &SETTLERS,
+            UnitKind::PatrolBoat => &PATROL_BOAT,
+            UnitKind::Transport => &TRANSPORT,
+            UnitKind::Destroyer => &DESTROYER,
+            UnitKind::Submarine => &SUBMARINE,
+            UnitKind::Cruiser => &CRUISER,
         }
     }
 }

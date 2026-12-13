@@ -40,6 +40,16 @@ pub enum Command {
     LaunchNuke { target: Hex, force: bool },
     /// Отменить свой последний приказ в очереди хода.
     UndoOrder,
+    /// Присоединить ничейную клетку к своей территории.
+    ClaimTile { hex: Hex },
+    /// Отказаться от своей клетки.
+    ReleaseTile { hex: Hex },
+    /// Захватить чужую клетку юнитом, который стоит в ней с прошлого хода.
+    Capture { unit: u32 },
+    /// Посадить юнит на свой транспорт по соседству.
+    Embark { unit: u32, transport: u32 },
+    /// Высадить юнит с транспорта на соседнюю сушу.
+    Disembark { unit: u32, hex: Hex, slot: u8 },
 }
 
 impl Command {
@@ -61,6 +71,11 @@ impl Command {
             Command::BuyNuke => "сборка ракеты".into(),
             Command::LaunchNuke { .. } => "ядерный удар".into(),
             Command::UndoOrder => "отмена приказа".into(),
+            Command::ClaimTile { .. } => "присоединение клетки".into(),
+            Command::ReleaseTile { .. } => "отказ от клетки".into(),
+            Command::Capture { .. } => "захват клетки".into(),
+            Command::Embark { .. } => "посадка на корабль".into(),
+            Command::Disembark { .. } => "высадка".into(),
         }
     }
 }
@@ -101,6 +116,7 @@ pub enum GameEvent {
     NukeLaunched { player: u8, target: Hex },
     /// Приказ не выполнен: конфликт с более ранним приказом другого игрока.
     OrderCancelled { player: u8, what: String, reason: String },
+    TileCaptured { by: u8, from: u8, hex: Hex, buildings: usize },
 }
 
 impl GameEvent {
@@ -140,6 +156,13 @@ impl GameEvent {
             GameEvent::NukeBuilt { player } => format!("{} собрал ядерную ракету", name(player)),
             GameEvent::NukeLaunched { player, .. } => format!("☢ {} нанёс ядерный удар!", name(player)),
             GameEvent::OrderCancelled { what, reason, .. } => format!("Приказ отменён ({what}): {reason}"),
+            GameEvent::TileCaptured { by, from, buildings, .. } => {
+                if *buildings > 0 {
+                    format!("{} захватил клетку у {} вместе с постройками ({})", name(by), name(from), buildings)
+                } else {
+                    format!("{} захватил клетку у {}", name(by), name(from))
+                }
+            }
         }
     }
 }

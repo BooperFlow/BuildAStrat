@@ -42,10 +42,14 @@ impl App {
         let z = self.view.zoom;
         let s = HEX * z;
         let (sw, sh) = (screen_width(), screen_height());
+        // на глобусе карта рисуется копиями слева и справа
+        let copies: &[f32] = if self.wrap_w > 0.0 { &[-1.0, 0.0, 1.0] } else { &[0.0] };
         let visible: Vec<(usize, Hex, Vec2)> = (0..st.map.tiles.len())
-            .filter_map(|i| {
+            .flat_map(|i| copies.iter().map(move |k| (i, *k)))
+            .filter_map(|(i, k)| {
                 let h = st.map.hex_at(i);
-                let c = self.view.w2s(hex_center(h));
+                let shift = (self.view.pos.x / self.wrap_w.max(1.0)).round() * self.wrap_w;
+                let c = self.view.w2s(hex_center(h) + vec2(k * self.wrap_w + shift, 0.0));
                 (c.x > -s * 1.5 && c.y > -s * 1.5 && c.x < sw + s * 1.5 && c.y < sh + s * 1.5).then_some((i, h, c))
             })
             .collect();
@@ -76,6 +80,28 @@ impl App {
                         decor(t.terrain, c + slot_centroid(k) * s, s * 0.2, k);
                     }
                 }
+            }
+        }
+        // реки: от центра клетки к соседним рекам и к воде
+        for &(i, h, c) in &known {
+            if !st.map.tiles[i].river {
+                continue;
+            }
+            let mut any = false;
+            for k in 0..6 {
+                let n = h.neighbor(k);
+                if st.map.get(n).is_some_and(|t| t.river || t.terrain.is_water()) {
+                    any = true;
+                    let e = c + (hex_center(n) - hex_center(h)) * z * 0.5;
+                    let mid = (c + e) * 0.5 + vec2(-(e - c).y, (e - c).x) * 0.12;
+                    line(c, mid, (6.0 * z).max(2.0), Color::from_rgba(40, 100, 170, 255));
+                    line(mid, e, (6.0 * z).max(2.0), Color::from_rgba(40, 100, 170, 255));
+                    line(c, mid, (3.0 * z).max(1.0), Color::from_rgba(90, 150, 215, 255));
+                    line(mid, e, (3.0 * z).max(1.0), Color::from_rgba(90, 150, 215, 255));
+                }
+            }
+            if !any {
+                draw_circle(c.x, c.y, 5.0 * z, Color::from_rgba(60, 120, 190, 255));
             }
         }
         // 3. Сетка: тонкие спицы слотов и контур гекса.
@@ -121,7 +147,7 @@ impl App {
                     let nb = h.neighbor(k);
                     if st.map.get(nb).is_some_and(|n| n.has(kind)) && st.map.index(nb).is_some_and(|j| fog[j] > 0) {
                         any = true;
-                        let nc = self.view.w2s(hex_center(h.neighbor(k))) + lane(kind) * s;
+                        let nc = c + (hex_center(h.neighbor(k)) - hex_center(h)) * z + lane(kind) * s;
                         infra_segment(kind, lc, (lc + nc) * 0.5, z);
                     }
                 }
@@ -133,6 +159,12 @@ impl App {
             if st.map.tiles[i].oil {
                 res_icon(Res::Crude, c + vec2(0.0, 0.42) * s, s * 0.11);
             }
+            if let Some(d) = st.map.tiles[i].deposit {
+                if detail {
+                    draw_circle(c.x, c.y - 0.42 * s, s * 0.13, Color::new(0.95, 0.92, 0.85, 0.85));
+                }
+                deposit_icon(d, c + vec2(0.0, -0.42) * s, s * 0.11);
+            }
         }
         // 7. Подсветка: досягаемость выбранного юнита, цели атаки.
         if let (Selection::Unit(uid), Some((_, _, reach))) = (self.selection, &self.reach) {
@@ -140,7 +172,7 @@ impl App {
                 let mine = viewer == Some(u.owner);
                 if mine && u.moves > 0 {
                     for h in reach.keys() {
-                        let c = self.view.w2s(hex_center(*h));
+                        let c = self.hex_screen(*h);
                         if *h != u.hex {
                             fill_hex(c, s, Color::new(0.55, 0.85, 1.0, 0.22));
                         }
@@ -156,7 +188,7 @@ impl App {
                     for h in u.hex.range(u.kind.def().range) {
                         for k in 0..6 {
                             if st.check_attack(u.owner, uid, h, k, false).is_ok() {
-                                let c = self.view.w2s(hex_center(h));
+                                let c = self.hex_screen(h);
                                 tri(c, s, k, Color::new(1.0, 0.15, 0.1, 0.30));
                                 tri_outline(c, s, k, 2.5, BAD);
                             }
@@ -262,16 +294,16 @@ impl App {
             _ => vec![],
         };
         for (h, k) in sel_slots {
-            tri_outline(self.view.w2s(hex_center(h)), s, k, 3.0, GILT);
+            tri_outline(self.hex_screen(h), s, k, 3.0, GILT);
         }
         if let Selection::Tile(h) = self.selection {
-            let c = self.view.w2s(hex_center(h));
+            let c = self.hex_screen(h);
             for k in 0..6 {
                 line(c + corner(k) * s, c + corner(k + 1) * s, 3.0, GILT);
             }
         }
         if let Some((h, k)) = self.hover {
-            let c = self.view.w2s(hex_center(h));
+            let c = self.hex_screen(h);
             let v = viewer.unwrap_or(0);
             match self.tool {
                 Some(Tool::Infra(kind)) => {
@@ -293,9 +325,21 @@ impl App {
                     let ok = !matches!(st.check_launch(v, h, true), Err(_));
                     let col = if ok { Color::new(1.0, 0.25, 0.1, 0.35) } else { Color::new(0.5, 0.5, 0.5, 0.3) };
                     for x in h.range(1) {
-                        fill_hex(self.view.w2s(hex_center(x)), s, col);
+                        fill_hex(self.hex_screen(x), s, col);
                     }
                     trefoil(c, s * 0.3, Color::new(0.95, 0.85, 0.1, 0.95), Color::new(0.1, 0.1, 0.1, 0.95));
+                }
+                Some(Tool::Claim) => {
+                    let ok = st.check_claim(v, h).is_ok();
+                    fill_hex(c, s, if ok { alpha(rgb(st.players[v as usize].color), 0.4) } else { Color::new(1.0, 0.2, 0.2, 0.2) });
+                }
+                Some(Tool::Release) => {
+                    let ok = st.check_release(v, h).is_ok();
+                    fill_hex(c, s, if ok { Color::new(1.0, 0.6, 0.1, 0.3) } else { Color::new(1.0, 0.2, 0.2, 0.2) });
+                }
+                Some(Tool::Disembark(u)) => {
+                    let ok = st.check_disembark(v, u, h, k).is_ok();
+                    tri(c, s, k, if ok { Color::new(0.3, 1.0, 0.4, 0.35) } else { Color::new(1.0, 0.2, 0.2, 0.35) });
                 }
                 None => tri(c, s, k, Color::new(1.0, 1.0, 1.0, 0.16)),
             }
@@ -303,7 +347,7 @@ impl App {
         // ядерные вспышки
         for (pos, born) in &self.blasts {
             let t = ((self.time - born) / 2.5).clamp(0.0, 1.0);
-            let c = self.view.w2s(*pos);
+            let c = self.world_screen(*pos);
             let r = s * (0.5 + t * 2.6);
             draw_circle(c.x, c.y, r, Color::new(1.0, 0.95 - t * 0.5, 0.6 - t * 0.6, (1.0 - t) * 0.75));
             draw_circle_lines(c.x, c.y, r * 1.15, 6.0 * z, Color::new(1.0, 0.6, 0.2, (1.0 - t) * 0.8));
@@ -311,7 +355,7 @@ impl App {
         // всплывающие цифры урона
         for f in &self.floaters {
             let t = (self.time - f.born) / 1.6;
-            let p = self.view.w2s(f.pos) - vec2(0.0, s * 0.3 + t * 40.0);
+            let p = self.world_screen(f.pos) - vec2(0.0, s * 0.3 + t * 40.0);
             let a = (1.0 - t).clamp(0.0, 1.0);
             let size = 22;
             let w = self.gfx.text_w(&f.text, size, true);
@@ -321,7 +365,7 @@ impl App {
         // 10. Баннеры мэрий (как городские баннеры Civ VI).
         if z > 0.35 && show_banners {
             for b in st.buildings.values().filter(|b| b.kind.is_city() && st.map.index(b.hex).is_some_and(|i| fog[i] > 0)) {
-                let c = self.view.w2s(hex_center(b.hex));
+                let c = self.hex_screen(b.hex);
                 let p = &st.players[b.owner as usize];
                 let col = rgb(p.color);
                 let ally = viewer.is_some_and(|v| st.is_ally(v, b.owner));
@@ -419,7 +463,7 @@ fn decor(t: Terrain, p: Vec2, s: f32, k: usize) {
             draw_triangle(p + vec2(0.0, 0.5) * s, p + vec2(0.9, 0.5) * s, p + vec2(0.0, -0.9) * s, Color::from_rgba(78, 74, 72, 255));
             draw_triangle(p + vec2(-0.3, -0.43) * s, p + vec2(0.3, -0.43) * s, p + vec2(0.0, -0.9) * s, Color::from_rgba(240, 240, 245, 255));
         }
-        Terrain::Water => {
+        Terrain::Water | Terrain::Ocean => {
             if k % 2 == 0 {
                 let c = Color::from_rgba(120, 170, 220, 140);
                 line(p + vec2(-0.5, 0.0) * s, p + vec2(0.0, -0.15) * s, 1.5, c);
@@ -439,5 +483,21 @@ fn decor(t: Terrain, p: Vec2, s: f32, k: usize) {
                 line(p, p + vec2(0.3, -0.3) * s, 1.2, c);
             }
         }
+    }
+}
+
+impl App {
+    /// Экранная точка мировой позиции; на глобусе — ближайшая к камере копия.
+    pub fn world_screen(&self, p: Vec2) -> Vec2 {
+        let mut p = p;
+        if self.wrap_w > 0.0 {
+            let d = p.x - self.view.pos.x;
+            p.x -= (d / self.wrap_w).round() * self.wrap_w;
+        }
+        self.view.w2s(p)
+    }
+
+    pub fn hex_screen(&self, h: Hex) -> Vec2 {
+        self.world_screen(hex_center(h))
     }
 }

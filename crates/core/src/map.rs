@@ -1,6 +1,6 @@
 //! Карта: большие клетки (гексы) по 6 маленьких клеток (слотов) в каждой.
 
-use crate::defs::{Infra, Terrain};
+use crate::defs::{Deposit, Infra, Terrain};
 use crate::hex::Hex;
 use crate::rng::Rng;
 use serde::{Deserialize, Serialize};
@@ -28,11 +28,17 @@ pub struct Tile {
     /// Радиоактивное заражение: сколько ходов ещё осталось.
     #[serde(default)]
     pub fallout: u8,
+    /// Залежь полезных ископаемых.
+    #[serde(default)]
+    pub deposit: Option<Deposit>,
+    /// По клетке течёт река.
+    #[serde(default)]
+    pub river: bool,
 }
 
 impl Tile {
     pub fn new(terrain: Terrain, oil: bool) -> Self {
-        Tile { terrain, oil, infra: 0, slots: [Slot::Empty; 6], owner: None, infra_owner: None, fallout: 0 }
+        Tile { terrain, oil, infra: 0, slots: [Slot::Empty; 6], owner: None, infra_owner: None, fallout: 0, deposit: None, river: false }
     }
 
     /// Владелец коммуникаций в клетке.
@@ -92,6 +98,8 @@ impl WorldType {
 #[serde(default)]
 pub struct MapGen {
     pub world: WorldType,
+    /// Карта-глобус (замкнута по горизонтали).
+    pub globe: bool,
     pub water: u8,
     pub relief: u8,
     pub forest: u8,
@@ -101,7 +109,7 @@ pub struct MapGen {
 
 impl Default for MapGen {
     fn default() -> Self {
-        MapGen { world: WorldType::Standard, water: 1, relief: 1, forest: 1, desert: 1, oil: 1 }
+        MapGen { world: WorldType::Standard, globe: true, water: 1, relief: 1, forest: 1, desert: 1, oil: 1 }
     }
 }
 
@@ -114,12 +122,43 @@ pub struct Map {
     pub width: i32,
     pub height: i32,
     pub tiles: Vec<Tile>,
+    /// Глобус: карта замкнута по горизонтали (уйдя влево, придёшь справа).
+    #[serde(default)]
+    pub wrap: bool,
 }
 
 impl Map {
     pub fn index(&self, h: Hex) -> Option<usize> {
-        let (c, r) = h.to_offset();
+        let (mut c, r) = h.to_offset();
+        if self.wrap {
+            c = c.rem_euclid(self.width);
+        }
         (c >= 0 && r >= 0 && c < self.width && r < self.height).then(|| (r * self.width + c) as usize)
+    }
+
+    /// Каноническая запись клетки (на глобусе — внутри основной ширины карты).
+    pub fn canon(&self, h: Hex) -> Hex {
+        if !self.wrap {
+            return h;
+        }
+        let (c, r) = h.to_offset();
+        Hex::from_offset(c.rem_euclid(self.width), r)
+    }
+
+    /// Сдвиг на одну ширину карты (в осевых координатах).
+    fn shift(&self, k: i32) -> Hex {
+        Hex::new(self.width * k, 0)
+    }
+
+    /// Расстояние с учётом замкнутости глобуса.
+    pub fn dist(&self, a: Hex, b: Hex) -> i32 {
+        if !self.wrap {
+            return a.distance(b);
+        }
+        (-1..=1).map(|k| {
+            let s = self.shift(k);
+            a.distance(Hex::new(b.q + s.q, b.r))
+        }).min().unwrap()
     }
 
     pub fn hex_at(&self, idx: usize) -> Hex {
@@ -139,8 +178,42 @@ impl Map {
         (0..self.tiles.len()).map(|i| self.hex_at(i))
     }
 
+    /// Рядом вода: море, озеро или река (в самой клетке или по соседству).
     pub fn near_water(&self, h: Hex) -> bool {
-        h.neighbors().iter().any(|n| self.get(*n).is_some_and(|t| t.terrain == Terrain::Water))
+        self.get(h).is_some_and(|t| t.river) || h.neighbors().iter().any(|n| self.get(*n).is_some_and(|t| t.terrain.is_water() || t.river))
+    }
+
+    /// На побережье: по соседству море или океан.
+    pub fn coastal(&self, h: Hex) -> bool {
+        h.neighbors().iter().any(|n| self.get(*n).is_some_and(|t| t.terrain.is_water()))
+    }
+
+    /// Разбросать залежи (для новых карт и старых сохранений без них).
+    pub fn scatter_deposits(&mut self, seed: u64) {
+        let mut rng = Rng::new(seed ^ 0xD3_9051_7A11);
+        for i in 0..self.tiles.len() {
+            let t = &mut self.tiles[i];
+            if !t.terrain.buildable() || t.oil || t.deposit.is_some() {
+                let _ = rng.f32();
+                continue;
+            }
+            let r = rng.f32();
+            let (iron, coal, uran) = match t.terrain {
+                Terrain::Hills => (0.12, 0.06, 0.015),
+                Terrain::Forest => (0.03, 0.08, 0.0),
+                Terrain::Desert => (0.03, 0.02, 0.03),
+                _ => (0.04, 0.03, 0.005),
+            };
+            t.deposit = if r < iron {
+                Some(Deposit::Iron)
+            } else if r < iron + coal {
+                Some(Deposit::Coal)
+            } else if r < iron + coal + uran {
+                Some(Deposit::Uranium)
+            } else {
+                None
+            };
+        }
     }
 
     /// Генерация карты и стартовых позиций игроков. Детерминирована по `seed` и настройкам.
@@ -149,6 +222,7 @@ impl Map {
     }
 
     pub fn generate_with(width: i32, height: i32, seed: u64, players: usize, gen: &MapGen) -> (Map, Vec<Hex>) {
+        let wrap = gen.globe;
         // тип мира смещает базовые ползунки
         let mut g = *gen;
         let bump = |v: u8, d: i8| (v as i8 + d).clamp(0, 2) as u8;
@@ -195,7 +269,8 @@ impl Map {
                 // Края карты опускаем — по периметру появляется море.
                 let ex = (col as f32 / (width - 1) as f32 - 0.5).abs() * 2.0;
                 let ey = (row as f32 / (height - 1) as f32 - 0.5).abs() * 2.0;
-                let edge = ex.max(ey);
+                // на глобусе море только у полюсов (сверху и снизу)
+                let edge = if wrap { ey } else { ex.max(ey) };
                 if edge > 0.8 {
                     e -= (edge - 0.8) * 1.5;
                 }
@@ -237,7 +312,44 @@ impl Map {
             let oil = terrain.buildable() && rng.f32() < oil_chance;
             tiles.push(Tile::new(terrain, oil));
         }
-        let mut map = Map { width, height, tiles };
+        let mut map = Map { width, height, tiles, wrap };
+
+        // Океан: вода дальше 2 клеток от суши
+        let land: Vec<bool> = map.tiles.iter().map(|t| !t.terrain.is_water()).collect();
+        for i in 0..map.tiles.len() {
+            if map.tiles[i].terrain == Terrain::Water {
+                let h = map.hex_at(i);
+                let near_land = h.range(2).any(|x| map.index(x).is_some_and(|j| land[j]));
+                if !near_land {
+                    map.tiles[i].terrain = Terrain::Ocean;
+                }
+            }
+        }
+        // Реки: от возвышенностей вниз по склону к воде
+        let sources = ((width * height) as usize / 90).max(2);
+        for _ in 0..sources {
+            let start = (rng.f32() * map.tiles.len() as f32) as usize % map.tiles.len();
+            if !matches!(map.tiles[start].terrain, Terrain::Hills | Terrain::Mountains) {
+                continue;
+            }
+            let mut cur = start;
+            for _ in 0..40 {
+                let h = map.hex_at(cur);
+                let next = h.neighbors().iter().filter_map(|n| map.index(*n)).min_by(|a, b| elev[*a].total_cmp(&elev[*b]));
+                let Some(nx) = next else { break };
+                if map.tiles[nx].terrain.is_water() {
+                    break;
+                }
+                if elev[nx] >= elev[cur] {
+                    break;
+                }
+                if map.tiles[nx].terrain != Terrain::Mountains {
+                    map.tiles[nx].river = true;
+                }
+                cur = nx;
+            }
+        }
+        map.scatter_deposits(seed);
 
         // Стартовые позиции — по эллипсу вокруг центра.
         let mut starts = Vec::new();
@@ -262,6 +374,13 @@ impl Map {
             if let Some(t) = map.get_mut(hex.neighbor(5).neighbor(5)) {
                 *t = Tile::new(Terrain::Desert, true);
             }
+            // железо и уголь рядом со столицей — без стали не построить ничего
+            for (dir, dep) in [(0usize, Deposit::Iron), (3usize, Deposit::Coal)] {
+                if let Some(t) = map.get_mut(hex.neighbor(dir).neighbor(dir)) {
+                    *t = Tile::new(Terrain::Hills, false);
+                    t.deposit = Some(dep);
+                }
+            }
             starts.push(hex);
         }
         // флота нет — гарантируем сухопутный путь между всеми столицами
@@ -279,11 +398,13 @@ impl Map {
     fn ensure_land_path(&mut self, a: Hex, b: Hex) {
         let mut seen = std::collections::HashSet::from([a]);
         let mut q = std::collections::VecDeque::from([a]);
+        let b = self.canon(b);
         while let Some(h) = q.pop_front() {
             if h == b {
                 return;
             }
             for n in h.neighbors() {
+                let n = self.canon(n);
                 if self.passable(n) && seen.insert(n) {
                     q.push_back(n);
                 }

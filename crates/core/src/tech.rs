@@ -19,6 +19,9 @@ pub enum Tech {
     NuclearPower,
     Electronics,
     Photovoltaics,
+    Shipbuilding,
+    NavalWarfare,
+    HeavyNavy,
 }
 
 pub struct TechDef {
@@ -30,7 +33,7 @@ pub struct TechDef {
 }
 
 impl Tech {
-    pub const ALL: [Tech; 14] = [
+    pub const ALL: [Tech; 17] = [
         Tech::Electrification,
         Tech::WaterSupply,
         Tech::OilDrilling,
@@ -45,6 +48,9 @@ impl Tech {
         Tech::NuclearPower,
         Tech::Electronics,
         Tech::Photovoltaics,
+        Tech::Shipbuilding,
+        Tech::NavalWarfare,
+        Tech::HeavyNavy,
     ];
 
     /// Известна с начала игры.
@@ -52,7 +58,7 @@ impl Tech {
 
     pub fn def(self) -> TechDef {
         let (name, year, requires, desc): (&str, u32, &'static [Tech], &str) = match self {
-            Tech::Electrification => ("Электрификация", 1900, &[], "ЛЭП, ТЭС, жильё, НИИ, опорные пункты, пехота."),
+            Tech::Electrification => ("Электрификация", 1900, &[], "ЛЭП, ТЭС, ГЭС, жильё, НИИ, рудники, сталь, военные заводы, пехота."),
             Tech::WaterSupply => ("Водоснабжение", 1905, &[Tech::Electrification], "Водопровод и гидронасосы."),
             Tech::OilDrilling => ("Нефтедобыча", 1910, &[Tech::Electrification], "Нефтевышки и нефтепроводы."),
             Tech::MilitaryScience => ("Военное дело", 1914, &[Tech::Electrification], "Военные базы и артиллерия."),
@@ -66,6 +72,9 @@ impl Tech {
             Tech::NuclearPower => ("Атомная энергетика", 1956, &[Tech::AtomicPhysics], "АЭС: много энергии без топлива."),
             Tech::Electronics => ("Электроника", 1970, &[Tech::Services, Tech::NuclearPower], "Наука +50%."),
             Tech::Photovoltaics => ("Фотовольтаика", 1985, &[Tech::Electronics], "Солнечные станции."),
+            Tech::Shipbuilding => ("Судостроение", 1906, &[Tech::Electrification], "Верфи, порты, катера и десантные корабли."),
+            Tech::NavalWarfare => ("Военно-морской флот", 1916, &[Tech::Shipbuilding, Tech::MilitaryScience], "Эсминцы и подводные лодки."),
+            Tech::HeavyNavy => ("Тяжёлый флот", 1938, &[Tech::NavalWarfare, Tech::Refining], "Крейсеры."),
         };
         TechDef { name, year, cost: 20 + (year as i64 - 1900) * 8 / 5, requires, desc }
     }

@@ -61,9 +61,9 @@ fn settle(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
         let mut best: Option<(i32, Hex, usize)> = None;
         for (&h, _) in st.reachable(*id).iter() {
             let ok_place = st.map.get(h).is_some_and(|t| t.terrain.buildable() && t.fallout == 0 && t.owner.is_none_or(|o| o == p) && t.slots.iter().all(|s| *s == Slot::Empty))
-                && !st.buildings.values().any(|b| b.kind.is_city() && b.hex.distance(h) < crate::state::CITY_SPACING);
+                && !st.buildings.values().any(|b| b.kind.is_city() && st.map.dist(b.hex, h) < crate::state::CITY_SPACING);
             if let Some(k) = (0..6).find(|&k| st.slot(h, k) == Some(Slot::Empty)) {
-                let score = if ok_place { 0 } else { 100 } + (h.distance(home) - 5).abs();
+                let score = if ok_place { 0 } else { 100 } + (st.map.dist(h, home) - 5).abs();
                 if best.is_none_or(|b| (score, h) < (b.0, b.1)) {
                     best = Some((score, h, k));
                 }
@@ -114,6 +114,7 @@ fn path_to(st: &GameState, p: PlayerId, target: Hex) -> Option<Vec<Hex>> {
             return Some(path);
         }
         for n in h.neighbors() {
+            let n = st.map.canon(n);
             let ok = st.map.get(n).is_some_and(|t| t.owner == Some(p) && t.terrain.buildable());
             if ok && !prev.contains_key(&n) {
                 prev.insert(n, h);
@@ -143,11 +144,11 @@ fn try_build(st: &mut GameState, p: PlayerId, kind: BuildingKind, budget: i64, e
     for h in home.range(4) {
         let Some(t) = st.map.get(h) else { continue };
         // кольцо вокруг мэрии — для войск; в каждой клетке оставляем проход
-        if t.owner != Some(p) || h.distance(home) == 1 || t.slots.iter().filter(|s| **s == Slot::Empty).count() < 3 {
+        if t.owner != Some(p) || st.map.dist(h, home) == 1 || t.slots.iter().filter(|s| **s == Slot::Empty).count() < 3 {
             continue;
         }
         if let Some(slot) = (0..6).find(|&k| st.check_build(p, kind, h, k).is_ok()) {
-            cands.push((h.distance(home), h, slot));
+            cands.push((st.map.dist(h, home), h, slot));
         }
         let _ = t;
     }
@@ -199,6 +200,12 @@ fn economy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
             } else {
                 BuildingKind::PowerPlant
             }
+        } else if count(st, p, BuildingKind::Mine) < 2 {
+            BuildingKind::Mine
+        } else if count(st, p, BuildingKind::SteelMill) == 0 && power_free >= 3 {
+            BuildingKind::SteelMill
+        } else if count(st, p, BuildingKind::MilitaryFactory) == 0 && power_free >= 2 {
+            BuildingKind::MilitaryFactory
         } else if labs < 1 + st.turn as usize / 15 && power_free >= 2 {
             BuildingKind::ResearchLab
         } else if count(st, p, BuildingKind::MilitaryBase) > 0 && count(st, p, BuildingKind::SupplyDepot) == 0 {
@@ -217,7 +224,7 @@ fn economy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
             if kind == BuildingKind::HydroPlant && try_build(st, p, BuildingKind::PowerPlant, money - reserve, ev) {
                 continue;
             }
-            if kind == BuildingKind::WaterPump || !try_build(st, p, BuildingKind::Housing, money - reserve, ev) {
+            if matches!(kind, BuildingKind::WaterPump | BuildingKind::Mine) || !try_build(st, p, BuildingKind::Housing, money - reserve, ev) {
                 break;
             }
         }
@@ -225,7 +232,7 @@ fn economy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
 }
 
 fn enemy_near(st: &GameState, p: PlayerId, at: Hex, radius: i32) -> Option<Hex> {
-    st.units.values().filter(|u| u.owner != p && !st.is_ally(u.owner, p) && u.hex.distance(at) <= radius).map(|u| (u.hex.distance(at), u.hex)).min().map(|x| x.1)
+    st.units.values().filter(|u| u.owner != p && !st.is_ally(u.owner, p) && st.map.dist(u.hex, at) <= radius).map(|u| (st.map.dist(u.hex, at), u.hex)).min().map(|x| x.1)
 }
 
 /// Расстояние (в очках хода) от каждой клетки до `goal` по проходимой местности.
@@ -241,6 +248,7 @@ fn dist_field(st: &GameState, goal: Hex) -> BTreeMap<Hex, i32> {
         }
         let road = st.map.get(h).is_some_and(|t| t.has(Infra::Road));
         for n in h.neighbors() {
+            let n = st.map.canon(n);
             let Some(t) = st.map.get(n) else { continue };
             let Some(tc) = t.terrain.move_cost() else { continue };
             let nc = c + if road && t.has(Infra::Road) { 1 } else { tc };
@@ -309,7 +317,7 @@ fn military(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
             .buildings
             .values()
             .filter(|b| b.owner == p && matches!(b.kind, BuildingKind::SupplyDepot | BuildingKind::MilitaryBase))
-            .map(|b| (b.hex.distance(u.hex), b.hex))
+            .map(|b| (st.map.dist(b.hex, u.hex), b.hex))
             .min()
             .map(|x| x.1);
         let hurt = u.hp * 10 < u.kind.def().hp * 4;
@@ -320,13 +328,13 @@ fn military(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
         } else if n < defenders {
             home
         } else {
-            match st.players.iter().filter(|e| e.id != p && !e.defeated && !st.is_ally(e.id, p)).map(|e| (e.city_hall.distance(u.hex), e.city_hall)).min() {
+            match st.players.iter().filter(|e| e.id != p && !e.defeated && !st.is_ally(e.id, p)).map(|e| (st.map.dist(e.city_hall, u.hex), e.city_hall)).min() {
                 Some((_, h)) => h,
                 None => continue,
             }
         };
         let field = fields.entry(goal).or_insert_with(|| dist_field(st, goal));
-        let fd = |h: &Hex| field.get(h).copied().unwrap_or(10_000 + h.distance(goal));
+        let fd = |h: &Hex| field.get(h).copied().unwrap_or(10_000 + st.map.dist(*h, goal));
         let here = fd(&u.hex);
         let reach = st.reachable(id);
         let mut best: Option<(i32, i32, Hex, usize)> = None;
@@ -340,7 +348,7 @@ fn military(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
         }
         let mut moved = false;
         if let Some((d, _, h, k)) = best {
-            if d < here && !(goal == home && u.hex.distance(home) <= 1) {
+            if d < here && !(goal == home && st.map.dist(u.hex, home) <= 1) {
                 moved = exec(st, p, Command::MoveUnit { unit: id, hex: h, slot: k as u8 }, ev);
             }
         }

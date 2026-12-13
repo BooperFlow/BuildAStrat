@@ -426,7 +426,7 @@ impl Menu {
 
     fn world_page(&mut self, g: &Gfx) -> Option<MenuOut> {
         use buildastrat_core::map::{MapGen, WorldType};
-        let (w, h) = (980.0_f32.min(uw() - 20.0), 600.0);
+        let (w, h) = (980.0_f32.min(uw() - 20.0), 640.0);
         let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
         panel(r);
         g.text("НАСТРОЙКА МИРА", r.x + 28.0, r.y + 42.0, 22, GILT, true);
@@ -442,6 +442,9 @@ impl Menu {
         y += 40.0;
         g.text(self.gen.world.desc(), lx, y + 12.0, 12, TEXT_DIM, false);
         y += 26.0;
+        g.text("Глобус (замкнут по горизонтали)", lx, y + 22.0, 15, TEXT, false);
+        g.toggle(Rect::new(cx + 208.0, y + 4.0, 52.0, 26.0), &mut self.gen.globe);
+        y += 40.0;
         g.text("Размер", lx, y + 22.0, 15, TEXT, false);
         let sizes: Vec<&str> = MapSize::ALL.iter().map(|m| m.name()).collect();
         g.choice(Rect::new(cx, y, 260.0, 34.0), &mut self.map_idx, &sizes);
@@ -486,6 +489,9 @@ impl Menu {
             draw_poly(c.x, c.y, 6, crate::view::HEX * sc * 1.06, 30.0, terrain_color(t.terrain));
             if t.oil && sc > 0.18 {
                 draw_circle(c.x, c.y, (crate::view::HEX * sc * 0.25).max(1.2), CRUDE);
+            }
+            if t.river {
+                draw_circle(c.x, c.y, (crate::view::HEX * sc * 0.3).max(1.0), Color::from_rgba(70, 130, 200, 255));
             }
         }
         g.text("Предпросмотр (столицы ставятся при старте)", pr.x, pr.y + pr.h + 22.0, 12, TEXT_DIM, false);

@@ -19,6 +19,11 @@ pub enum Tool {
     Unit(UnitKind),
     /// Выбор цели ядерного удара.
     Nuke,
+    /// Присоединение клеток (рисуется протягиванием).
+    Claim,
+    Release,
+    /// Высадка юнита с транспорта: куда.
+    Disembark(u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -121,6 +126,8 @@ pub struct App {
     pub time: f32,
     pub world_min: Vec2,
     pub world_max: Vec2,
+    /// Ширина карты-глобуса в мировых единицах (0 — карта не замкнута).
+    pub wrap_w: f32,
 }
 
 impl App {
@@ -159,6 +166,7 @@ impl App {
             time: 0.0,
             world_min: Vec2::ZERO,
             world_max: Vec2::ONE,
+            wrap_w: 0.0,
         };
         if app.server.is_some() {
             app.note("Вы — хост. Не закрывайте игру, пока идёт партия.", TEXT_DIM);
@@ -316,6 +324,7 @@ impl App {
             let (mn, mx) = st.map.hexes().map(hex_center).fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(a, b), c| (a.min(c), b.max(c)));
             self.world_min = mn - Vec2::splat(HEX);
             self.world_max = mx + Vec2::splat(HEX);
+            self.wrap_w = if st.map.wrap { st.map.width as f32 * HEX * 3f32.sqrt() } else { 0.0 };
         }
         let key = (st.current, st.turn);
         if self.last_turn != Some(key) {
@@ -447,7 +456,18 @@ impl App {
                 self.drag = None;
             }
         }
-        self.view.pos = self.view.pos.clamp(self.world_min, self.world_max);
+        self.clamp_view();
+    }
+
+    /// Камера: на глобусе по горизонтали без границ (с перескоком), по вертикали — в пределах карты.
+    pub fn clamp_view(&mut self) {
+        if self.wrap_w > 0.0 {
+            let x = self.view.pos.x - self.world_min.x;
+            self.view.pos.x = self.world_min.x + x.rem_euclid(self.wrap_w);
+            self.view.pos.y = self.view.pos.y.clamp(self.world_min.y, self.world_max.y);
+        } else {
+            self.view.pos = self.view.pos.clamp(self.world_min, self.world_max);
+        }
     }
 
     fn map_input(&mut self, over_ui: bool) -> Vec<Command> {
@@ -456,9 +476,10 @@ impl App {
         let viewer = self.backend.viewer();
         let my_turn = viewer.is_some_and(|v| st.is_turn_of(v));
         let w = self.view.s2w(Vec2::from(mouse_position()));
-        let hex = Hex::from_pixel(w.x, w.y, HEX);
-        let c = hex_center(hex);
+        let raw = Hex::from_pixel(w.x, w.y, HEX);
+        let c = hex_center(raw);
         let slot = Hex::slot_at(w.x - c.x, w.y - c.y);
+        let hex = st.map.canon(raw);
         let hover = (!over_ui && st.map.get(hex).is_some()).then_some((hex, slot));
         if hover != self.hover {
             self.hover_since = self.time;
@@ -492,6 +513,24 @@ impl App {
                         }
                     }
                 }
+                Tool::Claim | Tool::Release => {
+                    if is_mouse_button_down(MouseButton::Left) && self.painted != Some(hex) {
+                        self.painted = Some(hex);
+                        let res = if tool == Tool::Claim { st.check_claim(v, hex).map(|_| ()) } else { st.check_release(v, hex) };
+                        match res {
+                            Ok(()) => out.push(if tool == Tool::Claim { Command::ClaimTile { hex } } else { Command::ReleaseTile { hex } }),
+                            Err(e) if is_mouse_button_pressed(MouseButton::Left) => notes.push(e),
+                            Err(_) => {}
+                        }
+                    }
+                }
+                Tool::Disembark(unit) if is_mouse_button_pressed(MouseButton::Left) => match st.check_disembark(v, unit, hex, slot) {
+                    Ok(()) => {
+                        out.push(Command::Disembark { unit, hex, slot: s8 });
+                        self.tool = None;
+                    }
+                    Err(e) => notes.push(e),
+                },
                 Tool::Bulldozer => {
                     if is_mouse_button_down(MouseButton::Left) && self.painted != Some(hex) {
                         self.painted = Some(hex);
@@ -534,6 +573,9 @@ impl App {
                                 Ok(_) => out.push(Command::MoveUnit { unit: uid, hex, slot: s8 }),
                                 Err(e) => notes.push(e),
                             },
+                            Some(Slot::Unit(t)) if st.units.get(&t).is_some_and(|tu| tu.owner == v && tu.kind.def().capacity > 0) && st.check_embark(v, uid, t).is_ok() => {
+                                out.push(Command::Embark { unit: uid, transport: t });
+                            }
                             Some(_) => match st.check_attack(v, uid, hex, slot, false) {
                                 Ok(()) => out.push(Command::Attack { unit: uid, hex, slot: s8, force: false }),
                                 // свои: проверить, возможна ли атака вообще, и спросить
@@ -648,7 +690,10 @@ impl App {
                 }
             }
             Action::Select(s) => self.selection = s,
-            Action::LookAt(p) => self.view.pos = p.clamp(self.world_min, self.world_max),
+            Action::LookAt(p) => {
+                self.view.pos = p;
+                self.clamp_view();
+            }
             Action::Handover => self.handover = None,
             Action::Help => self.show_help = !self.show_help,
             Action::Pause(p) => self.paused = p,

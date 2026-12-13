@@ -40,6 +40,8 @@ pub struct EconomyReport {
     pub taxes: i64,
     /// Изменение населения в конце хода.
     pub pop_growth: i64,
+    /// Изменение запасов материалов за ход.
+    pub materials: BTreeMap<crate::defs::Material, i64>,
 }
 
 impl EconomyReport {
@@ -136,6 +138,7 @@ impl GameState {
             }
             let mut fuel = self.players[player as usize].fuel;
             let mut workers = self.players[player as usize].population.max(0);
+            let mut stock = self.players[player as usize].stock;
             let mut changed = false;
             for (k, b) in bs.iter().enumerate() {
                 if !active[k] {
@@ -154,6 +157,14 @@ impl GameState {
                     Some("Нет топлива")
                 } else if workers < d.workers {
                     Some("Нет рабочих")
+                } else if let Some((m, _)) = d.io.iter().find(|(m, v)| *v < 0 && stock.get(*m) < -v) {
+                    Some(match m {
+                        crate::defs::Material::Ore => "Нет руды",
+                        crate::defs::Material::Coal => "Нет угля",
+                        crate::defs::Material::Uranium => "Нет урана",
+                        crate::defs::Material::Steel => "Нет стали",
+                        crate::defs::Material::Equipment => "Нет снаряжения",
+                    })
                 } else {
                     None
                 };
@@ -164,6 +175,9 @@ impl GameState {
                         *c -= d.crude_in;
                         fuel -= d.fuel_in;
                         workers -= d.workers;
+                        for (m, v) in d.io.iter().filter(|(_, v)| *v < 0) {
+                            stock.add(*m, *v);
+                        }
                     }
                     Some(r) => {
                         active[k] = false;
@@ -184,6 +198,15 @@ impl GameState {
             rep.pop_capacity += if active[k] { d.housing } else if connected[k] { d.housing * 2 / 5 } else { 0 };
             if active[k] {
                 rep.workers_used += d.workers;
+                for (m, v) in d.io.iter() {
+                    *rep.materials.entry(*m).or_default() += v;
+                }
+                // рудник добывает то, что лежит в клетке
+                if b.kind == crate::defs::BuildingKind::Mine {
+                    if let Some(dep) = self.map.get(b.hex).and_then(|t| t.deposit) {
+                        *rep.materials.entry(dep.material()).or_default() += 3;
+                    }
+                }
                 rep.power_prod += d.power_out;
                 rep.power_used += d.power_in;
                 rep.water_prod += d.water_out;
@@ -227,6 +250,8 @@ mod tests {
         let mut st = GameState::new(&GameConfig { players: vec![PlayerSetup::human("a"), PlayerSetup::human("b")], ..GameConfig::default() });
         st.players[0].money = 10_000;
         st.players[0].techs = crate::tech::Tech::ALL.into_iter().collect();
+        st.players[0].stock.steel = 1000;
+        st.players[0].population = 50;
         let ch = st.players[0].city_hall;
         let oil = ch.neighbor(5).neighbor(5);
         let mid = ch.neighbor(5);

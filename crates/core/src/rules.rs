@@ -96,6 +96,9 @@ impl GameState {
         pl.money += rep.money_delta();
         pl.fuel = (pl.fuel + rep.fuel_delta()).max(0);
         pl.population = (pl.population + rep.pop_growth).max(0);
+        for (m, d) in rep.materials.iter() {
+            pl.stock.add(*m, *d);
+        }
         let mut ev = vec![GameEvent::TurnEnded { player: p, money: rep.money_delta(), fuel: rep.fuel_delta() }];
         ev.extend(self.advance_research(p, rep.science));
         ev
@@ -173,16 +176,17 @@ impl GameState {
     /// Новый ход для войск игрока: очки хода и лечение у снабжения.
     fn refresh_units(&mut self, p: PlayerId) {
         let road = self.road_connected(p);
-        let supply: Vec<Hex> = self
+        let supply: Vec<(Hex, bool)> = self
             .buildings
             .values()
-            .filter(|b| b.owner == p && matches!(b.kind, BuildingKind::SupplyDepot | BuildingKind::MilitaryBase))
+            .filter(|b| b.owner == p && matches!(b.kind, BuildingKind::SupplyDepot | BuildingKind::MilitaryBase | BuildingKind::Port))
             .filter(|b| self.map.index(b.hex).is_some_and(|i| road[i]))
-            .map(|b| b.hex)
+            .map(|b| (b.hex, b.kind == BuildingKind::Port))
             .collect();
         for u in self.units.values_mut().filter(|u| u.owner == p) {
             let d = u.kind.def();
-            if supply.iter().any(|h| h.distance(u.hex) <= 1) {
+            // корабли чинятся в порту, сухопутные — у опорного пункта и базы
+            if supply.iter().any(|(h, port)| *port == d.naval && self.map.dist(*h, u.hex) <= 1) {
                 u.hp = (u.hp + HEAL_AT_SUPPLY).min(d.hp);
             }
             u.moves = d.moves;
@@ -194,10 +198,11 @@ impl GameState {
     pub fn is_supplied(&self, unit_id: u32) -> bool {
         let Some(u) = self.units.get(&unit_id) else { return false };
         let road = self.road_connected(u.owner);
+        let naval = u.kind.def().naval;
         self.buildings.values().any(|b| {
             b.owner == u.owner
-                && matches!(b.kind, BuildingKind::SupplyDepot | BuildingKind::MilitaryBase)
-                && b.hex.distance(u.hex) <= 1
+                && if naval { b.kind == BuildingKind::Port } else { matches!(b.kind, BuildingKind::SupplyDepot | BuildingKind::MilitaryBase) }
+                && self.map.dist(b.hex, u.hex) <= 1
                 && self.map.index(b.hex).is_some_and(|i| road[i])
         })
     }
@@ -311,7 +316,7 @@ impl GameState {
         if t.owner.is_some_and(|o| o != p) {
             return Err("Чужая территория".into());
         }
-        if self.buildings.values().any(|b| b.kind.is_city() && b.hex.distance(u.hex) < CITY_SPACING) {
+        if self.buildings.values().any(|b| b.kind.is_city() && self.map.dist(b.hex, u.hex) < CITY_SPACING) {
             return Err(format!("Слишком близко к другому городу (нужно {CITY_SPACING} клетки)"));
         }
         if t.slots.iter().any(|s| !matches!(s, Slot::Empty) && *s != Slot::Unit(unit)) {
@@ -390,8 +395,8 @@ impl GameState {
         if self.active_silos(p).is_empty() {
             return Err("Нужна работающая ракетная шахта".into());
         }
-        if pl.money < NUKE_COST || pl.fuel < NUKE_FUEL {
-            return Err(format!("Нужно {NUKE_COST} денег и {NUKE_FUEL} топлива"));
+        if pl.money < NUKE_COST || pl.fuel < NUKE_FUEL || pl.stock.uranium < NUKE_URANIUM || pl.stock.steel < NUKE_STEEL {
+            return Err(format!("Нужно {NUKE_COST} денег, {NUKE_FUEL} топлива, {NUKE_URANIUM} урана и {NUKE_STEEL} стали"));
         }
         Ok(())
     }
@@ -401,6 +406,8 @@ impl GameState {
         let pl = &mut self.players[p as usize];
         pl.money -= NUKE_COST;
         pl.fuel -= NUKE_FUEL;
+        pl.stock.add(crate::defs::Material::Uranium, -NUKE_URANIUM);
+        pl.stock.add(crate::defs::Material::Steel, -NUKE_STEEL);
         pl.nukes += 1;
         Ok(vec![GameEvent::NukeBuilt { player: p }])
     }
@@ -439,7 +446,7 @@ impl GameState {
         if !self.is_explored(p, idx) {
             return Err("Цель не разведана".into());
         }
-        if !self.active_silos(p).iter().any(|s| s.distance(target) <= NUKE_RANGE) {
+        if !self.active_silos(p).iter().any(|s| self.map.dist(*s, target) <= NUKE_RANGE) {
             return Err(format!("Нет работающей шахты в радиусе {NUKE_RANGE} клеток"));
         }
         let blast = self.nuke_blast(p, target);
@@ -496,5 +503,184 @@ impl GameState {
         }
         self.recompute_territory();
         Ok(ev)
+    }
+
+    // ---------- условные границы ----------
+
+    pub fn claim_cost(&self, p: PlayerId, hex: Hex) -> i64 {
+        let d = self.buildings.values().filter(|b| b.owner == p && b.kind.is_city()).map(|b| self.map.dist(b.hex, hex)).min().unwrap_or(10) as i64;
+        CLAIM_BASE + CLAIM_PER_DIST * d
+    }
+
+    pub fn check_claim(&self, p: PlayerId, hex: Hex) -> R<i64> {
+        let t = self.map.get(hex).ok_or("За пределами карты")?;
+        if t.owner.is_some() {
+            return Err(if t.owner == Some(p) { "Клетка уже ваша" } else { "Чужую землю можно только захватить войсками" }.into());
+        }
+        if t.terrain == crate::defs::Terrain::Ocean {
+            return Err("Океан не присоединить".into());
+        }
+        if !hex.neighbors().iter().any(|n| self.map.get(*n).is_some_and(|nt| nt.owner == Some(p))) {
+            return Err("Только рядом со своей территорией".into());
+        }
+        let cost = self.claim_cost(p, hex);
+        if self.players[p as usize].money < cost {
+            return Err(format!("Нужно {cost} денег"));
+        }
+        Ok(cost)
+    }
+
+    pub(crate) fn claim_tile(&mut self, p: PlayerId, hex: Hex) -> R<Vec<GameEvent>> {
+        let cost = self.check_claim(p, hex)?;
+        self.players[p as usize].money -= cost;
+        self.map.get_mut(hex).unwrap().owner = Some(p);
+        Ok(vec![])
+    }
+
+    pub fn check_release(&self, p: PlayerId, hex: Hex) -> R {
+        let t = self.map.get(hex).ok_or("За пределами карты")?;
+        if t.owner != Some(p) {
+            return Err("Это не ваша клетка".into());
+        }
+        if t.slots.iter().any(|s| matches!(s, Slot::Building(id) if self.buildings[id].owner == p)) {
+            return Err("В клетке ваши постройки".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release_tile(&mut self, p: PlayerId, hex: Hex) -> R<Vec<GameEvent>> {
+        self.check_release(p, hex)?;
+        self.map.get_mut(hex).unwrap().owner = None;
+        Ok(vec![])
+    }
+
+    /// Захват: юнит стоит на чужой (не союзной) клетке с прошлого хода,
+    /// защитников нет, столицы в клетке нет.
+    pub fn check_capture(&self, p: PlayerId, unit: u32) -> R<Hex> {
+        let u = self.units.get(&unit).ok_or("Нет такого юнита")?;
+        if u.owner != p {
+            return Err("Это не ваш юнит".into());
+        }
+        let d = u.kind.def();
+        if d.naval || d.atk <= 0 || u.aboard.is_some() {
+            return Err("Захватывают только сухопутные боевые части".into());
+        }
+        let t = self.map.get(u.hex).ok_or("За пределами карты")?;
+        let Some(o) = t.owner else { return Err("Ничейная земля — её присоединяют, а не захватывают".into()) };
+        if o == p {
+            return Err("Это ваша земля".into());
+        }
+        if self.is_ally(o, p) {
+            return Err("Это земля союзника".into());
+        }
+        if u.entered >= self.turn {
+            return Err("Юнит должен простоять в клетке с прошлого хода".into());
+        }
+        if self.has_enemy_unit(u.hex, p) {
+            return Err("В клетке есть защитники".into());
+        }
+        if self.building_at(u.hex, 0).is_some_and(|b| b.kind == BuildingKind::CityHall) {
+            return Err("Столицу нельзя захватить — только разрушить".into());
+        }
+        Ok(u.hex)
+    }
+
+    pub(crate) fn capture(&mut self, p: PlayerId, unit: u32) -> R<Vec<GameEvent>> {
+        let hex = self.check_capture(p, unit)?;
+        let t = self.map.get_mut(hex).unwrap();
+        let from = t.owner.unwrap();
+        t.owner = Some(p);
+        if t.infra_by() == Some(from) {
+            t.infra_owner = Some(p);
+        }
+        let ids: Vec<u32> = t.slots.iter().filter_map(|s| if let Slot::Building(id) = s { Some(*id) } else { None }).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        let mut n = 0;
+        for id in ids {
+            if let Some(b) = self.buildings.get_mut(&id) {
+                if b.owner == from {
+                    b.owner = p;
+                    n += 1;
+                }
+            }
+        }
+        self.note_attack(p, from);
+        Ok(vec![GameEvent::TileCaptured { by: p, from, hex, buildings: n }])
+    }
+
+    // ---------- флот: посадка и высадка ----------
+
+    pub fn check_embark(&self, p: PlayerId, unit: u32, transport: u32) -> R {
+        let u = self.units.get(&unit).ok_or("Нет такого юнита")?;
+        let t = self.units.get(&transport).ok_or("Нет такого корабля")?;
+        if u.owner != p || t.owner != p {
+            return Err("Не ваши юниты".into());
+        }
+        if u.kind.def().naval || u.aboard.is_some() {
+            return Err("Садятся только сухопутные юниты".into());
+        }
+        if t.kind.def().capacity == 0 {
+            return Err("Это не транспорт".into());
+        }
+        if t.cargo.len() >= t.kind.def().capacity {
+            return Err("Транспорт заполнен".into());
+        }
+        if self.map.dist(u.hex, t.hex) > 1 {
+            return Err("Транспорт должен стоять рядом".into());
+        }
+        if u.moves <= 0 {
+            return Err("Нет очков хода".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn embark(&mut self, p: PlayerId, unit: u32, transport: u32) -> R<Vec<GameEvent>> {
+        self.check_embark(p, unit, transport)?;
+        let (h, k) = (self.units[&unit].hex, self.units[&unit].slot);
+        self.map.get_mut(h).unwrap().slots[k as usize] = Slot::Empty;
+        let th = self.units[&transport].hex;
+        let u = self.units.get_mut(&unit).unwrap();
+        u.aboard = Some(transport);
+        u.hex = th;
+        u.moves = 0;
+        self.units.get_mut(&transport).unwrap().cargo.push(unit);
+        Ok(vec![])
+    }
+
+    pub fn check_disembark(&self, p: PlayerId, unit: u32, hex: Hex, slot: usize) -> R {
+        let u = self.units.get(&unit).ok_or("Нет такого юнита")?;
+        if u.owner != p {
+            return Err("Это не ваш юнит".into());
+        }
+        let tr = u.aboard.ok_or("Юнит не на борту")?;
+        let t = &self.units[&tr];
+        if self.map.dist(t.hex, hex) > 1 {
+            return Err("Высадка только на соседнюю клетку".into());
+        }
+        let tile = self.map.get(hex).ok_or("За пределами карты")?;
+        if tile.terrain.move_cost().is_none() {
+            return Err("Высадка только на сушу".into());
+        }
+        if slot >= 6 || tile.slots[slot] != Slot::Empty {
+            return Err("Клетка занята".into());
+        }
+        if self.has_enemy_unit(hex, p) {
+            return Err("Там враг".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn disembark(&mut self, p: PlayerId, unit: u32, hex: Hex, slot: u8) -> R<Vec<GameEvent>> {
+        self.check_disembark(p, unit, hex, slot as usize)?;
+        let tr = self.units[&unit].aboard.unwrap();
+        self.units.get_mut(&tr).unwrap().cargo.retain(|c| *c != unit);
+        let turn = self.turn;
+        let u = self.units.get_mut(&unit).unwrap();
+        u.aboard = None;
+        u.hex = hex;
+        u.slot = slot;
+        u.moves = 0;
+        u.entered = turn;
+        self.map.get_mut(hex).unwrap().slots[slot as usize] = Slot::Unit(unit);
+        Ok(vec![])
     }
 }

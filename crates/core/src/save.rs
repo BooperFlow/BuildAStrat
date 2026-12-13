@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Текущий формат сохранений.
-pub const SAVE_FORMAT: u32 = 2;
+pub const SAVE_FORMAT: u32 = 3;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SaveFile {
@@ -67,7 +67,7 @@ type Migration = fn(Value) -> Result<Value, String>;
 
 /// `MIGRATIONS[n]` переводит формат n в n+1.
 /// При повышении [`SAVE_FORMAT`] сюда добавляется ровно одна функция.
-pub const MIGRATIONS: &[Migration] = &[v0_to_v1, v1_to_v2];
+pub const MIGRATIONS: &[Migration] = &[v0_to_v1, v1_to_v2, v2_to_v3];
 
 /// Формат 0: «голое» состояние игры без обёртки (`buildastrat-server --load`
 /// в ранних версиях и ручные экспорты).
@@ -94,6 +94,18 @@ fn v1_to_v2(mut v: Value) -> Result<Value, String> {
         o.entry("techs").or_insert_with(|| Value::Array(techs.clone()));
     }
     v["format"] = Value::from(2);
+    Ok(v)
+}
+
+/// Формат 3 (0.7.0): сырьё и заводы. Старым державам выдаём запас стали
+/// и снаряжения, чтобы партия не встала, пока строятся рудники и заводы.
+fn v2_to_v3(mut v: Value) -> Result<Value, String> {
+    let players = v.pointer_mut("/state/players").and_then(Value::as_array_mut).ok_or("нет списка игроков")?;
+    for p in players {
+        let o = p.as_object_mut().ok_or("игрок — не объект")?;
+        o.entry("stock").or_insert_with(|| serde_json::json!({ "steel": 150, "equipment": 60 }));
+    }
+    v["format"] = Value::from(3);
     Ok(v)
 }
 
