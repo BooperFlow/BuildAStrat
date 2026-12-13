@@ -1,3 +1,4 @@
 /target
 *.update
 /dist
+__pycache__/

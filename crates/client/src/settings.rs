@@ -206,6 +206,9 @@ impl Default for Settings {
 }
 
 pub fn config_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    return crate::android::files_dir().map(|d| d.join("config"));
+    #[allow(unreachable_code)]
     if cfg!(windows) {
         std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("BuildAStrat"))
     } else {

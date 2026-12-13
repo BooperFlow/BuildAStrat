@@ -1,6 +1,6 @@
 # BuildAStrat
 
-Пошаговая стратегия в современном сеттинге на **Rust** + **[macroquad](https://github.com/not-fl3/macroquad)**: лёгкий движок на OpenGL, быстро работает даже на встроенной графике. **Linux и Windows.**
+Пошаговая стратегия в современном сеттинге на **Rust** + **[macroquad](https://github.com/not-fl3/macroquad)**: лёгкий движок на OpenGL, быстро работает даже на встроенной графике. **Linux, Windows и Android.**
 
 ![игра](docs/screenshot.png)
 
@@ -17,6 +17,8 @@ curl -fsSL https://raw.githubusercontent.com/BooperFlow/BuildAStrat/main/install
 ```powershell
 irm https://raw.githubusercontent.com/BooperFlow/BuildAStrat/main/install.ps1 | iex
 ```
+
+**Android 7+:** скачайте на телефоне **[buildastrat-android.apk](https://github.com/BooperFlow/BuildAStrat/releases/latest/download/buildastrat-android.apk)** и откройте его (разрешите установку из браузера). Работает в вертикальной и горизонтальной ориентации. Управление: касание — выбрать, долгое нажатие — приказ (как правая кнопка мыши), два пальца — сдвиг карты и масштаб. Внизу кнопки «Магазин» и «Карта», справа — «Готово». Обновление: игра сама находит новую версию, кнопка «Перезапустить» скачивает APK — останется подтвердить установку (миры и настройки сохраняются).
 
 **Где миры:** в папке `saves` рядом с игрой — Windows: `%LOCALAPPDATA%\Programs\BuildAStrat\saves`, Linux: `~/.local/share/buildastrat/saves`. Их можно просто копировать; в «Загрузить игру» есть кнопка «Открыть папку».
 
@@ -127,10 +129,16 @@ cargo test --workspace
 # Windows из Linux:
 rustup target add x86_64-pc-windows-gnu && sudo apt install gcc-mingw-w64-x86-64
 cargo build --release --target x86_64-pc-windows-gnu -p buildastrat
+# Android (APK): Android SDK + NDK, cargo install cargo-quad-apk --version 0.1.4,
+# rustup target add aarch64-linux-android x86_64-linux-android; нужны Java 8 (для quad-apk) и 17 (d8).
+# Прокладки под новые SDK/NDK (сами SDK/NDK не меняются):
+tools/ndk-shim.sh $ANDROID_HOME/ndk/<версия> /tmp/ndk && tools/sdk-shim.sh $ANDROID_HOME /tmp/sdk
+cd crates/client && ANDROID_HOME=/tmp/sdk NDK_HOME=/tmp/ndk cargo quad-apk build --release --nosign
 ```
+Релизный APK подписывается постоянным ключом из секретов репозитория `ANDROID_KEYSTORE_B64` / `ANDROID_KEYSTORE_PASS` (без одного и того же ключа Android не даст обновиться поверх). Ключ в репозиторий не коммитится. cargo-quad-apk (cargo 1.61 внутри) читает только `Cargo.lock` v3 и не знает edition 2024: перед сборкой APK `sed -i 's/^version = 4$/version = 3/' Cargo.lock`, а зависимости на edition 2024 не добавлять (поэтому `zeroize` закреплён на 1.8).
 
 Иконка генерируется скриптом `python3 tools/make_icon.py`.
 
 ## Выпуск версии
 
-Поднимите `version` в `Cargo.toml`, затем `git tag vX.Y.Z && git push origin vX.Y.Z`. GitHub Actions соберёт Linux и Windows и опубликует релиз, а установленные копии игры обновятся сами.
+Поднимите `version` в `crates/*/Cargo.toml` и `version_code` (= мажор·10000 + минор·100 + патч) в `crates/client/Cargo.toml`, затем `git tag vX.Y.Z && git push origin vX.Y.Z`. GitHub Actions соберёт Linux, Windows и Android и опубликует релиз, а установленные копии игры обновятся сами.

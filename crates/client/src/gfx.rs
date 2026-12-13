@@ -7,10 +7,46 @@ use std::cell::Cell;
 
 thread_local! {
     static SCALE: Cell<f32> = const { Cell::new(1.0) };
+    /// Масштаб из настроек × плотность экрана платформы.
+    static USER: Cell<f32> = const { Cell::new(1.0) };
+}
+
+/// Базовая плотность: на Android — DisplayMetrics.density, иначе 1.
+fn platform_density() -> f32 {
+    #[cfg(target_os = "android")]
+    {
+        thread_local!(static D: Cell<f32> = const { Cell::new(0.0) });
+        let d = D.with(|c| c.get());
+        if d > 0.0 {
+            return d;
+        }
+        let d = crate::android::density().unwrap_or(2.0).clamp(1.0, 5.0);
+        D.with(|c| c.set(d));
+        return d;
+    }
+    #[allow(unreachable_code)]
+    1.0
 }
 
 pub fn set_ui_scale(s: f32) {
-    SCALE.with(|c| c.set(s.clamp(0.6, 2.0)));
+    let k = s.clamp(0.6, 2.0) * platform_density();
+    USER.with(|c| c.set(k));
+    SCALE.with(|c| c.set(k));
+}
+
+/// Временно уменьшить масштаб, чтобы окно w×h целиком влезло в экран
+/// (меню и большие окна на телефоне), и включить камеру интерфейса.
+pub fn fit_ui(w: f32, h: f32) {
+    let user = USER.with(|c| c.get());
+    let k = user.min(screen_width() / w).min(screen_height() / h).max(0.3);
+    SCALE.with(|c| c.set(k));
+    begin_ui();
+}
+
+/// Вернуть обычный масштаб.
+pub fn unfit_ui() {
+    let user = USER.with(|c| c.get());
+    SCALE.with(|c| c.set(user));
 }
 
 pub fn ui_scale() -> f32 {
@@ -28,6 +64,11 @@ pub fn uh() -> f32 {
 
 pub fn umouse() -> Vec2 {
     Vec2::from(mouse_position()) / ui_scale()
+}
+
+/// Компактная раскладка: телефон, вертикальный экран, маленькое окно.
+pub fn compact() -> bool {
+    uw() < 900.0 || uh() < 560.0
 }
 
 pub fn uclick(r: Rect) -> bool {
@@ -198,6 +239,10 @@ impl Gfx {
             }
         }
         let focused = *focus == Some(id);
+        #[cfg(target_os = "android")]
+        if focused && is_mouse_button_pressed(MouseButton::Left) && r.contains(umouse()) {
+            macroquad::miniquad::window::show_keyboard(true);
+        }
         draw_rectangle(r.x, r.y, r.w, r.h, Color::new(0.03, 0.06, 0.1, 1.0));
         draw_rectangle_lines(r.x, r.y, r.w, r.h, if focused { 2.0 } else { 1.0 }, if focused { GILT } else { GILT_DIM });
         let mut changed = false;

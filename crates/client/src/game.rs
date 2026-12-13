@@ -68,6 +68,9 @@ pub enum Action {
     /// Ответ на предупреждение об атаке своих.
     FriendlyFire(bool),
     Request(Request),
+    /// Компактная раскладка: шторка магазина и миникарта.
+    ToggleShop,
+    ToggleMap,
 }
 
 /// Всплывающий текст над картой (урон и т.п.).
@@ -103,6 +106,9 @@ pub struct App {
     pub tool: Option<Tool>,
     pub selection: Selection,
     pub shop_tab: usize,
+    /// Компактная раскладка: открыт ли магазин и миникарта.
+    pub shop_open: bool,
+    pub mm_open: bool,
     pub hover: Option<(Hex, usize)>,
     pub hover_since: f32,
     pub notes: Vec<Note>,
@@ -148,6 +154,8 @@ impl App {
             tool: None,
             selection: Selection::None,
             shop_tab: 0,
+            shop_open: false,
+            mm_open: false,
             hover: None,
             hover_since: 0.0,
             notes: Vec::new(),
@@ -239,6 +247,7 @@ impl App {
             begin_ui();
             self.draw_ui(st, &mut fr, blocked);
             end_ui();
+            unfit_ui();
         }
         self.ui_rects = std::mem::take(&mut fr.rects);
         for c in cmds {
@@ -436,7 +445,18 @@ impl App {
             }
             self.view.pos += d * 750.0 * self.settings.scroll_speed * dt / self.view.zoom;
         }
-        if !over_ui {
+        // два пальца: сдвиг и масштаб щипком (относительно центра между пальцами)
+        if let Some((c, dc, f)) = crate::touch::pinch() {
+            self.drag = None;
+            let before = self.view.s2w(c);
+            self.view.zoom = (self.view.zoom * f).clamp(MIN_ZOOM, MAX_ZOOM);
+            self.view.pos += before - self.view.s2w(c);
+            self.view.pos -= dc / self.view.zoom;
+        }
+        if crate::touch::multi() {
+            self.drag = None;
+        }
+        if !over_ui && !crate::touch::multi() {
             let (_, wy) = mouse_wheel();
             if wy != 0.0 {
                 let before = self.view.s2w(mouse);
@@ -460,7 +480,7 @@ impl App {
                     self.view.pos = d.cam - (mouse - d.start) / self.view.zoom;
                 }
             } else {
-                self.click = d.left && !d.moved;
+                self.click = d.left && !d.moved && !crate::touch::consumed();
                 if d.boxsel && d.moved {
                     let (a, b) = (d.start.min(mouse), d.start.max(mouse));
                     self.select_box(Rect::new(a.x, a.y, b.x - a.x, b.y - a.y));
@@ -533,7 +553,7 @@ impl App {
                     _ => Selection::Tile(hex),
                 };
             }
-            if is_mouse_button_pressed(MouseButton::Right) {
+            if crate::touch::rmb_pressed() {
                 let mut ids: Vec<u32> = self.group.clone();
                 if let Selection::Unit(id) = self.selection {
                     ids.insert(0, id);
@@ -575,7 +595,7 @@ impl App {
             return out;
         }
         if let Some(tool) = self.tool {
-            if is_mouse_button_pressed(MouseButton::Right) {
+            if crate::touch::rmb_pressed() {
                 self.tool = None;
                 return out;
             }
@@ -645,7 +665,7 @@ impl App {
                     _ => Selection::Tile(hex),
                 };
             }
-            if is_mouse_button_pressed(MouseButton::Right) {
+            if crate::touch::rmb_pressed() {
                 if let Selection::Unit(uid) = self.selection {
                     if my_turn && st.units.get(&uid).is_some_and(|u| u.owner == v) {
                         match st.slot(hex, slot) {
@@ -767,8 +787,19 @@ impl App {
                 self.tool = t;
                 if t.is_some() {
                     self.selection = Selection::None;
+                    // на телефоне шторка закрывается, чтобы открыть карту для постройки
+                    if crate::gfx::compact() {
+                        self.shop_open = false;
+                    }
                 }
             }
+            Action::ToggleShop => {
+                self.shop_open = !self.shop_open;
+                if self.shop_open {
+                    self.selection = Selection::None;
+                }
+            }
+            Action::ToggleMap => self.mm_open = !self.mm_open,
             Action::Select(s) => self.selection = s,
             Action::LookAt(p) => {
                 self.view.pos = p;

@@ -8,7 +8,58 @@ on:
 permissions:
   contents: write
 jobs:
+  android:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      # cargo-quad-apk ищет rt.jar => нужна Java 8; d8 и apksigner — Java 17
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: |
+            17
+            8
+      - name: cargo-quad-apk
+        run: cargo install --locked cargo-quad-apk --version 0.1.4
+      - name: versionCode совпадает с версией
+        run: |
+          V=$(grep -m1 '^version' crates/client/Cargo.toml | cut -d'"' -f2)
+          IFS=. read MA MI PA <<<"$V"
+          C=$(grep -m1 '^version_code' crates/client/Cargo.toml | tr -dc 0-9)
+          [ "$C" = "$((MA*10000 + MI*100 + PA))" ] || { echo "version_code $C не соответствует $V"; exit 1; }
+      - name: APK
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          tools/ndk-shim.sh "$NDK" "$RUNNER_TEMP/ndk"
+          D8_JAVA_HOME="$JAVA_HOME_17_X64" tools/sdk-shim.sh "$ANDROID_HOME" "$RUNNER_TEMP/sdk" 34.0.0
+          # cargo-quad-apk (cargo 1.61 внутри) понимает только lock-файл v3
+          sed -i 's/^version = 4$/version = 3/' Cargo.lock
+          cd crates/client
+          ANDROID_HOME="$RUNNER_TEMP/sdk" NDK_HOME="$RUNNER_TEMP/ndk" cargo quad-apk build --release --nosign
+      - name: Подпись постоянным ключом (секреты репозитория)
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+        run: |
+          [ -n "$KS_B64" ] || { echo "Нет секрета ANDROID_KEYSTORE_B64"; exit 1; }
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          printf '%s' "$KS_PASS" > "$RUNNER_TEMP/ks.pass"
+          mkdir -p dist
+          JAVA_HOME="$JAVA_HOME_17_X64" "$ANDROID_HOME/build-tools/34.0.0/apksigner" sign \
+            --ks "$RUNNER_TEMP/release.keystore" --ks-pass "file:$RUNNER_TEMP/ks.pass" --ks-key-alias buildastrat \
+            --out dist/buildastrat-android.apk target/android-artifacts/release/apk/buildastrat.apk
+          rm -f "$RUNNER_TEMP/release.keystore" "$RUNNER_TEMP/ks.pass"
+          JAVA_HOME="$JAVA_HOME_17_X64" "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify dist/buildastrat-android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: dist/buildastrat-android.apk
+
   build:
+    needs: android
     runs-on: ubuntu-22.04   # старая glibc => Linux-бинарник запускается на большинстве дистрибутивов
     steps:
       - uses: actions/checkout@v4
@@ -18,16 +69,20 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libx11-dev libxi-dev libgl1-mesa-dev libasound2-dev gcc-mingw-w64-x86-64 nsis
       - name: Тег совпадает с версией
         run: |
-          V=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          V=$(grep -m1 '^version' crates/client/Cargo.toml | cut -d'"' -f2)
           [ "v$V" = "$GITHUB_REF_NAME" ] || { echo "Тег $GITHUB_REF_NAME не равен v$V из Cargo.toml"; exit 1; }
       - run: cargo test --workspace --release
       - name: Linux
         run: cargo build --workspace --release
       - name: Windows (кросс-компиляция)
         run: cargo build --release --target x86_64-pc-windows-gnu -p buildastrat -p buildastrat-server
+      - uses: actions/download-artifact@v4
+        with:
+          name: apk
+          path: dist
       - name: Сборка артефактов
         run: |
-          mkdir dist
+          mkdir -p dist
           cp target/release/buildastrat dist/buildastrat-linux-x86_64
           cp target/release/buildastrat-server dist/buildastrat-server-linux-x86_64
           strip dist/buildastrat-linux-x86_64 dist/buildastrat-server-linux-x86_64
@@ -35,7 +90,7 @@ jobs:
           cp target/x86_64-pc-windows-gnu/release/buildastrat-server.exe dist/buildastrat-server-windows-x86_64.exe
           x86_64-w64-mingw32-strip dist/*.exe
           cp install.sh install.ps1 dist/
-          V=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          V=$(grep -m1 '^version' crates/client/Cargo.toml | cut -d'"' -f2)
           (cd installer && makensis -V2 -DVERSION="$V" -DSRC=../dist windows.nsi)
           cp assets/icon/icon_256.png dist/buildastrat.png
           (cd dist && sha256sum * > SHA256SUMS)

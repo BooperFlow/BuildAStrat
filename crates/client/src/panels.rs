@@ -38,14 +38,21 @@ impl App {
         }
 
         let cols = Tech::ALL.iter().map(|t| depth(*t)).max().unwrap_or(0) + 1;
-        let (nw, nh) = (196.0, 76.0);
+        // вертикальный экран: эпохи идут сверху вниз, а не слева направо
+        let tall = r.h > r.w;
+        let (nw, nh) = (if tall { 190.0 } else { 196.0 }, 76.0);
         let gap_x = ((r.w - 60.0 - nw * cols as f32) / (cols as f32 - 1.0)).max(14.0);
+        let gap_y = ((r.h - 120.0 - (nh + 24.0) * cols as f32) / (cols as f32 - 1.0)).clamp(14.0, 40.0);
+        let era_y = |c: usize| r.y + 104.0 + c as f32 * (nh + 24.0 + gap_y);
         let mut rows = vec![0usize; cols];
         let mut pos = std::collections::BTreeMap::new();
         for t in Tech::ALL {
             let c = depth(t);
-            let x = r.x + 30.0 + c as f32 * (nw + gap_x);
-            let y = r.y + 100.0 + rows[c] as f32 * (nh + 26.0);
+            let (x, y) = if tall {
+                (r.x + 24.0 + rows[c] as f32 * (nw + 12.0), era_y(c) + 20.0)
+            } else {
+                (r.x + 30.0 + c as f32 * (nw + gap_x), r.y + 100.0 + rows[c] as f32 * (nh + 26.0))
+            };
             rows[c] += 1;
             pos.insert(t, Rect::new(x, y, nw, nh));
         }
@@ -54,19 +61,31 @@ impl App {
             let to = pos[&t];
             for req in t.def().requires {
                 let from = pos[req];
-                let (a, b) = (vec2(from.x + from.w, from.y + from.h / 2.0), vec2(to.x, to.y + to.h / 2.0));
-                let mid = (a.x + b.x) / 2.0;
                 let col = if me.knows(*req) { alpha(GILT, 0.8) } else { alpha(TEXT_DIM, 0.4) };
-                draw_line(a.x, a.y, mid, a.y, 2.0, col);
-                draw_line(mid, a.y, mid, b.y, 2.0, col);
-                draw_line(mid, b.y, b.x, b.y, 2.0, col);
+                if tall {
+                    let (a, b) = (vec2(from.x + from.w / 2.0, from.y + from.h), vec2(to.x + to.w / 2.0, to.y));
+                    let mid = b.y - 26.0;
+                    draw_line(a.x, a.y, a.x, mid, 2.0, col);
+                    draw_line(a.x, mid, b.x, mid, 2.0, col);
+                    draw_line(b.x, mid, b.x, b.y, 2.0, col);
+                } else {
+                    let (a, b) = (vec2(from.x + from.w, from.y + from.h / 2.0), vec2(to.x, to.y + to.h / 2.0));
+                    let mid = (a.x + b.x) / 2.0;
+                    draw_line(a.x, a.y, mid, a.y, 2.0, col);
+                    draw_line(mid, a.y, mid, b.y, 2.0, col);
+                    draw_line(mid, b.y, b.x, b.y, 2.0, col);
+                }
             }
         }
         // эпохи
         for c in 0..cols {
             let first = Tech::ALL.iter().filter(|t| depth(**t) == c).map(|t| t.def().year).min().unwrap_or(1900);
-            let x = r.x + 30.0 + c as f32 * (nw + gap_x);
-            self.gfx.text(&format!("{first}-е"), x, r.y + 90.0, 13, GILT_DIM, true);
+            if tall {
+                self.gfx.text(&format!("{first}-е"), r.x + 24.0, era_y(c) + 12.0, 13, GILT_DIM, true);
+            } else {
+                let x = r.x + 30.0 + c as f32 * (nw + gap_x);
+                self.gfx.text(&format!("{first}-е"), x, r.y + 90.0, 13, GILT_DIM, true);
+            }
         }
         for t in Tech::ALL {
             let n = pos[&t];

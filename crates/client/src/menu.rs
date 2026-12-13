@@ -154,6 +154,16 @@ impl Menu {
         };
     }
 
+    /// Сколько места нужно текущей странице (для подгонки масштаба на телефоне).
+    pub fn need(&self) -> (f32, f32) {
+        match self.page {
+            Page::Main => (460.0, 720.0),
+            Page::Single => (680.0, 600.0),
+            Page::Load => (900.0, 640.0),
+            _ => (1000.0, 720.0),
+        }
+    }
+
     pub fn draw_bg(&self) {
         draw_map_backdrop(&self.bg, get_time() as f32);
     }

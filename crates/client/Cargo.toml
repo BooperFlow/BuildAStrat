@@ -1,18 +1,42 @@
 [package]
 name = "buildastrat"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
+version = "0.9.0"
+edition = "2021"
+license = "MIT"
 description = "Клиент BuildAStrat на macroquad"
 build = "build.rs"
 
 [dependencies]
-buildastrat-core.workspace = true
+buildastrat-core = { path = "../core" }
 buildastrat-server = { path = "../server" }
 macroquad = { version = "0.4", features = ["audio"] }
-serde.workspace = true
-serde_json.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 if-addrs = "0.13"
 
-[build-dependencies]
-winresource = "0.1"
+[target.'cfg(target_os = "android")'.dependencies]
+ndk-sys = "0.2"
+
+
+[package.metadata.android]
+package_name = "com.booperflow.buildastrat"
+label = "BuildAStrat"
+version_code = 900
+build_targets = ["aarch64-linux-android", "x86_64-linux-android"]
+res = "../../installer/android/res"
+icon = "@mipmap/ic_launcher"
+assets = "../../installer/android/assets"
+fullscreen = true
+android_version = 34
+target_sdk_version = 34
+min_sdk_version = 24
+
+[package.metadata.android.activity_attributes]
+"android:screenOrientation" = "fullUser"
+"android:exported" = "true"
+
+[[package.metadata.android.permission]]
+name = "android.permission.INTERNET"
+
+[[package.metadata.android.permission]]
+name = "android.permission.ACCESS_NETWORK_STATE"

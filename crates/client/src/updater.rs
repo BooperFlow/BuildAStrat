@@ -14,7 +14,9 @@ use std::thread;
 pub const REPO: &str = "BooperFlow/BuildAStrat";
 #[cfg(windows)]
 pub const ASSET: &str = "buildastrat-windows-x86_64.exe";
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
+pub const ASSET: &str = "buildastrat-android.apk";
+#[cfg(not(any(windows, target_os = "android")))]
 pub const ASSET: &str = "buildastrat-linux-x86_64";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -44,6 +46,9 @@ impl UpdateStatus {
 pub struct Updater {
     status: Arc<Mutex<UpdateStatus>>,
     exe: Option<PathBuf>,
+    /// Android: ссылка на APK новой версии.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    apk_url: Arc<Mutex<Option<String>>>,
 }
 
 fn parse_ver(s: &str) -> Vec<u64> {
@@ -95,6 +100,27 @@ fn install(tmp: &Path, exe: &Path) -> Result<(), String> {
     std::fs::rename(tmp, exe).map_err(|e| format!("нет прав на запись: {e}"))
 }
 
+/// Android: проверить версию; APK скачает браузер, установка — системным окном.
+#[cfg(target_os = "android")]
+fn run_android(apk: &Arc<Mutex<Option<String>>>) -> Result<UpdateStatus, String> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    let body = crate::android::http_get(&url)?;
+    let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let tag = json["tag_name"].as_str().ok_or("нет tag_name")?.to_string();
+    if parse_ver(&tag) <= parse_ver(VERSION) {
+        return Ok(UpdateStatus::UpToDate);
+    }
+    let asset_url = json["assets"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["name"] == ASSET))
+        .and_then(|x| x["browser_download_url"].as_str())
+        .ok_or("в релизе нет APK")?
+        .to_string();
+    *apk.lock().unwrap() = Some(asset_url);
+    Ok(UpdateStatus::Ready(tag))
+}
+
+#[allow(dead_code)]
 fn run(status: &Arc<Mutex<UpdateStatus>>, exe: PathBuf) -> Result<UpdateStatus, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let body = curl(&["-H", "Accept: application/vnd.github+json", &url])?;
@@ -129,7 +155,7 @@ impl Updater {
         if let Some(e) = &exe {
             let _ = std::fs::remove_file(e.with_extension("old"));
         }
-        Updater { status: Arc::new(Mutex::new(UpdateStatus::Disabled)), exe }
+        Updater { status: Arc::new(Mutex::new(UpdateStatus::Disabled)), exe, apk_url: Arc::new(Mutex::new(None)) }
     }
 
     /// Запустить проверку в фоне (если не идёт другая).
@@ -143,6 +169,16 @@ impl Updater {
             *s = UpdateStatus::Checking;
         }
         let st = self.status.clone();
+        #[cfg(target_os = "android")]
+        {
+            let apk = self.apk_url.clone();
+            let _ = exe;
+            thread::spawn(move || {
+                let res = run_android(&apk).unwrap_or_else(UpdateStatus::Failed);
+                *st.lock().unwrap() = res;
+            });
+        }
+        #[cfg(not(target_os = "android"))]
         thread::spawn(move || {
             let res = run(&st, exe).unwrap_or_else(UpdateStatus::Failed);
             *st.lock().unwrap() = res;
@@ -155,15 +191,24 @@ impl Updater {
 
     /// Перезапуск в новую версию с теми же аргументами.
     pub fn restart(&self) -> String {
+        #[cfg(target_os = "android")]
+        {
+            // скачать APK браузером; затем Android предложит установить
+            return match self.apk_url.lock().unwrap().clone() {
+                Some(u) => crate::android::open_url(&u).err().unwrap_or_else(|| "Скачивается обновление — установите его из уведомления".into()),
+                None => "Ссылка на обновление не найдена".into(),
+            };
+        }
+        #[allow(unreachable_code)]
         let Some(exe) = &self.exe else { return "неизвестен путь к игре".into() };
         let args: Vec<String> = std::env::args().skip(1).collect();
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "android")))]
         {
             use std::os::unix::process::CommandExt;
             let err = Command::new(exe).args(&args).exec();
             format!("Не удалось перезапустить: {err}")
         }
-        #[cfg(not(unix))]
+        #[cfg(any(not(unix), target_os = "android"))]
         {
             match Command::new(exe).args(&args).spawn() {
                 Ok(_) => std::process::exit(0),

@@ -35,14 +35,20 @@ pub fn saves_dir() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("BUILDASTRAT_SAVES") {
         return Some(PathBuf::from(dir));
     }
+    #[cfg(target_os = "android")]
+    #[allow(clippy::needless_return)]
+    return crate::android::files_dir().map(|d| d.join("saves"));
+    #[cfg(not(target_os = "android"))]
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    #[cfg(not(target_os = "android"))]
     if exe_dir.file_name().is_some_and(|n| n == "bin") && !cfg!(windows) {
         let home = std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
         return Some(home.join("buildastrat").join("saves"));
     }
-    Some(exe_dir.join("saves"))
+    #[cfg(not(target_os = "android"))]
+    return Some(exe_dir.join("saves"));
 }
 
 /// Старое место сохранений (до 0.6.0) — в папке настроек.
@@ -75,10 +81,14 @@ pub fn open_folder() {
     let Some(dir) = saves_dir() else { return };
     let _ = std::fs::create_dir_all(&dir);
     #[cfg(windows)]
-    let prog = "explorer";
-    #[cfg(not(windows))]
-    let prog = "xdg-open";
-    let _ = std::process::Command::new(prog).arg(&dir).spawn();
+    let prog = Some("explorer");
+    #[cfg(target_os = "android")]
+    let prog: Option<&str> = None;
+    #[cfg(not(any(windows, target_os = "android")))]
+    let prog = Some("xdg-open");
+    if let Some(prog) = prog {
+        let _ = std::process::Command::new(prog).arg(&dir).spawn();
+    }
 }
 
 /// Автосохранение с ротацией: хранится не больше `keep` последних.

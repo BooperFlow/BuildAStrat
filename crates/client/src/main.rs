@@ -7,6 +7,8 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(target_os = "android")]
+mod android;
 mod audio;
 mod backend;
 mod game;
@@ -19,6 +21,7 @@ mod render;
 mod saves;
 mod settings;
 mod theme;
+mod touch;
 mod ui;
 mod updater;
 mod view;
@@ -93,15 +96,18 @@ impl Shell {
     }
 
     fn frame(&mut self) {
+        touch::update();
         let blocked = self.settings_ui.is_some();
         let upd = self.updater.status();
         match &mut self.screen {
             Screen::Menu => {
                 clear_background(OCEAN);
                 self.menu.draw_bg();
-                begin_ui();
+                let (w, h) = self.menu.need();
+                fit_ui(w, h);
                 let out = if blocked { None } else { self.menu.frame(&self.gfx, &mut self.settings, &upd) };
                 end_ui();
+                unfit_ui();
                 if let Some(o) = out {
                     self.on_menu(o);
                 }
@@ -109,9 +115,10 @@ impl Shell {
             Screen::Lobby(lobby) => {
                 clear_background(OCEAN);
                 self.menu.draw_bg();
-                begin_ui();
+                fit_ui(1000.0, 720.0);
                 let (out, errors) = lobby.frame(&self.gfx);
                 end_ui();
+                unfit_ui();
                 for e in errors {
                     self.menu.error(e);
                 }
@@ -144,7 +151,7 @@ impl Shell {
             }
         }
 
-        begin_ui();
+        fit_ui(1000.0, 720.0);
         if let Some(ui) = &mut self.settings_ui {
             match ui.frame(&self.gfx, &upd.describe()) {
                 Some(SettingsResult::Apply(s)) => {
@@ -158,6 +165,7 @@ impl Shell {
         }
         self.update_banner(&upd);
         end_ui();
+        unfit_ui();
         if let Some(a) = &mut self.audio {
             a.update(self.settings.master_volume, self.settings.music_volume, self.settings.sfx_volume);
         }
@@ -254,14 +262,20 @@ impl Shell {
 
 fn window_conf() -> Conf {
     let s = Settings::load();
+    // отладка: BUILDASTRAT_WINDOW=411x914 — окно размером с телефон
+    let size = std::env::var("BUILDASTRAT_WINDOW").ok().and_then(|v| {
+        let (w, h) = v.split_once('x')?;
+        Some((w.parse().ok()?, h.parse().ok()?))
+    });
+    let (ww, wh) = size.unwrap_or((1600, 900));
     Conf {
         window_title: "BuildAStrat".to_string(),
-        window_width: 1600,
-        window_height: 900,
+        window_width: ww,
+        window_height: wh,
         window_resizable: true,
         // Windows: без этого при масштабе 125–150% система растягивает картинку и текст «мылится»
         high_dpi: true,
-        fullscreen: s.fullscreen && !has_flag("--windowed"),
+        fullscreen: s.fullscreen && !has_flag("--windowed") && size.is_none(),
         sample_count: s.msaa.max(1) as i32,
         icon: Some(Icon {
             small: *include_bytes!("../../../assets/icon/icon_16.rgba"),
@@ -309,6 +323,8 @@ fn debug_screen(shell: &mut Shell) {
             let cfg = buildastrat_core::GameConfig::default();
             let mut app = App::new(Backend::local(&cfg), shell.gfx.clone(), shell.settings.clone(), None);
             app.paused = std::env::var("BUILDASTRAT_SCREEN").as_deref() == Ok("pause");
+            app.shop_open = std::env::var_os("BUILDASTRAT_SHOP").is_some();
+            app.mm_open = std::env::var_os("BUILDASTRAT_MINIMAP").is_some();
             shell.screen = Screen::Game(Box::new(app));
         }
         Ok("host") => shell.on_menu(MenuOut::Host(buildastrat_server::ServerConfig {

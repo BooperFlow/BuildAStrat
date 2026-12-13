@@ -12,7 +12,14 @@ use buildastrat_core::tech::Tech;
 use buildastrat_core::{BuildingKind, Command, GameState, Infra, Slot, UnitKind};
 use macroquad::prelude::*;
 
-const TOP: f32 = 38.0;
+/// Высота верхней панели: в компактной раскладке — две строки.
+fn top_h() -> f32 {
+    if compact() {
+        70.0
+    } else {
+        38.0
+    }
+}
 
 fn mouse() -> Vec2 {
     umouse()
@@ -93,8 +100,15 @@ impl App {
             draw_rectangle_lines(a.x / k, a.y / k, (b.x - a.x) / k, (b.y - a.y) / k, 1.5, GILT);
         }
         self.draw_top_bar(st, fr);
-        self.draw_shop(st, fr);
-        self.draw_minimap(st, fr);
+        if compact() {
+            self.draw_compact_bar(fr);
+        }
+        if !compact() || self.shop_open {
+            self.draw_shop(st, fr);
+        }
+        if !compact() || (self.mm_open && self.selection == Selection::None && !self.shop_open) {
+            self.draw_minimap(st, fr);
+        }
         self.draw_end_turn(st, fr);
         self.draw_selection(st, fr);
         self.draw_notes();
@@ -113,6 +127,15 @@ impl App {
                 fr.actions.push(Action::Request(Request::ToMenu));
             }
             return;
+        }
+        // большие окна на маленьком экране — уменьшаем, чтобы влезли целиком
+        let modal = self.friendly_confirm.is_some() || self.show_tech || self.show_diplo || self.paused || self.handover.is_some() || st.winner.is_some() || self.show_help;
+        if modal && compact() {
+            if uh() > uw() {
+                fit_ui(880.0, 1000.0);
+            } else {
+                fit_ui(1100.0, 720.0);
+            }
         }
         if let Some(cmd) = &self.friendly_confirm {
             match cmd {
@@ -146,11 +169,14 @@ impl App {
 
     fn draw_top_bar(&self, st: &GameState, fr: &mut Frame) {
         let sw = uw();
-        let r = Rect::new(0.0, 0.0, sw, TOP);
+        let th = top_h();
+        let r = Rect::new(0.0, 0.0, sw, th);
         fr.rects.push(r);
-        draw_rectangle(0.0, 0.0, sw, TOP, Color::new(0.04, 0.08, 0.13, 0.97));
-        draw_rectangle(0.0, 0.0, sw, TOP * 0.45, Color::new(1.0, 1.0, 1.0, 0.03));
-        draw_line(0.0, TOP, sw, TOP, 2.0, GILT_DIM);
+        draw_rectangle(0.0, 0.0, sw, th, Color::new(0.04, 0.08, 0.13, 0.97));
+        draw_rectangle(0.0, 0.0, sw, 17.0, Color::new(1.0, 1.0, 1.0, 0.03));
+        draw_line(0.0, th, sw, th, 2.0, GILT_DIM);
+        // в компактной раскладке правая группа — во второй строке
+        let ry = if compact() { 32.0 } else { 0.0 };
 
         let Some(v) = self.backend.viewer() else { return };
         let p = &st.players[v as usize];
@@ -163,12 +189,17 @@ impl App {
             x += 24.0;
             self.gfx.text(&main, x, y, 17, TEXT, true);
             x += self.gfx.text_w(&main, 17, true) + 5.0;
-            if !extra.is_empty() {
+            // узкий экран: без изменений за ход (они в подсказке по нажатию)
+            let narrow = uw() < 640.0;
+            if narrow {
+                x -= 10.0;
+            }
+            if !extra.is_empty() && !narrow {
                 self.gfx.text(&extra, x, y, 14, extra_col, false);
                 x += self.gfx.text_w(&extra, 14, false);
             }
             x += 22.0;
-            if Rect::new(start, 0.0, x - start, TOP).contains(mouse()) {
+            if Rect::new(start, 0.0, x - start, 38.0).contains(mouse()) {
                 fr.tooltip = tip.lines().map(|l| (l.to_string(), TEXT)).collect();
             }
         };
@@ -179,8 +210,12 @@ impl App {
             let fd = e.fuel_delta();
             item(Res::Fuel, p.fuel.to_string(), format!("({})", signed(fd)), col(fd), &format!("Топливо на складе\nНПЗ: +{}, ТЭС: −{}\nТехника тратит 1 за переход", e.fuel_prod, e.fuel_used));
             item(Res::Power, format!("{}/{}", e.power_used, e.power_prod), String::new(), TEXT, "Энергия: потребление / выработка\nРаспределяется по ЛЭП");
-            item(Res::Water, format!("{}/{}", e.water_used, e.water_prod), String::new(), TEXT, "Вода: потребление / подача\nРаспределяется по водопроводу");
-            item(Res::Crude, format!("{}/{}", e.crude_used, e.crude_prod), String::new(), TEXT, "Сырая нефть: переработка / добыча\nИдёт по нефтепроводу");
+            if !compact() {
+                item(Res::Water, format!("{}/{}", e.water_used, e.water_prod), String::new(), TEXT, "Вода: потребление / подача\nРаспределяется по водопроводу");
+            }
+            if !compact() {
+                item(Res::Crude, format!("{}/{}", e.crude_used, e.crude_prod), String::new(), TEXT, "Сырая нефть: переработка / добыча\nИдёт по нефтепроводу");
+            }
             let g = e.pop_growth;
             item(
                 Res::Population,
@@ -212,13 +247,13 @@ impl App {
 
         // справа: ход и текущий игрок
         let cur = p;
-        let help = Rect::new(sw - 40.0, 6.0, 30.0, 26.0);
+        let help = Rect::new(sw - 40.0, 6.0 + ry, 30.0, 26.0);
         if self.gfx.button(help, "?", true) {
             fr.actions.push(Action::Help);
         }
         // дипломатия (значок, если есть предложения нам)
         let incoming = st.proposals.iter().any(|(_, to)| *to == v);
-        let dr = Rect::new(sw - 172.0, 6.0, 124.0, 26.0);
+        let dr = Rect::new(sw - 172.0, 6.0 + ry, 124.0, 26.0);
         if self.gfx.button(dr, "Дипломатия", true) {
             fr.actions.push(Action::Diplomacy(true));
         }
@@ -237,7 +272,7 @@ impl App {
             None => ("Выберите исследование".to_string(), 0.0),
         };
         let rw = self.gfx.text_w(&label, 13, true) + 46.0;
-        let rr = Rect::new(dr.x - rw - 8.0, 5.0, rw, 28.0);
+        let rr = Rect::new(dr.x - rw - 8.0, 5.0 + ry, rw, 28.0);
         let hov = rr.contains(mouse());
         draw_rectangle(rr.x, rr.y, rr.w, rr.h, if hov { PANEL_HI } else { Color::new(0.05, 0.12, 0.2, 1.0) });
         draw_rectangle(rr.x, rr.y + rr.h - 3.0, rr.w * frac.clamp(0.0, 1.0), 3.0, SCIENCE);
@@ -254,12 +289,12 @@ impl App {
         let mut rx = rr.x - 14.0;
         let nw = self.gfx.text_w(&cur.name, 16, true);
         rx -= nw;
-        self.gfx.text(&cur.name, rx, y, 16, rgb(cur.color), true);
+        self.gfx.text(&cur.name, rx, y + ry, 16, rgb(cur.color), true);
         rx -= 20.0;
-        draw_rectangle(rx, 12.0, 12.0, 12.0, rgb(cur.color));
-        draw_rectangle_lines(rx, 12.0, 12.0, 12.0, 1.0, GILT);
+        draw_rectangle(rx, 12.0 + ry, 12.0, 12.0, rgb(cur.color));
+        draw_rectangle_lines(rx, 12.0 + ry, 12.0, 12.0, 1.0, GILT);
         rx -= 16.0 + self.gfx.text_w(&t, 16, true);
-        self.gfx.text(&t, rx, y, 16, GILT, true);
+        self.gfx.text(&t, rx, y + ry, 16, GILT, true);
         let _ = rx;
     }
 
@@ -323,12 +358,15 @@ impl App {
         };
         let rows = items.iter().filter(|i| !matches!(i, Item::Head(_))).count();
         let heads = items.len() - rows;
-        let row_h = if rows > 9 { 35.0 } else { 42.0 };
+        let row_h: f32 = if rows > 9 { 35.0 } else { 42.0 };
         let head_h = 22.0;
-        let w = 330.0;
+        let w = 330.0_f32.min(uw() - 20.0);
         let top = 108.0;
+        let (bottom, avail) = if compact() { (Self::compact_bottom(), Self::compact_bottom() - top_h() - 8.0) } else { (uh() - 10.0, uh() - top_h() - 20.0) };
+        // не влезает по высоте — ужимаем строки
+        let row_h = row_h.min(((avail - top - head_h * heads as f32 - 8.0) / rows as f32).max(26.0));
         let h = top + row_h * rows as f32 + head_h * heads as f32 + 8.0;
-        let r = Rect::new(10.0, uh() - h - 10.0, w, h);
+        let r = Rect::new(10.0, bottom - h, w, h);
         fr.rects.push(r);
         panel(r);
         self.gfx.text("МАГАЗИН", r.x + 14.0, r.y + 26.0, 18, GILT, true);
@@ -536,7 +574,43 @@ impl App {
     // ---------- миникарта + кнопка хода (справа снизу) ----------
 
     fn minimap_rect() -> Rect {
+        if compact() {
+            let w = 200.0_f32.min(uw() * 0.5);
+            return Rect::new(uw() - w - 10.0, Self::compact_bottom() - 140.0, w, 140.0);
+        }
         Rect::new(uw() - 270.0, uh() - 190.0, 260.0, 180.0)
+    }
+
+    /// Компактная раскладка: нижняя граница панелей над нижней строкой кнопок.
+    fn compact_bottom() -> f32 {
+        uh() - 68.0
+    }
+
+    /// Кнопка хода: центр и радиус.
+    fn end_turn_anchor() -> (Vec2, f32) {
+        if compact() {
+            let rad = 27.0;
+            return (vec2(uw() - 14.0 - rad, uh() - 8.0 - rad - 2.0), rad);
+        }
+        let mm = Self::minimap_rect();
+        let rad = 46.0;
+        (vec2(uw() - 18.0 - rad, mm.y - 14.0 - rad), rad)
+    }
+
+    /// Нижняя строка телефона: «Магазин» и «Карта».
+    fn draw_compact_bar(&self, fr: &mut Frame) {
+        let y = uh() - 56.0;
+        let shop = Rect::new(10.0, y, 96.0, 46.0);
+        let map = Rect::new(112.0, y, 76.0, 46.0);
+        for (r, label, on, act) in [(shop, "Магазин", self.shop_open, Action::ToggleShop), (map, "Карта", self.mm_open, Action::ToggleMap)] {
+            fr.rects.push(r);
+            draw_rectangle(r.x, r.y, r.w, r.h, if on { Color::new(0.20, 0.30, 0.42, 1.0) } else { PANEL });
+            draw_rectangle_lines(r.x, r.y, r.w, r.h, 1.5, if on { GILT } else { GILT_DIM });
+            self.gfx.text_c(label, r.x + r.w / 2.0, r.y + r.h / 2.0, 15, if on { GILT } else { TEXT }, true);
+            if clicked(r) {
+                fr.actions.push(act);
+            }
+        }
     }
 
     fn draw_minimap(&self, st: &GameState, fr: &mut Frame) {
@@ -584,18 +658,23 @@ impl App {
 
     /// Реальное время: вместо кнопки хода — таймер цикла экономики и скорость.
     fn draw_rt_clock(&self, st: &GameState, fr: &mut Frame) {
-        let mm = Self::minimap_rect();
-        let rad = 46.0;
-        let c = vec2(uw() - 18.0 - rad, mm.y - 14.0 - rad);
+        let (c, rad) = Self::end_turn_anchor();
         let f = (st.clock / buildastrat_core::rts::ROUND_SECS).clamp(0.0, 1.0);
         let left = (buildastrat_core::rts::ROUND_SECS - st.clock).max(0.0);
-        let banner = Rect::new(c.x - rad - 250.0 + 14.0, c.y - 22.0, 250.0, 44.0);
-        fr.rects.push(banner);
+        // на телефоне — без плашки; кнопки скорости слева от таймера
+        let banner = if compact() {
+            Rect::new(c.x - rad - 4.0 * 44.0 - 6.0, c.y - 18.0 + 36.0, 4.0 * 44.0, 0.0)
+        } else {
+            Rect::new(c.x - rad - 250.0 + 14.0, c.y - 22.0, 250.0, 44.0)
+        };
         fr.rects.push(Rect::new(c.x - rad, c.y - rad, rad * 2.0, rad * 2.0));
-        draw_rectangle(banner.x, banner.y, banner.w, banner.h, PANEL);
-        draw_rectangle_lines(banner.x, banner.y, banner.w, banner.h, 1.5, GILT_DIM);
-        self.gfx.text(&format!("ЦИКЛ {} · RTS", st.turn), banner.x + 14.0, banner.y + 20.0, 14, GILT, true);
-        self.gfx.text(&format!("доход и исследования через {left:.0} с"), banner.x + 14.0, banner.y + 36.0, 12, TEXT_DIM, false);
+        if !compact() {
+            fr.rects.push(banner);
+            draw_rectangle(banner.x, banner.y, banner.w, banner.h, PANEL);
+            draw_rectangle_lines(banner.x, banner.y, banner.w, banner.h, 1.5, GILT_DIM);
+            self.gfx.text(&format!("ЦИКЛ {} · RTS", st.turn), banner.x + 14.0, banner.y + 20.0, 14, GILT, true);
+            self.gfx.text(&format!("доход и исследования через {left:.0} с"), banner.x + 14.0, banner.y + 36.0, 12, TEXT_DIM, false);
+        }
         draw_circle(c.x, c.y, rad + 4.0, Color::new(0.03, 0.06, 0.1, 1.0));
         draw_circle(c.x, c.y, rad - 3.0, Color::new(0.10, 0.2, 0.3, 1.0));
         // кольцо прогресса цикла
@@ -605,12 +684,18 @@ impl App {
             let a1 = (-90.0 + (i + 1) as f32 * 360.0 / n as f32).to_radians();
             draw_line(c.x + a0.cos() * rad, c.y + a0.sin() * rad, c.x + a1.cos() * rad, c.y + a1.sin() * rad, 6.0, GILT);
         }
-        self.gfx.text_c(&format!("{left:.0}"), c.x, c.y, 26, TEXT, true);
+        self.gfx.text_c(&format!("{left:.0}"), c.x, c.y, if compact() { 18 } else { 26 }, TEXT, true);
         // скорость (одиночная игра)
         if let Some(sp) = self.backend.speed() {
             let opts = [(0.0, "‖"), (1.0, "x1"), (2.0, "x2"), (4.0, "x4")];
             for (i, (v, l)) in opts.iter().enumerate() {
-                let r = Rect::new(banner.x + i as f32 * 52.0, banner.y - 36.0, 48.0, 30.0);
+                let r = if compact() {
+                    // в нижней строке, если влезает справа от «Магазин/Карта»
+                    let x = (banner.x + i as f32 * 44.0).max(196.0 + i as f32 * 44.0);
+                    Rect::new(x, uh() - 50.0, 40.0, 34.0)
+                } else {
+                    Rect::new(banner.x + i as f32 * 52.0, banner.y - 36.0, 48.0, 30.0)
+                };
                 fr.rects.push(r);
                 let act = (sp - v).abs() < 0.01;
                 draw_rectangle(r.x, r.y, r.w, r.h, if act { Color::new(0.25, 0.22, 0.12, 1.0) } else { PANEL });
@@ -629,9 +714,7 @@ impl App {
             self.draw_rt_clock(st, fr);
             return;
         }
-        let mm = Self::minimap_rect();
-        let rad = 46.0;
-        let c = vec2(uw() - 18.0 - rad, mm.y - 14.0 - rad);
+        let (c, rad) = Self::end_turn_anchor();
         let my = self.my_turn_in(st);
         let ready_units = self.backend.viewer().map_or(0, |v| st.units.values().filter(|u| u.owner == v && u.moves > 0 && !u.attacked).count());
         let (title, sub) = if st.winner.is_some() {
@@ -660,18 +743,46 @@ impl App {
             let humans = st.players.iter().filter(|p| !p.ai && !p.defeated && !p.away).count();
             ("ВЫ ГОТОВЫ — ЖДЁМ ДРУГИХ".to_string(), format!("Готовы {}/{} · ждём: {}", humans - waiting.len(), humans, names.join(", ")))
         };
-        let bw = (self.gfx.text_w(&title, 15, true).max(self.gfx.text_w(&sub, 12, false)) + 40.0).max(200.0);
-        let banner = Rect::new(c.x - rad - bw + 14.0, c.y - 22.0, bw, 44.0);
+        // телефон: короткая надпись без подсказки
+        let (title, sub) = if compact() {
+            let t = if title.starts_with("ТОЧНО") {
+                "ТОЧНО?"
+            } else if title.starts_with("ГОТОВО") {
+                "ГОТОВО"
+            } else if title.starts_with("ИГРА") {
+                "КОНЕЦ"
+            } else if title.starts_with("ПЕРЕДАЧА") {
+                "ПЕРЕДАЧА"
+            } else if title.starts_with("ХОДИТ") {
+                "БОТЫ…"
+            } else {
+                "ЖДЁМ…"
+            };
+            (t.to_string(), String::new())
+        } else {
+            (title, sub)
+        };
+        let bw = if compact() {
+            self.gfx.text_w(&title, 15, true) + 34.0
+        } else {
+            (self.gfx.text_w(&title, 15, true).max(self.gfx.text_w(&sub, 12, false)) + 40.0).max(200.0)
+        };
+        let banner = if compact() {
+            Rect::new(c.x - rad - bw + 10.0, c.y - 18.0, bw, 36.0)
+        } else {
+            Rect::new(c.x - rad - bw + 14.0, c.y - 22.0, bw, 44.0)
+        };
         draw_rectangle(banner.x, banner.y, banner.w, banner.h, PANEL);
         draw_rectangle_lines(banner.x, banner.y, banner.w, banner.h, 1.5, GILT_DIM);
-        self.gfx.text(&title, banner.x + 14.0, banner.y + 20.0, 15, if my { GILT } else { TEXT_DIM }, true);
+        let ty = if compact() { banner.y + 23.0 } else { banner.y + 20.0 };
+        self.gfx.text(&title, banner.x + 12.0, ty, 15, if my { GILT } else { TEXT_DIM }, true);
         self.gfx.text(&sub, banner.x + 14.0, banner.y + 36.0, 12, TEXT_DIM, false);
         // отмена последнего приказа (пока не нажато «Готово»)
         let orders = self.backend.viewer().map_or(0, |v| st.orders_of(v));
         if my && orders > 0 {
-            let ur = Rect::new(banner.x, banner.y - 36.0, 190.0, 30.0);
+            let ur = if compact() { Rect::new(uw() - 130.0, Self::compact_bottom() - 36.0, 120.0, 32.0) } else { Rect::new(banner.x, banner.y - 36.0, 190.0, 30.0) };
             fr.rects.push(ur);
-            if self.gfx.button(ur, "↶ Отменить приказ", true) {
+            if self.gfx.button(ur, if compact() { "↶ Отменить" } else { "↶ Отменить приказ" }, true) {
                 fr.actions.push(Action::Cmd(Command::UndoOrder));
             }
             if ur.contains(mouse()) {
@@ -690,14 +801,20 @@ impl App {
         draw_circle(c.x, c.y, rad - 3.0, if my && hov { Color::new(0.20, 0.36, 0.52, 1.0) } else if my { Color::new(0.12, 0.25, 0.38, 1.0) } else { Color::new(0.12, 0.14, 0.17, 1.0) });
         draw_circle_lines(c.x, c.y, rad - 9.0, 1.0, alpha(GILT, 0.4));
         let ac = if my { WHITE } else { TEXT_DIM };
-        draw_rectangle(c.x - 20.0, c.y - 7.0, 20.0, 14.0, ac);
-        draw_triangle(c + vec2(0.0, -18.0), c + vec2(0.0, 18.0), c + vec2(22.0, 0.0), ac);
+        let k = rad / 46.0;
+        draw_rectangle(c.x - 20.0 * k, c.y - 7.0 * k, 20.0 * k, 14.0 * k, ac);
+        draw_triangle(c + vec2(0.0, -18.0) * k, c + vec2(0.0, 18.0) * k, c + vec2(22.0, 0.0) * k, ac);
         if my && hov && is_mouse_button_pressed(MouseButton::Left) {
             fr.actions.push(Action::EndTurn);
         }
     }
 
     // ---------- панель выбора ----------
+
+    /// Есть ли отменяемые приказы (над панелью выбора — кнопка «Отменить»).
+    fn orders_pending(&self, st: &GameState) -> bool {
+        !st.is_realtime() && self.my_turn_in(st) && self.backend.viewer().is_some_and(|v| st.orders_of(v) > 0)
+    }
 
     fn draw_selection(&self, st: &GameState, fr: &mut Frame) {
         if self.selection == Selection::None {
@@ -706,8 +823,13 @@ impl App {
         let viewer = self.backend.viewer();
         let my_turn = self.my_turn_in(st);
         let mm = Self::minimap_rect();
-        let w = 380.0;
-        let r = Rect::new((mm.x - w - 10.0).max(350.0), uh() - 160.0, w, 150.0);
+        let w: f32 = 380.0;
+        let r = if compact() {
+            let w = w.min(uw() - 12.0);
+            Rect::new((uw() - w) / 2.0, Self::compact_bottom() - 150.0 - if self.orders_pending(st) { 40.0 } else { 0.0 }, w, 150.0)
+        } else {
+            Rect::new((mm.x - w - 10.0).max(350.0), uh() - 160.0, w, 150.0)
+        };
         fr.rects.push(r);
         panel(r);
         let pc = vec2(r.x + 58.0, r.y + 75.0);
@@ -885,7 +1007,7 @@ impl App {
 
     fn draw_notes(&self) {
         let x = uw() - 370.0;
-        let mut y = TOP + 10.0;
+        let mut y = top_h() + 10.0;
         for n in self.notes.iter().rev() {
             let age = self.time - n.born;
             let life = self.settings.notif_seconds;
