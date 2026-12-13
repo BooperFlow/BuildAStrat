@@ -1,0 +1,445 @@
+//! Главное меню, настройка одиночной игры, сетевое меню и лобби.
+
+use crate::backend::Backend;
+use crate::gfx::*;
+use crate::netinfo::{local_addrs, LocalAddr};
+use crate::settings::Settings;
+use crate::theme::*;
+use crate::updater::{UpdateStatus, VERSION};
+use crate::view::{corner, hex_center};
+use buildastrat_core::state::PLAYER_COLORS;
+use buildastrat_core::{GameConfig, Map, MapSize, PlayerSetup};
+use buildastrat_server::{ServerConfig, ServerHandle};
+use macroquad::prelude::*;
+
+pub enum MenuOut {
+    Local(GameConfig),
+    Host(ServerConfig),
+    Join(String),
+    Settings,
+    Quit,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Page {
+    Main,
+    Single,
+    Multi,
+}
+
+const SLOT_OPTS: [&str; 3] = ["Компьютер", "Человек (этот ПК)", "Закрыт"];
+
+pub struct Menu {
+    page: Page,
+    bg: Map,
+    logo: Texture2D,
+    map_idx: usize,
+    seed: String,
+    slots: [usize; 3],
+    host_humans: usize,
+    host_ai: usize,
+    host_map: usize,
+    port: String,
+    address: String,
+    focus: Option<u32>,
+    pub error: Option<(String, f64)>,
+}
+
+pub fn random_seed() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64 % 1_000_000).unwrap_or(2026)
+}
+
+pub fn logo() -> Texture2D {
+    let t = Texture2D::from_file_with_format(include_bytes!("../../../assets/icon/icon_256.png"), Some(ImageFormat::Png));
+    t.set_filter(FilterMode::Linear);
+    t
+}
+
+/// Фон из сгенерированной карты, медленно плывущий.
+pub fn draw_map_backdrop(map: &Map, t: f32) {
+    let z = 0.9;
+    let s = crate::view::HEX * z;
+    let off = vec2(-200.0 + (t * 8.0) % 600.0, -120.0);
+    for (i, tile) in map.tiles.iter().enumerate() {
+        let c = hex_center(map.hex_at(i)) * z + off;
+        if c.x < -s * 2.0 || c.y < -s * 2.0 || c.x > screen_width() + s * 2.0 || c.y > screen_height() + s * 2.0 {
+            continue;
+        }
+        let base = terrain_color(tile.terrain);
+        for k in 0..6 {
+            draw_triangle(c, c + corner(k) * s, c + corner(k + 1) * s, shade(base, [1.0, 0.95, 0.91, 0.94, 0.97, 1.03][k]));
+        }
+    }
+    draw_rectangle(0.0, 0.0, screen_width(), screen_height(), Color::new(0.02, 0.05, 0.09, 0.72));
+}
+
+impl Menu {
+    pub fn new(settings: &Settings) -> Self {
+        let (bg, _) = Map::generate(44, 30, random_seed(), 0);
+        Menu {
+            page: Page::Main,
+            bg,
+            logo: logo(),
+            map_idx: MapSize::ALL.iter().position(|m| *m == settings.map_size).unwrap_or(1),
+            seed: random_seed().to_string(),
+            slots: [0, 2, 2],
+            host_humans: 0,
+            host_ai: 0,
+            host_map: MapSize::ALL.iter().position(|m| *m == settings.map_size).unwrap_or(1),
+            port: settings.port.to_string(),
+            address: settings.last_address.clone(),
+            focus: None,
+            error: None,
+        }
+    }
+
+    pub fn error(&mut self, e: impl Into<String>) {
+        self.error = Some((e.into(), get_time()));
+    }
+
+    /// Только для отладочных скриншотов.
+    pub fn debug_page(&mut self, p: &str) {
+        self.page = match p {
+            "single" => Page::Single,
+            "multi" => Page::Multi,
+            _ => Page::Main,
+        };
+    }
+
+    pub fn draw_bg(&self) {
+        draw_map_backdrop(&self.bg, get_time() as f32);
+    }
+
+    /// Рисует меню (в координатах UI) и возвращает выбор игрока.
+    pub fn frame(&mut self, g: &Gfx, settings: &mut Settings, upd: &UpdateStatus) -> Option<MenuOut> {
+        let out = match self.page {
+            Page::Main => self.main_page(g),
+            Page::Single => self.single_page(g, settings),
+            Page::Multi => self.multi_page(g, settings),
+        };
+        g.text(&format!("Версия {VERSION}"), 16.0, uh() - 16.0, 13, TEXT_DIM, false);
+        let us = upd.describe();
+        g.text(&us, uw() - g.text_w(&us, 13, false) - 16.0, uh() - 16.0, 13, TEXT_DIM, false);
+        if let Some((e, t)) = &self.error {
+            if get_time() - t < 8.0 {
+                let w = g.text_w(e, 15, false) + 40.0;
+                let r = Rect::new((uw() - w) / 2.0, uh() - 80.0, w, 40.0);
+                panel(r);
+                g.text_c(e, r.x + r.w / 2.0, r.y + r.h / 2.0, 15, BAD, false);
+            }
+        }
+        out
+    }
+
+    fn title(&self, g: &Gfx, y: f32) {
+        let size = 150.0;
+        draw_texture_ex(&self.logo, uw() / 2.0 - size / 2.0, y, WHITE, DrawTextureParams { dest_size: Some(vec2(size, size)), ..Default::default() });
+        g.text_c("BUILDASTRAT", uw() / 2.0, y + size + 34.0, 46, GILT, true);
+        g.text_c("пошаговая стратегия современности", uw() / 2.0, y + size + 74.0, 16, TEXT_DIM, false);
+    }
+
+    fn main_page(&mut self, g: &Gfx) -> Option<MenuOut> {
+        let top = (uh() / 2.0 - 330.0).max(20.0);
+        self.title(g, top);
+        let bw = 340.0;
+        let x = uw() / 2.0 - bw / 2.0;
+        let mut y = top + 280.0;
+        let mut out = None;
+        for (label, act) in [("Одиночная игра", 0), ("Сетевая игра", 1), ("Настройки", 2), ("Выход", 3)] {
+            if g.button_sized(Rect::new(x, y, bw, 52.0), label, true, 18) {
+                match act {
+                    0 => self.page = Page::Single,
+                    1 => self.page = Page::Multi,
+                    2 => out = Some(MenuOut::Settings),
+                    _ => out = Some(MenuOut::Quit),
+                }
+            }
+            y += 64.0;
+        }
+        if is_key_pressed(KeyCode::Escape) {
+            out = Some(MenuOut::Quit);
+        }
+        out
+    }
+
+    fn single_page(&mut self, g: &Gfx, settings: &Settings) -> Option<MenuOut> {
+        let (w, h) = (660.0, 520.0);
+        let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
+        panel(r);
+        g.text("ОДИНОЧНАЯ ИГРА", r.x + 28.0, r.y + 42.0, 22, GILT, true);
+        let lx = r.x + 28.0;
+        let cx = r.x + 330.0;
+        let mut y = r.y + 70.0;
+
+        g.text("Карта", lx, y + 22.0, 16, TEXT, false);
+        let opts: Vec<&str> = MapSize::ALL.iter().map(|m| m.name()).collect();
+        g.choice(Rect::new(cx, y, 300.0, 34.0), &mut self.map_idx, &opts);
+        y += 50.0;
+        g.text("Зерно карты", lx, y + 22.0, 16, TEXT, false);
+        g.text_field(Rect::new(cx, y, 190.0, 34.0), &mut self.seed, 10, &mut self.focus, 9, digit_char);
+        if g.button(Rect::new(cx + 200.0, y, 100.0, 34.0), "Случайно", true) {
+            self.seed = random_seed().to_string();
+        }
+        y += 64.0;
+
+        g.text("Участники", lx, y + 16.0, 17, GILT, true);
+        y += 32.0;
+        let player_row = |y: f32, i: usize| {
+            let c = PLAYER_COLORS[i];
+            draw_rectangle(lx, y + 8.0, 18.0, 18.0, rgb(c));
+            draw_rectangle_lines(lx, y + 8.0, 18.0, 18.0, 1.0, GILT);
+        };
+        player_row(y, 0);
+        g.text(&format!("{} (вы)", settings.name), lx + 30.0, y + 23.0, 16, TEXT, true);
+        g.text("Человек", cx + 110.0, y + 23.0, 15, TEXT_DIM, false);
+        y += 46.0;
+        for i in 0..3 {
+            player_row(y, i + 1);
+            g.text(&format!("Игрок {}", i + 2), lx + 30.0, y + 23.0, 16, if self.slots[i] == 2 { TEXT_DIM } else { TEXT }, false);
+            g.choice(Rect::new(cx, y, 300.0, 34.0), &mut self.slots[i], &SLOT_OPTS);
+            y += 46.0;
+        }
+        for l in g.wrap("«Человек (этот ПК)» — игра по очереди за одним компьютером, ход передаётся с экраном-заставкой.", 13, w - 56.0) {
+            g.text(&l, lx, y + 16.0, 13, TEXT_DIM, false);
+            y += 18.0;
+        }
+
+        let players = 1 + self.slots.iter().filter(|s| **s != 2).count();
+        let by = r.y + r.h - 60.0;
+        if g.button(Rect::new(r.x + 28.0, by, 160.0, 38.0), "Назад", true) || (is_key_pressed(KeyCode::Escape) && self.focus.is_none()) {
+            self.page = Page::Main;
+        }
+        if g.button_sized(Rect::new(r.x + r.w - 228.0, by, 200.0, 38.0), "Начать", players >= 2, 16) {
+            let mut setups = vec![PlayerSetup::human(settings.name.clone())];
+            let (mut ai_n, mut hum_n) = (0, 1);
+            for s in self.slots {
+                match s {
+                    0 => {
+                        ai_n += 1;
+                        setups.push(PlayerSetup::ai(format!("Компьютер {ai_n}")));
+                    }
+                    1 => {
+                        hum_n += 1;
+                        setups.push(PlayerSetup::human(format!("Игрок {hum_n}")));
+                    }
+                    _ => {}
+                }
+            }
+            let seed = self.seed.parse().unwrap_or_else(|_| random_seed());
+            return Some(MenuOut::Local(GameConfig::new(MapSize::ALL[self.map_idx], seed, setups)));
+        }
+        if players < 2 {
+            g.text("Нужно хотя бы 2 участника", r.x + r.w - 228.0, by - 10.0, 13, BAD, false);
+        }
+        None
+    }
+
+    fn multi_page(&mut self, g: &Gfx, settings: &mut Settings) -> Option<MenuOut> {
+        let (w, h) = (940.0_f32.min(uw() - 20.0), 560.0);
+        let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
+        panel(r);
+        g.text("СЕТЕВАЯ ИГРА", r.x + 28.0, r.y + 42.0, 22, GILT, true);
+        g.text("Ваше имя", r.x + w - 420.0, r.y + 38.0, 15, TEXT, false);
+        g.text_field(Rect::new(r.x + w - 330.0, r.y + 16.0, 300.0, 34.0), &mut settings.name, 1, &mut self.focus, 20, any_char);
+
+        let col = (w - 84.0) / 2.0;
+        let lx = r.x + 28.0;
+        let rx = lx + col + 28.0;
+        let top = r.y + 76.0;
+        for (x, t) in [(lx, "Создать сервер"), (rx, "Подключиться")] {
+            draw_rectangle_lines(x, top, col, 300.0, 1.0, alpha(GILT, 0.4));
+            g.text(t, x + 18.0, top + 32.0, 18, GILT, true);
+        }
+        let mut out = None;
+
+        // хост
+        let fx = lx + col - 220.0;
+        let mut y = top + 54.0;
+        let humans = ["2", "3", "4"];
+        g.text("Мест для людей", lx + 18.0, y + 22.0, 15, TEXT, false);
+        g.choice(Rect::new(fx, y, 200.0, 34.0), &mut self.host_humans, &humans);
+        y += 46.0;
+        let max_ai = 4 - (self.host_humans + 2);
+        self.host_ai = self.host_ai.min(max_ai);
+        let ai_opts: Vec<String> = (0..=max_ai).map(|i| i.to_string()).collect();
+        let ai_refs: Vec<&str> = ai_opts.iter().map(|s| s.as_str()).collect();
+        g.text("Компьютеров", lx + 18.0, y + 22.0, 15, TEXT, false);
+        g.choice(Rect::new(fx, y, 200.0, 34.0), &mut self.host_ai, &ai_refs);
+        y += 46.0;
+        let maps: Vec<&str> = MapSize::ALL.iter().map(|m| m.name()).collect();
+        g.text("Карта", lx + 18.0, y + 22.0, 15, TEXT, false);
+        g.choice(Rect::new(fx, y, 200.0, 34.0), &mut self.host_map, &maps);
+        y += 46.0;
+        g.text("Порт TCP", lx + 18.0, y + 22.0, 15, TEXT, false);
+        g.text_field(Rect::new(fx, y, 200.0, 34.0), &mut self.port, 2, &mut self.focus, 5, digit_char);
+        if g.button_sized(Rect::new(lx + 18.0, top + 244.0, col - 36.0, 42.0), "Создать сервер", true, 16) {
+            match self.port.parse::<u16>() {
+                Ok(p) if p > 0 => {
+                    settings.port = p;
+                    out = Some(MenuOut::Host(ServerConfig {
+                        port: p,
+                        max_humans: self.host_humans + 2,
+                        ai: self.host_ai,
+                        seed: random_seed(),
+                        map: MapSize::ALL[self.host_map],
+                        auto_start: false,
+                        log: false,
+                    }));
+                }
+                _ => self.error("Неверный порт"),
+            }
+        }
+
+        // клиент
+        let mut y = top + 54.0;
+        g.text("Адрес хоста (IP или IP:порт)", rx + 18.0, y + 16.0, 15, TEXT, false);
+        y += 28.0;
+        g.text_field(Rect::new(rx + 18.0, y, col - 36.0, 36.0), &mut self.address, 3, &mut self.focus, 60, addr_char);
+        y += 52.0;
+        for l in g.wrap("Пример: 192.168.1.10 или 100.101.102.103:7777. Порт по умолчанию — 7777.", 13, col - 36.0) {
+            g.text(&l, rx + 18.0, y + 12.0, 13, TEXT_DIM, false);
+            y += 18.0;
+        }
+        let can_join = !self.address.trim().is_empty();
+        if g.button_sized(Rect::new(rx + 18.0, top + 244.0, col - 36.0, 42.0), "Подключиться", can_join, 16) || (can_join && self.focus == Some(3) && is_key_pressed(KeyCode::Enter)) {
+            settings.last_address = self.address.trim().to_string();
+            out = Some(MenuOut::Join(self.address.trim().to_string()));
+        }
+
+        // справка о способах подключения
+        let mut y = top + 318.0;
+        let help = [
+            ("Локальная сеть:", "все в одной Wi-Fi/LAN — подключайтесь по адресу «Локальная сеть» из лобби хоста."),
+            ("Через VPN:", "Tailscale, ZeroTier, Radmin VPN или Hamachi — все входят в одну виртуальную сеть и подключаются по VPN-адресу хоста. Ничего настраивать на роутере не нужно."),
+            ("Напрямую:", "откройте (пробросьте) TCP-порт на роутере хоста и подключайтесь по его внешнему IP."),
+        ];
+        for (t, d) in help {
+            g.text(t, lx, y + 14.0, 14, GILT, true);
+            let tw = g.text_w(t, 14, true) + 8.0;
+            for (i, l) in g.wrap(d, 13, w - 56.0 - tw).into_iter().enumerate() {
+                g.text(&l, lx + tw, y + 14.0 + i as f32 * 17.0, 13, TEXT, false);
+                y += if i == 0 { 0.0 } else { 17.0 };
+            }
+            y += 24.0;
+        }
+
+        if g.button(Rect::new(r.x + 28.0, r.y + r.h - 54.0, 160.0, 36.0), "Назад", true) || (is_key_pressed(KeyCode::Escape) && self.focus.is_none()) {
+            self.page = Page::Main;
+        }
+        out
+    }
+}
+
+pub enum LobbyOut {
+    Leave,
+    Started,
+}
+
+/// Ожидание игроков перед сетевой партией.
+pub struct Lobby {
+    pub backend: Backend,
+    pub server: Option<ServerHandle>,
+    addrs: Vec<LocalAddr>,
+    copied: Option<(String, f64)>,
+}
+
+impl Lobby {
+    pub fn new(backend: Backend, server: Option<ServerHandle>) -> Self {
+        let addrs = if server.is_some() { local_addrs() } else { Vec::new() };
+        Lobby { backend, server, addrs, copied: None }
+    }
+
+    pub fn frame(&mut self, g: &Gfx) -> (Option<LobbyOut>, Vec<String>) {
+        let errors: Vec<String> = self
+            .backend
+            .poll()
+            .into_iter()
+            .filter_map(|f| match f {
+                crate::backend::Feedback::Error(e) => Some(e),
+                _ => None,
+            })
+            .collect();
+        if self.backend.state().is_some() {
+            return (Some(LobbyOut::Started), errors);
+        }
+        let (w, h) = (760.0_f32.min(uw() - 20.0), 580.0);
+        let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
+        panel(r);
+        g.text("ЛОББИ", r.x + 28.0, r.y + 42.0, 22, GILT, true);
+        let net = self.backend.net();
+        let lost = net.is_some_and(|n| n.lost);
+        let mut y = r.y + 70.0;
+
+        if let Some(srv) = &self.server {
+            g.text(&format!("Сервер запущен на порту {}. Сообщите друзьям адрес:", srv.port), r.x + 28.0, y + 16.0, 15, TEXT, false);
+            y += 30.0;
+            if self.addrs.is_empty() {
+                g.text("Сетевые адреса не найдены", r.x + 40.0, y + 16.0, 14, BAD, false);
+                y += 26.0;
+            }
+            for a in self.addrs.iter().take(5) {
+                let full = format!("{}:{}", a.ip, srv.port);
+                let rr = Rect::new(r.x + 28.0, y, w - 56.0, 30.0);
+                let hov = rr.contains(umouse());
+                draw_rectangle(rr.x, rr.y, rr.w, rr.h, if hov { PANEL_HI } else { Color::new(0.07, 0.12, 0.19, 1.0) });
+                g.text(a.label, rr.x + 12.0, rr.y + 21.0, 14, if a.label == "Локальная сеть" { TEXT_DIM } else { GOOD }, true);
+                g.text(&full, rr.x + 170.0, rr.y + 21.0, 15, TEXT, true);
+                let copied = self.copied.as_ref().is_some_and(|(s, t)| *s == full && get_time() - t < 2.0);
+                g.text(if copied { "скопировано ✓" } else { "копировать" }, rr.x + rr.w - 120.0, rr.y + 21.0, 13, if copied { GOOD } else { TEXT_DIM }, false);
+                if uclick(rr) {
+                    macroquad::miniquad::window::clipboard_set(&full);
+                    self.copied = Some((full, get_time()));
+                }
+                y += 34.0;
+            }
+            for l in g.wrap("Друзья вне вашей сети: VPN-адрес (Tailscale/ZeroTier/Radmin) или внешний IP с открытым портом на роутере.", 13, w - 56.0) {
+                g.text(&l, r.x + 28.0, y + 14.0, 13, TEXT_DIM, false);
+                y += 17.0;
+            }
+            y += 14.0;
+        }
+
+        g.text("Игроки", r.x + 28.0, y + 18.0, 17, GILT, true);
+        y += 30.0;
+        let lobby = net.and_then(|n| n.lobby.clone()).unwrap_or_default();
+        let mut i = 0;
+        for name in &lobby.players {
+            draw_rectangle(r.x + 28.0, y + 6.0, 16.0, 16.0, rgb(PLAYER_COLORS[i % 4]));
+            g.text(name, r.x + 54.0, y + 20.0, 16, TEXT, true);
+            if i == 0 {
+                g.text("хост", r.x + 54.0 + g.text_w(name, 16, true) + 12.0, y + 20.0, 13, GILT, false);
+            }
+            i += 1;
+            y += 28.0;
+        }
+        for _ in lobby.players.len()..lobby.max {
+            draw_rectangle_lines(r.x + 28.0, y + 6.0, 16.0, 16.0, 1.0, TEXT_DIM);
+            g.text("свободно — ожидание…", r.x + 54.0, y + 20.0, 15, TEXT_DIM, false);
+            y += 28.0;
+        }
+        for k in 0..lobby.ai {
+            draw_rectangle(r.x + 28.0, y + 6.0, 16.0, 16.0, alpha(TEXT_DIM, 0.6));
+            g.text(&format!("Компьютер {}", k + 1), r.x + 54.0, y + 20.0, 15, TEXT_DIM, false);
+            y += 28.0;
+        }
+        g.text(self.backend.status(), r.x + 28.0, r.y + h - 76.0, 14, if lost { BAD } else { TEXT_DIM }, false);
+
+        let by = r.y + h - 54.0;
+        let mut out = None;
+        if g.button(Rect::new(r.x + 28.0, by, 160.0, 36.0), "Выйти", true) || is_key_pressed(KeyCode::Escape) {
+            out = Some(LobbyOut::Leave);
+        }
+        if lobby.host && !lost {
+            let ok = lobby.players.len() + lobby.ai >= 2;
+            if g.button_sized(Rect::new(r.x + w - 238.0, by, 210.0, 36.0), "Начать игру", ok, 16) {
+                self.backend.start_game();
+            }
+            if !ok {
+                g.text("Нужно хотя бы 2 участника", r.x + w - 238.0, by - 10.0, 13, TEXT_DIM, false);
+            }
+        } else if !lost && net.is_some_and(|n| n.lobby.is_some()) {
+            g.text("Ожидаем, пока хост начнёт игру…", r.x + w - 300.0, by + 24.0, 14, TEXT_DIM, false);
+        }
+        (out, errors)
+    }
+}

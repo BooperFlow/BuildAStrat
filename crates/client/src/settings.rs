@@ -1,0 +1,392 @@
+//! Настройки игры: хранятся в JSON (Linux: ~/.config/buildastrat, Windows: %APPDATA%\BuildAStrat).
+
+use crate::gfx::*;
+use crate::theme::*;
+use buildastrat_core::MapSize;
+use macroquad::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Клавиши, которые можно назначить.
+pub const KEYS: &[(KeyCode, &str)] = &[
+    (KeyCode::A, "A"), (KeyCode::B, "B"), (KeyCode::C, "C"), (KeyCode::D, "D"), (KeyCode::E, "E"), (KeyCode::F, "F"),
+    (KeyCode::G, "G"), (KeyCode::H, "H"), (KeyCode::I, "I"), (KeyCode::J, "J"), (KeyCode::K, "K"), (KeyCode::L, "L"),
+    (KeyCode::M, "M"), (KeyCode::N, "N"), (KeyCode::O, "O"), (KeyCode::P, "P"), (KeyCode::Q, "Q"), (KeyCode::R, "R"),
+    (KeyCode::S, "S"), (KeyCode::T, "T"), (KeyCode::U, "U"), (KeyCode::V, "V"), (KeyCode::W, "W"), (KeyCode::X, "X"),
+    (KeyCode::Y, "Y"), (KeyCode::Z, "Z"),
+    (KeyCode::Key0, "0"), (KeyCode::Key1, "1"), (KeyCode::Key2, "2"), (KeyCode::Key3, "3"), (KeyCode::Key4, "4"),
+    (KeyCode::Key5, "5"), (KeyCode::Key6, "6"), (KeyCode::Key7, "7"), (KeyCode::Key8, "8"), (KeyCode::Key9, "9"),
+    (KeyCode::F1, "F1"), (KeyCode::F2, "F2"), (KeyCode::F3, "F3"), (KeyCode::F4, "F4"), (KeyCode::F5, "F5"),
+    (KeyCode::F6, "F6"), (KeyCode::F7, "F7"), (KeyCode::F8, "F8"), (KeyCode::F9, "F9"), (KeyCode::F10, "F10"),
+    (KeyCode::F11, "F11"), (KeyCode::F12, "F12"),
+    (KeyCode::Up, "↑"), (KeyCode::Down, "↓"), (KeyCode::Left, "←"), (KeyCode::Right, "→"),
+    (KeyCode::Space, "Пробел"), (KeyCode::Enter, "Enter"), (KeyCode::Tab, "Tab"), (KeyCode::Backspace, "Backspace"),
+    (KeyCode::Insert, "Insert"), (KeyCode::Delete, "Delete"), (KeyCode::Home, "Home"), (KeyCode::End, "End"),
+    (KeyCode::PageUp, "PageUp"), (KeyCode::PageDown, "PageDown"),
+];
+
+pub fn key_from(code: u16) -> Option<KeyCode> {
+    KEYS.iter().map(|k| k.0).find(|k| *k as u16 == code)
+}
+
+pub fn key_name(code: u16) -> &'static str {
+    KEYS.iter().find(|k| k.0 as u16 == code).map(|k| k.1).unwrap_or("—")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bind {
+    EndTurn,
+    Home,
+    Up,
+    Down,
+    Left,
+    Right,
+    Help,
+    Fullscreen,
+}
+
+impl Bind {
+    pub const ALL: [Bind; 8] = [Bind::EndTurn, Bind::Home, Bind::Up, Bind::Down, Bind::Left, Bind::Right, Bind::Help, Bind::Fullscreen];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Bind::EndTurn => "Следующий ход",
+            Bind::Home => "Камера к мэрии",
+            Bind::Up => "Камера вверх",
+            Bind::Down => "Камера вниз",
+            Bind::Left => "Камера влево",
+            Bind::Right => "Камера вправо",
+            Bind::Help => "Справка",
+            Bind::Fullscreen => "Полный экран",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyBinds {
+    pub end_turn: u16,
+    pub home: u16,
+    pub up: u16,
+    pub down: u16,
+    pub left: u16,
+    pub right: u16,
+    pub help: u16,
+    pub fullscreen: u16,
+}
+
+impl Default for KeyBinds {
+    fn default() -> Self {
+        KeyBinds {
+            end_turn: KeyCode::Enter as u16,
+            home: KeyCode::H as u16,
+            up: KeyCode::W as u16,
+            down: KeyCode::S as u16,
+            left: KeyCode::A as u16,
+            right: KeyCode::D as u16,
+            help: KeyCode::F1 as u16,
+            fullscreen: KeyCode::F11 as u16,
+        }
+    }
+}
+
+impl KeyBinds {
+    pub fn get(&self, b: Bind) -> u16 {
+        match b {
+            Bind::EndTurn => self.end_turn,
+            Bind::Home => self.home,
+            Bind::Up => self.up,
+            Bind::Down => self.down,
+            Bind::Left => self.left,
+            Bind::Right => self.right,
+            Bind::Help => self.help,
+            Bind::Fullscreen => self.fullscreen,
+        }
+    }
+
+    pub fn set(&mut self, b: Bind, k: u16) {
+        *match b {
+            Bind::EndTurn => &mut self.end_turn,
+            Bind::Home => &mut self.home,
+            Bind::Up => &mut self.up,
+            Bind::Down => &mut self.down,
+            Bind::Left => &mut self.left,
+            Bind::Right => &mut self.right,
+            Bind::Help => &mut self.help,
+            Bind::Fullscreen => &mut self.fullscreen,
+        } = k;
+    }
+
+    pub fn pressed(&self, b: Bind) -> bool {
+        key_from(self.get(b)).is_some_and(is_key_pressed)
+    }
+
+    pub fn down(&self, b: Bind) -> bool {
+        key_from(self.get(b)).is_some_and(is_key_down)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub name: String,
+    // графика
+    pub fullscreen: bool,
+    pub vsync: bool,
+    pub msaa: u8,
+    pub ui_scale: f32,
+    // интерфейс
+    pub show_grid: bool,
+    pub show_decor: bool,
+    pub show_banners: bool,
+    pub tooltip_delay: f32,
+    pub notif_seconds: f32,
+    // камера и управление
+    pub scroll_speed: f32,
+    pub zoom_speed: f32,
+    pub edge_scroll: bool,
+    pub keys: KeyBinds,
+    // игра
+    pub confirm_end_turn: bool,
+    pub map_size: MapSize,
+    // сеть и обновления
+    pub port: u16,
+    pub last_address: String,
+    pub auto_update: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let name = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "Игрок".into());
+        Settings {
+            name: name.chars().take(20).collect(),
+            fullscreen: true,
+            vsync: true,
+            msaa: 4,
+            ui_scale: 1.0,
+            show_grid: true,
+            show_decor: true,
+            show_banners: true,
+            tooltip_delay: 0.6,
+            notif_seconds: 8.0,
+            scroll_speed: 1.0,
+            zoom_speed: 1.0,
+            edge_scroll: false,
+            keys: KeyBinds::default(),
+            confirm_end_turn: true,
+            map_size: MapSize::Medium,
+            port: buildastrat_core::protocol::DEFAULT_PORT,
+            last_address: String::new(),
+            auto_update: true,
+        }
+    }
+}
+
+pub fn config_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("BuildAStrat"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .map(|p| p.join("buildastrat"))
+    }
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        config_dir()
+            .and_then(|d| std::fs::read_to_string(d.join("settings.json")).ok())
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let dir = config_dir().ok_or("нет папки настроек")?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("settings.json"), json).map_err(|e| e.to_string())
+    }
+}
+
+pub enum SettingsResult {
+    Apply(Box<Settings>),
+    Cancel,
+    CheckUpdates,
+}
+
+/// Экран настроек (модальное окно).
+pub struct SettingsUi {
+    pub draft: Settings,
+    original: Settings,
+    tab: usize,
+    capture: Option<Bind>,
+    focus: Option<u32>,
+}
+
+const TABS: [&str; 5] = ["Графика", "Интерфейс", "Управление", "Игра", "Сеть"];
+
+impl SettingsUi {
+    pub fn new(s: &Settings) -> Self {
+        SettingsUi { draft: s.clone(), original: s.clone(), tab: 0, capture: None, focus: None }
+    }
+
+    pub fn frame(&mut self, g: &Gfx, update_status: &str) -> Option<SettingsResult> {
+        draw_rectangle(0.0, 0.0, uw(), uh(), Color::new(0.0, 0.02, 0.05, 0.75));
+        let (w, h) = (820.0_f32.min(uw() - 20.0), 600.0_f32.min(uh() - 20.0));
+        let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
+        panel(r);
+        g.text("НАСТРОЙКИ", r.x + 24.0, r.y + 38.0, 22, GILT, true);
+
+        // вкладки слева
+        for (i, t) in TABS.iter().enumerate() {
+            let tr = Rect::new(r.x + 20.0, r.y + 64.0 + i as f32 * 46.0, 170.0, 38.0);
+            let act = i == self.tab;
+            let hov = tr.contains(umouse());
+            draw_rectangle(tr.x, tr.y, tr.w, tr.h, if act { Color::new(0.20, 0.30, 0.42, 1.0) } else if hov { PANEL_HI } else { Color::new(0.07, 0.13, 0.2, 1.0) });
+            draw_rectangle_lines(tr.x, tr.y, tr.w, tr.h, 1.5, if act { GILT } else { GILT_DIM });
+            g.text(t, tr.x + 16.0, tr.y + 25.0, 16, if act { GILT } else { TEXT }, true);
+            if uclick(tr) {
+                self.tab = i;
+                self.capture = None;
+            }
+        }
+
+        let cx = r.x + 215.0;
+        let cw = r.w - 240.0;
+        let mut y = r.y + 70.0;
+        let mut row = |g: &Gfx, label: &str, hint: &str| -> (f32, f32) {
+            g.text(label, cx, y + 20.0, 16, TEXT, false);
+            if !hint.is_empty() {
+                g.text(hint, cx, y + 38.0, 12, TEXT_DIM, false);
+            }
+            let ry = y;
+            y += if hint.is_empty() { 44.0 } else { 54.0 };
+            (cx + cw - 280.0, ry)
+        };
+        let d = &mut self.draft;
+        let mut check_updates = false;
+        match self.tab {
+            0 => {
+                let (x, yy) = row(g, "Полноэкранный режим", "");
+                g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.fullscreen);
+                let (x, yy) = row(g, "Вертикальная синхронизация", "Ограничивает FPS частотой монитора (после перезапуска)");
+                g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.vsync);
+                let (x, yy) = row(g, "Сглаживание (MSAA)", "Применится после перезапуска");
+                let opts = ["Выкл", "2x", "4x", "8x"];
+                let mut i = match d.msaa {
+                    0 | 1 => 0,
+                    2 => 1,
+                    4 => 2,
+                    _ => 3,
+                };
+                if g.choice(Rect::new(x + 80.0, yy, 200.0, 32.0), &mut i, &opts) {
+                    d.msaa = [0, 2, 4, 8][i];
+                }
+                let (x, yy) = row(g, "Масштаб интерфейса", "");
+                g.slider(Rect::new(x + 60.0, yy + 2.0, 150.0, 30.0), &mut d.ui_scale, 0.7, 1.6, 0.05);
+                g.text(&format!("{:.0}%", d.ui_scale * 100.0), x + 225.0, yy + 22.0, 15, TEXT, true);
+            }
+            1 => {
+                let (x, yy) = row(g, "Сетка клеток", "Контуры больших и маленьких клеток");
+                g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.show_grid);
+                let (x, yy) = row(g, "Декор местности", "Деревья, горы, волны в пустых клетках");
+                g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.show_decor);
+                let (x, yy) = row(g, "Баннеры мэрий", "");
+                g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.show_banners);
+                let (x, yy) = row(g, "Задержка подсказок", "");
+                g.slider(Rect::new(x + 60.0, yy + 2.0, 150.0, 30.0), &mut d.tooltip_delay, 0.0, 2.0, 0.1);
+                g.text(&format!("{:.1} с", d.tooltip_delay), x + 225.0, yy + 22.0, 15, TEXT, true);
+                let (x, yy) = row(g, "Время уведомлений", "");
+                g.slider(Rect::new(x + 60.0, yy + 2.0, 150.0, 30.0), &mut d.notif_seconds, 3.0, 20.0, 1.0);
+                g.text(&format!("{:.0} с", d.notif_seconds), x + 225.0, yy + 22.0, 15, TEXT, true);
+            }
+            2 => {
+                let (x, yy) = row(g, "Скорость камеры", "");
+                g.slider(Rect::new(x + 60.0, yy + 2.0, 150.0, 30.0), &mut d.scroll_speed, 0.3, 3.0, 0.1);
+                g.text(&format!("{:.1}x", d.scroll_speed), x + 225.0, yy + 22.0, 15, TEXT, true);
+                let (x, yy) = row(g, "Скорость масштабирования", "");
+                g.slider(Rect::new(x + 60.0, yy + 2.0, 150.0, 30.0), &mut d.zoom_speed, 0.3, 3.0, 0.1);
+                g.text(&format!("{:.1}x", d.zoom_speed), x + 225.0, yy + 22.0, 15, TEXT, true);
+                let (x, yy) = row(g, "Прокрутка у края экрана", "");
+                g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.edge_scroll);
+                g.text("Клавиши (стрелки работают всегда, Esc — меню/отмена)", cx, y + 16.0, 13, TEXT_DIM, false);
+                y += 26.0;
+                for (i, b) in Bind::ALL.iter().enumerate() {
+                    let col = i % 2;
+                    let bx = cx + col as f32 * (cw / 2.0);
+                    let by = y + (i / 2) as f32 * 40.0;
+                    g.text(b.name(), bx, by + 21.0, 14, TEXT, false);
+                    let br = Rect::new(bx + cw / 2.0 - 110.0, by, 96.0, 30.0);
+                    let label = if self.capture == Some(*b) { "нажмите…".to_string() } else { key_name(d.keys.get(*b)).to_string() };
+                    if g.button(br, &label, true) {
+                        self.capture = Some(*b);
+                    }
+                }
+                if let Some(b) = self.capture {
+                    if let Some(k) = KEYS.iter().map(|k| k.0).find(|k| is_key_pressed(*k)) {
+                        // клавиша уже занята — меняем местами
+                        let code = k as u16;
+                        if let Some(other) = Bind::ALL.iter().find(|o| **o != b && d.keys.get(**o) == code) {
+                            let old = d.keys.get(b);
+                            d.keys.set(*other, old);
+                        }
+                        d.keys.set(b, code);
+                        self.capture = None;
+                    } else if is_key_pressed(KeyCode::Escape) {
+                        self.capture = None;
+                    }
+                }
+            }
+            3 => {
+                let (x, yy) = row(g, "Ваше имя", "Показывается в сетевой игре");
+                g.text_field(Rect::new(x + 30.0, yy, 250.0, 34.0), &mut d.name, 1, &mut self.focus, 20, any_char);
+                let (x, yy) = row(g, "Размер карты по умолчанию", "");
+                let opts: Vec<&str> = MapSize::ALL.iter().map(|m| m.name()).collect();
+                let mut i = MapSize::ALL.iter().position(|m| *m == d.map_size).unwrap_or(1);
+                if g.choice(Rect::new(x + 80.0, yy, 200.0, 32.0), &mut i, &opts) {
+                    d.map_size = MapSize::ALL[i];
+                }
+                let (x, yy) = row(g, "Подтверждать конец хода", "Если у юнитов остались ходы");
+                g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.confirm_end_turn);
+            }
+            _ => {
+                let (x, yy) = row(g, "Порт сервера", "TCP-порт для «Создать сервер»");
+                let mut port = d.port.to_string();
+                if g.text_field(Rect::new(x + 150.0, yy, 130.0, 34.0), &mut port, 2, &mut self.focus, 5, digit_char) {
+                    d.port = port.parse().unwrap_or(0);
+                }
+                let (x, yy) = row(g, "Автообновление", "Скачивать новые версии с GitHub при запуске");
+                g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.auto_update);
+                let (x, yy) = row(g, &format!("Версия {}", crate::updater::VERSION), update_status);
+                if g.button(Rect::new(x + 80.0, yy, 200.0, 32.0), "Проверить сейчас", true) {
+                    check_updates = true;
+                }
+                if let Some(dir) = config_dir() {
+                    g.text(&format!("Файл настроек: {}", dir.join("settings.json").display()), cx, y + 20.0, 12, TEXT_DIM, false);
+                }
+            }
+        }
+        if check_updates {
+            return Some(SettingsResult::CheckUpdates);
+        }
+
+        // нижние кнопки
+        let by = r.y + r.h - 56.0;
+        if g.button(Rect::new(r.x + 24.0, by, 180.0, 36.0), "По умолчанию", true) {
+            let name = self.draft.name.clone();
+            self.draft = Settings { name, ..Settings::default() };
+        }
+        let changed = self.draft != self.original;
+        if g.button(Rect::new(r.x + r.w - 380.0, by, 170.0, 36.0), "Отмена", true) || (is_key_pressed(KeyCode::Escape) && self.capture.is_none() && self.focus.is_none()) {
+            return Some(SettingsResult::Cancel);
+        }
+        if g.button(Rect::new(r.x + r.w - 200.0, by, 176.0, 36.0), if changed { "Применить" } else { "Готово" }, true) {
+            if self.draft.port == 0 {
+                self.draft.port = buildastrat_core::protocol::DEFAULT_PORT;
+            }
+            return Some(SettingsResult::Apply(Box::new(self.draft.clone())));
+        }
+        None
+    }
+}

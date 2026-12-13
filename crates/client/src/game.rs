@@ -1,0 +1,521 @@
+//! Игровой экран: камера, ввод, выбор, приказы, пауза.
+
+use crate::backend::{Backend, Feedback};
+use crate::gfx::*;
+use crate::settings::{Bind, Settings};
+use crate::theme::*;
+use crate::view::*;
+use buildastrat_core::{BuildingKind, Command, EconomyReport, GameEvent, Hex, Infra, Slot, UnitKind};
+use buildastrat_server::ServerHandle;
+use macroquad::prelude::*;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tool {
+    Build(BuildingKind),
+    Infra(Infra),
+    Bulldozer,
+    Unit(UnitKind),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Selection {
+    None,
+    Unit(u32),
+    Building(u32),
+    Tile(Hex),
+}
+
+pub struct Note {
+    pub text: String,
+    pub color: Color,
+    pub born: f32,
+}
+
+pub struct Drag {
+    start: Vec2,
+    cam: Vec2,
+    moved: bool,
+    left: bool,
+}
+
+/// Действия, которые UI собирает за кадр и применяет после отрисовки.
+pub enum Action {
+    Cmd(Command),
+    EndTurn,
+    Tab(usize),
+    Tool(Option<Tool>),
+    Select(Selection),
+    LookAt(Vec2),
+    Handover,
+    Help,
+    Pause(bool),
+    Request(Request),
+}
+
+/// Запросы к оболочке (меню, настройки, выход).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Request {
+    Settings,
+    ToMenu,
+    Quit,
+}
+
+#[derive(Default)]
+pub struct Frame {
+    pub actions: Vec<Action>,
+    pub rects: Vec<Rect>,
+    pub tooltip: Vec<(String, Color)>,
+}
+
+pub struct App {
+    pub backend: Backend,
+    pub gfx: Gfx,
+    pub settings: Settings,
+    pub server: Option<ServerHandle>,
+    pub request: Option<Request>,
+    pub view: View,
+    pub tool: Option<Tool>,
+    pub selection: Selection,
+    pub shop_tab: usize,
+    pub hover: Option<(Hex, usize)>,
+    pub hover_since: f32,
+    pub notes: Vec<Note>,
+    pub econ: Option<(u64, u8, EconomyReport)>,
+    pub reach: Option<(u64, u32, HashMap<Hex, i32>)>,
+    pub drag: Option<Drag>,
+    click: bool,
+    pub handover: Option<u8>,
+    last_turn: Option<(u8, u32)>,
+    painted: Option<Hex>,
+    pub show_help: bool,
+    pub paused: bool,
+    pub confirm_end: Option<f32>,
+    ui_rects: Vec<Rect>,
+    pub time: f32,
+    pub world_min: Vec2,
+    pub world_max: Vec2,
+}
+
+impl App {
+    pub fn new(backend: Backend, gfx: Gfx, settings: Settings, server: Option<ServerHandle>) -> Self {
+        let mut app = App {
+            backend,
+            gfx,
+            settings,
+            server,
+            request: None,
+            view: View { pos: Vec2::ZERO, zoom: 1.0 },
+            tool: None,
+            selection: Selection::None,
+            shop_tab: 0,
+            hover: None,
+            hover_since: 0.0,
+            notes: Vec::new(),
+            econ: None,
+            reach: None,
+            drag: None,
+            click: false,
+            handover: None,
+            last_turn: None,
+            painted: None,
+            show_help: false,
+            paused: false,
+            confirm_end: None,
+            ui_rects: Vec::new(),
+            time: 0.0,
+            world_min: Vec2::ZERO,
+            world_max: Vec2::ONE,
+        };
+        if app.server.is_some() {
+            app.note("Вы — хост. Не закрывайте игру, пока идёт партия.", TEXT_DIM);
+        }
+        app
+    }
+
+    pub fn note(&mut self, text: impl Into<String>, color: Color) {
+        self.notes.push(Note { text: text.into(), color, born: self.time });
+        if self.notes.len() > 7 {
+            self.notes.remove(0);
+        }
+    }
+
+    pub fn my_turn(&self) -> bool {
+        match (self.backend.state(), self.backend.viewer()) {
+            (Some(st), Some(v)) => st.is_turn_of(v) && self.handover.is_none(),
+            _ => false,
+        }
+    }
+
+    /// `blocked` — поверх открыто окно оболочки (настройки).
+    pub fn frame(&mut self, blocked: bool) {
+        self.time += get_frame_time();
+        clear_background(OCEAN);
+
+        for fb in self.backend.poll() {
+            match fb {
+                Feedback::Error(e) => self.note(e, BAD),
+                Feedback::Events(ev) => self.on_events(ev),
+            }
+        }
+        if self.backend.state().is_none() {
+            return;
+        }
+        self.on_state_changes();
+        self.refresh_caches();
+        if self.confirm_end.is_some_and(|t| self.time - t > 4.0) {
+            self.confirm_end = None;
+        }
+
+        let mouse = umouse();
+        let modal = blocked || self.paused || self.handover.is_some() || self.show_help || self.backend.state().is_some_and(|s| s.winner.is_some());
+        let over_ui = modal || self.ui_rects.iter().any(|r| r.contains(mouse));
+        self.update_camera(over_ui, modal);
+        let cmds = if modal { Vec::new() } else { self.map_input(over_ui) };
+
+        let mut fr = Frame::default();
+        {
+            let st = self.backend.state().unwrap();
+            self.draw_map(st);
+            begin_ui();
+            self.draw_ui(st, &mut fr, blocked);
+            end_ui();
+        }
+        self.ui_rects = std::mem::take(&mut fr.rects);
+        for c in cmds {
+            self.backend.send(c);
+        }
+        for a in fr.actions {
+            self.do_action(a);
+        }
+        if !blocked {
+            self.hotkeys(modal);
+        }
+    }
+
+    fn on_events(&mut self, ev: Vec<GameEvent>) {
+        let Some(st) = self.backend.state() else { return };
+        let viewer = self.backend.viewer();
+        let msgs: Vec<(String, Color)> = ev
+            .iter()
+            .filter(|e| match e {
+                GameEvent::TurnStarted { .. } => false,
+                // чужую стройку и итоги чужих ходов не показываем
+                GameEvent::Built { player, .. } | GameEvent::UnitBought { player, .. } | GameEvent::TurnEnded { player, .. } => Some(*player) == viewer,
+                _ => true,
+            })
+            .map(|e| {
+                let col = match e {
+                    GameEvent::UnitDestroyed { owner, .. } | GameEvent::BuildingDestroyed { owner, .. } if Some(*owner) == viewer => BAD,
+                    GameEvent::Attack { attacker, .. } if Some(*attacker) != viewer => BAD,
+                    GameEvent::PlayerDefeated { .. } | GameEvent::Victory { .. } | GameEvent::PlayerLeft { .. } => GILT,
+                    _ => TEXT,
+                };
+                (e.describe(st), col)
+            })
+            .collect();
+        for (m, c) in msgs {
+            self.note(m, c);
+        }
+    }
+
+    /// Смена хода: передача управления в hotseat, центрирование камеры.
+    fn on_state_changes(&mut self) {
+        let st = self.backend.state().unwrap();
+        if self.last_turn.is_none() {
+            let (mn, mx) = st.map.hexes().map(hex_center).fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(a, b), c| (a.min(c), b.max(c)));
+            self.world_min = mn - Vec2::splat(HEX);
+            self.world_max = mx + Vec2::splat(HEX);
+        }
+        let key = (st.current, st.turn);
+        if self.last_turn != Some(key) {
+            let first = self.last_turn.is_none();
+            self.last_turn = Some(key);
+            let cur = st.current;
+            let viewer = self.backend.viewer().unwrap_or(cur);
+            let look = hex_center(st.players[viewer as usize].city_hall);
+            if self.backend.is_local() {
+                if st.human_count() > 1 && st.winner.is_none() && !st.players[cur as usize].ai {
+                    self.handover = Some(cur);
+                }
+                if first || st.human_count() > 1 {
+                    self.view.pos = look;
+                }
+                self.tool = None;
+                if st.human_count() > 1 {
+                    self.selection = Selection::None;
+                }
+            } else {
+                if first {
+                    self.view.pos = look;
+                }
+                if cur == viewer && !first {
+                    self.notes.push(Note { text: "Ваш ход!".into(), color: GILT, born: self.time });
+                }
+            }
+        }
+        match self.selection {
+            Selection::Unit(id) if !st.units.contains_key(&id) => self.selection = Selection::None,
+            Selection::Building(id) if !st.buildings.contains_key(&id) => self.selection = Selection::None,
+            _ => {}
+        }
+    }
+
+    fn refresh_caches(&mut self) {
+        let st = self.backend.state().unwrap();
+        if let Some(v) = self.backend.viewer() {
+            if self.econ.as_ref().map(|e| (e.0, e.1)) != Some((st.version, v)) {
+                self.econ = Some((st.version, v, st.economy(v)));
+            }
+        }
+        if let Selection::Unit(id) = self.selection {
+            if self.reach.as_ref().map(|r| (r.0, r.1)) != Some((st.version, id)) {
+                self.reach = Some((st.version, id, st.reachable(id)));
+            }
+        } else {
+            self.reach = None;
+        }
+    }
+
+    fn update_camera(&mut self, over_ui: bool, modal: bool) {
+        let dt = get_frame_time();
+        let mouse = Vec2::from(mouse_position());
+        let k = &self.settings.keys;
+        if !modal {
+            let mut d = Vec2::ZERO;
+            if k.down(Bind::Up) || is_key_down(KeyCode::Up) {
+                d.y -= 1.0;
+            }
+            if k.down(Bind::Down) || is_key_down(KeyCode::Down) {
+                d.y += 1.0;
+            }
+            if k.down(Bind::Left) || is_key_down(KeyCode::Left) {
+                d.x -= 1.0;
+            }
+            if k.down(Bind::Right) || is_key_down(KeyCode::Right) {
+                d.x += 1.0;
+            }
+            if self.settings.edge_scroll && self.drag.is_none() {
+                let m = 4.0;
+                if mouse.x <= m {
+                    d.x -= 1.0;
+                }
+                if mouse.x >= screen_width() - m {
+                    d.x += 1.0;
+                }
+                if mouse.y <= m {
+                    d.y -= 1.0;
+                }
+                if mouse.y >= screen_height() - m {
+                    d.y += 1.0;
+                }
+            }
+            self.view.pos += d * 750.0 * self.settings.scroll_speed * dt / self.view.zoom;
+        }
+        if !over_ui {
+            let (_, wy) = mouse_wheel();
+            if wy != 0.0 {
+                let before = self.view.s2w(mouse);
+                let f = 1.0 + 0.12 * self.settings.zoom_speed;
+                self.view.zoom = (self.view.zoom * if wy > 0.0 { f } else { 1.0 / f }).clamp(MIN_ZOOM, MAX_ZOOM);
+                self.view.pos += before - self.view.s2w(mouse);
+            }
+            let left = is_mouse_button_pressed(MouseButton::Left) && self.tool.is_none();
+            if left || is_mouse_button_pressed(MouseButton::Middle) {
+                self.drag = Some(Drag { start: mouse, cam: self.view.pos, moved: false, left });
+            }
+        }
+        if let Some(d) = &mut self.drag {
+            let held = if d.left { is_mouse_button_down(MouseButton::Left) } else { is_mouse_button_down(MouseButton::Middle) };
+            if held {
+                if d.start.distance(mouse) > 6.0 {
+                    d.moved = true;
+                }
+                if d.moved {
+                    self.view.pos = d.cam - (mouse - d.start) / self.view.zoom;
+                }
+            } else {
+                self.click = d.left && !d.moved;
+                self.drag = None;
+            }
+        }
+        self.view.pos = self.view.pos.clamp(self.world_min, self.world_max);
+    }
+
+    fn map_input(&mut self, over_ui: bool) -> Vec<Command> {
+        let click = std::mem::take(&mut self.click);
+        let st = self.backend.state().unwrap();
+        let viewer = self.backend.viewer();
+        let my_turn = viewer.is_some_and(|v| st.is_turn_of(v));
+        let w = self.view.s2w(Vec2::from(mouse_position()));
+        let hex = Hex::from_pixel(w.x, w.y, HEX);
+        let c = hex_center(hex);
+        let slot = Hex::slot_at(w.x - c.x, w.y - c.y);
+        let hover = (!over_ui && st.map.get(hex).is_some()).then_some((hex, slot));
+        if hover != self.hover {
+            self.hover_since = self.time;
+        }
+        self.hover = hover;
+        if !is_mouse_button_down(MouseButton::Left) {
+            self.painted = None;
+        }
+        let mut out = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
+        let Some((hex, slot)) = self.hover else { return out };
+        let Some(v) = viewer else { return out };
+        let s8 = slot as u8;
+
+        if let Some(tool) = self.tool {
+            if is_mouse_button_pressed(MouseButton::Right) {
+                self.tool = None;
+                return out;
+            }
+            if !my_turn {
+                return out;
+            }
+            match tool {
+                Tool::Infra(kind) => {
+                    if is_mouse_button_down(MouseButton::Left) && self.painted != Some(hex) {
+                        self.painted = Some(hex);
+                        match st.check_infra(v, kind, hex) {
+                            Ok(()) => out.push(Command::PlaceInfra { kind, hex }),
+                            Err(e) if is_mouse_button_pressed(MouseButton::Left) => notes.push(e),
+                            Err(_) => {}
+                        }
+                    }
+                }
+                Tool::Bulldozer => {
+                    if is_mouse_button_down(MouseButton::Left) && self.painted != Some(hex) {
+                        self.painted = Some(hex);
+                        if st.map.get(hex).is_some_and(|t| t.infra != 0 && t.owner == Some(v)) {
+                            out.push(Command::ClearInfra { hex });
+                        }
+                    }
+                }
+                Tool::Build(kind) if is_mouse_button_pressed(MouseButton::Left) => match st.check_build(v, kind, hex, slot) {
+                    Ok(()) => out.push(Command::PlaceBuilding { kind, hex, slot: s8 }),
+                    Err(e) => notes.push(e),
+                },
+                Tool::Unit(kind) if is_mouse_button_pressed(MouseButton::Left) => match st.check_buy_unit(v, kind, hex, slot) {
+                    Ok(()) => out.push(Command::BuyUnit { kind, hex, slot: s8 }),
+                    Err(e) => notes.push(e),
+                },
+                _ => {}
+            }
+        } else {
+            if click {
+                self.selection = match st.slot(hex, slot) {
+                    Some(Slot::Unit(id)) => Selection::Unit(id),
+                    Some(Slot::Building(id)) => Selection::Building(id),
+                    _ => Selection::Tile(hex),
+                };
+            }
+            if is_mouse_button_pressed(MouseButton::Right) {
+                if let Selection::Unit(uid) = self.selection {
+                    if my_turn && st.units.get(&uid).is_some_and(|u| u.owner == v) {
+                        match st.slot(hex, slot) {
+                            Some(Slot::Empty) => match st.check_move(v, uid, hex, slot) {
+                                Ok(_) => out.push(Command::MoveUnit { unit: uid, hex, slot: s8 }),
+                                Err(e) => notes.push(e),
+                            },
+                            Some(_) => match st.check_attack(v, uid, hex, slot) {
+                                Ok(()) => out.push(Command::Attack { unit: uid, hex, slot: s8 }),
+                                Err(e) => notes.push(e),
+                            },
+                            None => {}
+                        }
+                    }
+                } else {
+                    self.selection = Selection::None;
+                }
+            }
+        }
+        for n in notes {
+            self.note(n, BAD);
+        }
+        out
+    }
+
+    fn hotkeys(&mut self, modal: bool) {
+        let keys = self.settings.keys.clone();
+        if keys.pressed(Bind::Fullscreen) {
+            self.settings.fullscreen = !self.settings.fullscreen;
+            set_fullscreen(self.settings.fullscreen);
+            let _ = self.settings.save();
+        }
+        if keys.pressed(Bind::Help) && !self.paused {
+            self.show_help = !self.show_help;
+        }
+        if is_key_pressed(KeyCode::Escape) {
+            if self.show_help {
+                self.show_help = false;
+            } else if self.handover.is_some() {
+            } else if self.paused {
+                self.paused = false;
+            } else if self.tool.is_some() {
+                self.tool = None;
+            } else if self.selection != Selection::None {
+                self.selection = Selection::None;
+            } else {
+                self.paused = true;
+            }
+            return;
+        }
+        if modal {
+            if self.handover.is_some() && (is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space)) {
+                self.handover = None;
+            }
+            return;
+        }
+        if keys.pressed(Bind::EndTurn) && self.my_turn() {
+            self.end_turn();
+        }
+        if keys.pressed(Bind::Home) {
+            if let (Some(st), Some(v)) = (self.backend.state(), self.backend.viewer()) {
+                self.view.pos = hex_center(st.players[v as usize].city_hall);
+            }
+        }
+    }
+
+    pub fn ready_units(&self) -> usize {
+        match (self.backend.state(), self.backend.viewer()) {
+            (Some(st), Some(v)) => st.units.values().filter(|u| u.owner == v && u.moves > 0 && !u.attacked).count(),
+            _ => 0,
+        }
+    }
+
+    fn end_turn(&mut self) {
+        if self.settings.confirm_end_turn && self.ready_units() > 0 && self.confirm_end.is_none() {
+            self.confirm_end = Some(self.time);
+            self.note("У юнитов остались ходы — нажмите ещё раз, чтобы завершить ход", GILT);
+            return;
+        }
+        self.confirm_end = None;
+        self.tool = None;
+        self.selection = Selection::None;
+        self.backend.send(Command::EndTurn);
+    }
+
+    fn do_action(&mut self, a: Action) {
+        match a {
+            Action::EndTurn => self.end_turn(),
+            Action::Cmd(c) => self.backend.send(c),
+            Action::Tab(t) => {
+                self.shop_tab = t;
+                self.tool = None;
+            }
+            Action::Tool(t) => {
+                self.tool = t;
+                if t.is_some() {
+                    self.selection = Selection::None;
+                }
+            }
+            Action::Select(s) => self.selection = s,
+            Action::LookAt(p) => self.view.pos = p.clamp(self.world_min, self.world_max),
+            Action::Handover => self.handover = None,
+            Action::Help => self.show_help = !self.show_help,
+            Action::Pause(p) => self.paused = p,
+            Action::Request(r) => self.request = Some(r),
+        }
+    }
+}

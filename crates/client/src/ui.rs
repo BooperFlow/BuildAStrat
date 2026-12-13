@@ -3,9 +3,10 @@
 
 use crate::icons::*;
 use crate::theme::*;
-use crate::updater::UpdateStatus;
 use crate::view::*;
-use crate::{Action, App, Frame, Selection, Tool};
+use crate::game::{Action, App, Frame, Request, Selection, Tool};
+use crate::gfx::*;
+use crate::settings::{key_name, Bind};
 use buildastrat_core::defs::{BuildingDef, Requirement};
 use buildastrat_core::{BuildingKind, Command, GameState, Infra, Slot, UnitKind};
 use macroquad::prelude::*;
@@ -13,11 +14,11 @@ use macroquad::prelude::*;
 const TOP: f32 = 38.0;
 
 fn mouse() -> Vec2 {
-    Vec2::from(mouse_position())
+    umouse()
 }
 
 fn clicked(r: Rect) -> bool {
-    r.contains(mouse()) && is_mouse_button_pressed(MouseButton::Left)
+    uclick(r)
 }
 
 fn fmt_moves(h: i32) -> String {
@@ -62,47 +63,6 @@ fn res_name(r: Res) -> &'static str {
 }
 
 impl App {
-    // ---------- примитивы ----------
-
-    pub fn text(&self, s: &str, x: f32, y: f32, size: u16, color: Color, bold: bool) {
-        let font = if bold { &self.bold } else { &self.font };
-        draw_text_ex(s, x.round(), y.round(), TextParams { font: Some(font), font_size: size, color, ..Default::default() });
-    }
-
-    pub fn text_w(&self, s: &str, size: u16, bold: bool) -> f32 {
-        measure_text(s, Some(if bold { &self.bold } else { &self.font }), size, 1.0).width
-    }
-
-    fn text_c(&self, s: &str, cx: f32, cy: f32, size: u16, color: Color, bold: bool) {
-        let w = self.text_w(s, size, bold);
-        self.text(s, cx - w / 2.0, cy + size as f32 * 0.36, size, color, bold);
-    }
-
-    fn wrap(&self, s: &str, size: u16, max_w: f32) -> Vec<String> {
-        let mut lines = Vec::new();
-        let mut cur = String::new();
-        for w in s.split_whitespace() {
-            let cand = if cur.is_empty() { w.to_string() } else { format!("{cur} {w}") };
-            if self.text_w(&cand, size, false) > max_w && !cur.is_empty() {
-                lines.push(std::mem::replace(&mut cur, w.to_string()));
-            } else {
-                cur = cand;
-            }
-        }
-        if !cur.is_empty() {
-            lines.push(cur);
-        }
-        lines
-    }
-
-    fn button(&self, r: Rect, label: &str, enabled: bool) -> bool {
-        let hov = r.contains(mouse()) && enabled;
-        draw_rectangle(r.x, r.y, r.w, r.h, if hov { PANEL_HI } else { Color::new(0.08, 0.15, 0.23, 1.0) });
-        draw_rectangle_lines(r.x, r.y, r.w, r.h, 1.5, if hov { GILT } else { GILT_DIM });
-        self.text_c(label, r.x + r.w / 2.0, r.y + r.h / 2.0, 14, if enabled { TEXT } else { TEXT_DIM }, true);
-        hov && is_mouse_button_pressed(MouseButton::Left)
-    }
-
     /// Строка «иконка + число» для ресурсов, возвращает ширину.
     fn stat_row(&self, x: f32, y: f32, items: &[(Res, i64)], size: u16) -> f32 {
         let mut cx = x;
@@ -111,27 +71,30 @@ impl App {
             res_icon(r, vec2(cx + ic, y - size as f32 * 0.33), ic);
             let t = signed(v);
             let col = if v >= 0 { GOOD } else { BAD };
-            self.text(&t, cx + ic * 2.0 + 3.0, y, size, col, true);
-            cx += ic * 2.0 + 3.0 + self.text_w(&t, size, true) + 10.0;
+            self.gfx.text(&t, cx + ic * 2.0 + 3.0, y, size, col, true);
+            cx += ic * 2.0 + 3.0 + self.gfx.text_w(&t, size, true) + 10.0;
         }
         cx - x
     }
 
     // ---------- главный вход ----------
 
-    pub fn draw_ui(&self, st: &GameState, fr: &mut Frame) {
+    pub fn draw_ui(&self, st: &GameState, fr: &mut Frame, blocked: bool) {
         self.draw_top_bar(st, fr);
         self.draw_shop(st, fr);
         self.draw_minimap(st, fr);
         self.draw_end_turn(st, fr);
         self.draw_selection(st, fr);
         self.draw_notes();
-        self.draw_update_banner(fr);
         if fr.tooltip.is_empty() {
             self.tile_tooltip(st, fr);
         }
-        self.draw_tooltip(fr);
-        if let Some(p) = self.handover {
+        if !blocked && !self.paused {
+            self.draw_tooltip(fr);
+        }
+        if self.paused {
+            self.draw_pause(fr);
+        } else if let Some(p) = self.handover {
             self.draw_handover(st, p, fr);
         } else if let Some(w) = st.winner {
             self.draw_victory(st, w, fr);
@@ -144,7 +107,7 @@ impl App {
     // ---------- верхняя панель ----------
 
     fn draw_top_bar(&self, st: &GameState, fr: &mut Frame) {
-        let sw = screen_width();
+        let sw = uw();
         let r = Rect::new(0.0, 0.0, sw, TOP);
         fr.rects.push(r);
         draw_rectangle(0.0, 0.0, sw, TOP, Color::new(0.04, 0.08, 0.13, 0.97));
@@ -160,11 +123,11 @@ impl App {
             let start = x;
             res_icon(res, vec2(x + 9.0, 19.0), 9.0);
             x += 24.0;
-            self.text(&main, x, y, 17, TEXT, true);
-            x += self.text_w(&main, 17, true) + 5.0;
+            self.gfx.text(&main, x, y, 17, TEXT, true);
+            x += self.gfx.text_w(&main, 17, true) + 5.0;
             if !extra.is_empty() {
-                self.text(&extra, x, y, 14, extra_col, false);
-                x += self.text_w(&extra, 14, false);
+                self.gfx.text(&extra, x, y, 14, extra_col, false);
+                x += self.gfx.text_w(&extra, 14, false);
             }
             x += 22.0;
             if Rect::new(start, 0.0, x - start, TOP).contains(mouse()) {
@@ -185,38 +148,23 @@ impl App {
         // справа: ход и текущий игрок
         let cur = &st.players[st.current as usize];
         let help = Rect::new(sw - 40.0, 6.0, 30.0, 26.0);
-        if self.button(help, "?", true) {
+        if self.gfx.button(help, "?", true) {
             fr.actions.push(Action::Help);
         }
         let t = format!("ХОД {}", st.turn);
         let mut rx = sw - 52.0;
-        let nw = self.text_w(&cur.name, 16, true);
+        let nw = self.gfx.text_w(&cur.name, 16, true);
         rx -= nw;
-        self.text(&cur.name, rx, y, 16, rgb(cur.color), true);
+        self.gfx.text(&cur.name, rx, y, 16, rgb(cur.color), true);
         rx -= 20.0;
         draw_rectangle(rx, 12.0, 12.0, 12.0, rgb(cur.color));
         draw_rectangle_lines(rx, 12.0, 12.0, 12.0, 1.0, GILT);
-        rx -= 16.0 + self.text_w(&t, 16, true);
-        self.text(&t, rx, y, 16, GILT, true);
+        rx -= 16.0 + self.gfx.text_w(&t, 16, true);
+        self.gfx.text(&t, rx, y, 16, GILT, true);
         if !self.backend.is_local() {
             let me = format!("Вы: {}", p.name);
-            rx -= 20.0 + self.text_w(&me, 14, false);
-            self.text(&me, rx, y, 14, TEXT_DIM, false);
-        }
-        let upd = match self.updater.status() {
-            UpdateStatus::Checking => "проверка обновлений…".to_string(),
-            UpdateStatus::Downloading(v) => format!("загрузка {v}…"),
-            UpdateStatus::Failed(_) => "обновление: ошибка".into(),
-            _ => String::new(),
-        };
-        if !upd.is_empty() {
-            rx -= 20.0 + self.text_w(&upd, 13, false);
-            self.text(&upd, rx, y, 13, TEXT_DIM, false);
-            if let UpdateStatus::Failed(e) = self.updater.status() {
-                if Rect::new(rx, 0.0, 200.0, TOP).contains(mouse()) {
-                    fr.tooltip = vec![("Автообновление не удалось".into(), BAD), (e, TEXT_DIM)];
-                }
-            }
+            rx -= 20.0 + self.gfx.text_w(&me, 14, false);
+            self.gfx.text(&me, rx, y, 14, TEXT_DIM, false);
         }
     }
 
@@ -240,12 +188,12 @@ impl App {
         let row_h = 42.0;
         let w = 330.0;
         let h = 78.0 + row_h * items.len() as f32 + 8.0;
-        let r = Rect::new(10.0, screen_height() - h - 10.0, w, h);
+        let r = Rect::new(10.0, uh() - h - 10.0, w, h);
         fr.rects.push(r);
         panel(r);
-        self.text("МАГАЗИН", r.x + 14.0, r.y + 26.0, 18, GILT, true);
+        self.gfx.text("МАГАЗИН", r.x + 14.0, r.y + 26.0, 18, GILT, true);
         if !my_turn {
-            self.text("не ваш ход", r.x + w - 14.0 - self.text_w("не ваш ход", 13, false), r.y + 25.0, 13, TEXT_DIM, false);
+            self.gfx.text("не ваш ход", r.x + w - 14.0 - self.gfx.text_w("не ваш ход", 13, false), r.y + 25.0, 13, TEXT_DIM, false);
         }
         let tabs = ["Здания", "Сети", "Войска"];
         let tw = (w - 28.0) / 3.0;
@@ -255,7 +203,7 @@ impl App {
             let hov = tr.contains(mouse());
             draw_rectangle(tr.x, tr.y, tr.w, tr.h, if act { Color::new(0.20, 0.30, 0.42, 1.0) } else if hov { PANEL_HI } else { Color::new(0.07, 0.13, 0.2, 1.0) });
             draw_rectangle_lines(tr.x, tr.y, tr.w, tr.h, 1.5, if act { GILT } else { GILT_DIM });
-            self.text_c(t, tr.x + tr.w / 2.0, tr.y + tr.h / 2.0, 14, if act { GILT } else { TEXT }, true);
+            self.gfx.text_c(t, tr.x + tr.w / 2.0, tr.y + tr.h / 2.0, 14, if act { GILT } else { TEXT }, true);
             if clicked(tr) {
                 fr.actions.push(Action::Tab(i));
             }
@@ -266,7 +214,7 @@ impl App {
                 Item::B(k) => {
                     let d = k.def();
                     let mut tip = vec![(d.name.to_string(), GILT)];
-                    tip.extend(self.wrap(d.desc, 14, 300.0).into_iter().map(|l| (l, TEXT)));
+                    tip.extend(self.gfx.wrap(d.desc, 14, 300.0).into_iter().map(|l| (l, TEXT)));
                     for (res, val) in building_io(d) {
                         tip.push((format!("  {} {}", signed(val), res_name(res)), if val >= 0 { GOOD } else { BAD }));
                     }
@@ -280,7 +228,7 @@ impl App {
                 }
                 Item::I(k) => {
                     let mut tip = vec![(k.name().to_string(), GILT)];
-                    tip.extend(self.wrap(k.desc(), 14, 300.0).into_iter().map(|l| (l, TEXT)));
+                    tip.extend(self.gfx.wrap(k.desc(), 14, 300.0).into_iter().map(|l| (l, TEXT)));
                     tip.push(("Зажмите ЛКМ и ведите, чтобы прокладывать".into(), TEXT_DIM));
                     (Tool::Infra(*k), k.name(), k.cost(), tip)
                 }
@@ -288,7 +236,7 @@ impl App {
                 Item::U(k) => {
                     let d = k.def();
                     let mut tip = vec![(d.name.to_string(), GILT)];
-                    tip.extend(self.wrap(d.desc, 14, 300.0).into_iter().map(|l| (l, TEXT)));
+                    tip.extend(self.gfx.wrap(d.desc, 14, 300.0).into_iter().map(|l| (l, TEXT)));
                     tip.push((format!("ОЗ {}  Атака {}  Защита {}  Дальность {}", d.hp, d.atk, d.def, d.range), TEXT));
                     tip.push((format!("Ход {}  Содержание {}$/ход", fmt_moves(d.moves), d.upkeep), TEXT));
                     tip.push((if d.needs_base { "Ставится рядом с военной базой" } else { "Ставится рядом с мэрией или базой" }.into(), TEXT_DIM));
@@ -330,22 +278,22 @@ impl App {
                     unit_icon(*k, ic, 10.0, WHITE);
                 }
             }
-            self.text(name, rr.x + 44.0, rr.y + 17.0, 15, TEXT, true);
+            self.gfx.text(name, rr.x + 44.0, rr.y + 17.0, 15, TEXT, true);
             match it {
                 Item::B(k) => {
                     self.stat_row(rr.x + 44.0, rr.y + 33.0, &building_io(k.def()), 12);
                 }
                 Item::U(k) => {
                     let d = k.def();
-                    self.text(&format!("Атк {} · Защ {} · Ход {} · Дал {}", d.atk, d.def, fmt_moves(d.moves), d.range), rr.x + 44.0, rr.y + 32.0, 12, TEXT_DIM, false);
+                    self.gfx.text(&format!("Атк {} · Защ {} · Ход {} · Дал {}", d.atk, d.def, fmt_moves(d.moves), d.range), rr.x + 44.0, rr.y + 32.0, 12, TEXT_DIM, false);
                 }
-                _ => self.text("клетка", rr.x + 44.0, rr.y + 32.0, 12, TEXT_DIM, false),
+                _ => self.gfx.text("клетка", rr.x + 44.0, rr.y + 32.0, 12, TEXT_DIM, false),
             }
             if cost > 0 {
                 let ct = cost.to_string();
-                let cw = self.text_w(&ct, 16, true);
+                let cw = self.gfx.text_w(&ct, 16, true);
                 res_icon(Res::Money, vec2(rr.x + rr.w - cw - 22.0, rr.y + rr.h / 2.0), 7.0);
-                self.text(&ct, rr.x + rr.w - cw - 8.0, rr.y + rr.h / 2.0 + 6.0, 16, if money >= cost { COIN } else { BAD }, true);
+                self.gfx.text(&ct, rr.x + rr.w - cw - 8.0, rr.y + rr.h / 2.0 + 6.0, 16, if money >= cost { COIN } else { BAD }, true);
             }
             if hov {
                 fr.tooltip = tip;
@@ -363,7 +311,7 @@ impl App {
     // ---------- миникарта + кнопка хода (справа снизу) ----------
 
     fn minimap_rect() -> Rect {
-        Rect::new(screen_width() - 270.0, screen_height() - 190.0, 260.0, 180.0)
+        Rect::new(uw() - 270.0, uh() - 190.0, 260.0, 180.0)
     }
 
     fn draw_minimap(&self, st: &GameState, fr: &mut Frame) {
@@ -405,23 +353,28 @@ impl App {
     fn draw_end_turn(&self, st: &GameState, fr: &mut Frame) {
         let mm = Self::minimap_rect();
         let rad = 46.0;
-        let c = vec2(screen_width() - 18.0 - rad, mm.y - 14.0 - rad);
+        let c = vec2(uw() - 18.0 - rad, mm.y - 14.0 - rad);
         let my = self.my_turn_in(st);
         let ready_units = self.backend.viewer().map_or(0, |v| st.units.values().filter(|u| u.owner == v && u.moves > 0 && !u.attacked).count());
         let (title, sub) = if st.winner.is_some() {
             ("ИГРА ОКОНЧЕНА".to_string(), String::new())
         } else if my {
-            let sub = if ready_units > 0 { format!("Готовых юнитов: {ready_units}  ·  Enter") } else { "Enter".into() };
-            ("СЛЕДУЮЩИЙ ХОД".to_string(), sub)
+            let key = key_name(self.settings.keys.get(Bind::EndTurn));
+            if self.confirm_end.is_some() {
+                ("ТОЧНО ЗАВЕРШИТЬ?".to_string(), format!("Ещё раз — конец хода  ·  {key}"))
+            } else {
+                let sub = if ready_units > 0 { format!("Готовых юнитов: {ready_units}  ·  {key}") } else { key.to_string() };
+                ("СЛЕДУЮЩИЙ ХОД".to_string(), sub)
+            }
         } else {
             (format!("ХОДИТ: {}", st.players[st.current as usize].name.to_uppercase()), "ожидание…".into())
         };
-        let bw = (self.text_w(&title, 15, true).max(self.text_w(&sub, 12, false)) + 40.0).max(200.0);
+        let bw = (self.gfx.text_w(&title, 15, true).max(self.gfx.text_w(&sub, 12, false)) + 40.0).max(200.0);
         let banner = Rect::new(c.x - rad - bw + 14.0, c.y - 22.0, bw, 44.0);
         draw_rectangle(banner.x, banner.y, banner.w, banner.h, PANEL);
         draw_rectangle_lines(banner.x, banner.y, banner.w, banner.h, 1.5, GILT_DIM);
-        self.text(&title, banner.x + 14.0, banner.y + 20.0, 15, if my { GILT } else { TEXT_DIM }, true);
-        self.text(&sub, banner.x + 14.0, banner.y + 36.0, 12, TEXT_DIM, false);
+        self.gfx.text(&title, banner.x + 14.0, banner.y + 20.0, 15, if my { GILT } else { TEXT_DIM }, true);
+        self.gfx.text(&sub, banner.x + 14.0, banner.y + 36.0, 12, TEXT_DIM, false);
         let hov = c.distance(mouse()) < rad || banner.contains(mouse());
         fr.rects.push(banner);
         fr.rects.push(Rect::new(c.x - rad, c.y - rad, rad * 2.0, rad * 2.0));
@@ -433,7 +386,7 @@ impl App {
         draw_rectangle(c.x - 20.0, c.y - 7.0, 20.0, 14.0, ac);
         draw_triangle(c + vec2(0.0, -18.0), c + vec2(0.0, 18.0), c + vec2(22.0, 0.0), ac);
         if my && hov && is_mouse_button_pressed(MouseButton::Left) {
-            fr.actions.push(Action::Cmd(Command::EndTurn));
+            fr.actions.push(Action::EndTurn);
         }
     }
 
@@ -447,7 +400,7 @@ impl App {
         let my_turn = self.my_turn_in(st);
         let mm = Self::minimap_rect();
         let w = 380.0;
-        let r = Rect::new((mm.x - w - 10.0).max(350.0), screen_height() - 160.0, w, 150.0);
+        let r = Rect::new((mm.x - w - 10.0).max(350.0), uh() - 160.0, w, 150.0);
         fr.rects.push(r);
         panel(r);
         let pc = vec2(r.x + 58.0, r.y + 75.0);
@@ -455,7 +408,7 @@ impl App {
         draw_circle(pc.x, pc.y, 44.0, Color::new(0.08, 0.14, 0.22, 1.0));
         let tx = r.x + 118.0;
         let close = Rect::new(r.x + r.w - 30.0, r.y + 8.0, 22.0, 22.0);
-        if self.button(close, "×", true) {
+        if self.gfx.button(close, "×", true) {
             fr.actions.push(Action::Select(Selection::None));
         }
         match self.selection {
@@ -465,10 +418,10 @@ impl App {
                 let col = rgb(st.players[u.owner as usize].color);
                 draw_circle(pc.x, pc.y, 38.0, col);
                 unit_icon(u.kind, pc, 26.0, WHITE);
-                self.text(d.name, tx, r.y + 30.0, 20, GILT, true);
-                self.text(&st.players[u.owner as usize].name, tx, r.y + 48.0, 13, col, false);
+                self.gfx.text(d.name, tx, r.y + 30.0, 20, GILT, true);
+                self.gfx.text(&st.players[u.owner as usize].name, tx, r.y + 48.0, 13, col, false);
                 self.bar(tx, r.y + 58.0, 150.0, u.hp, d.hp, "ОЗ");
-                self.text(&format!("Ход: {}/{}   Атака {}   Защита {}   Дал. {}", fmt_moves(u.moves), fmt_moves(d.moves), d.atk, d.def, d.range), tx, r.y + 92.0, 13, TEXT, false);
+                self.gfx.text(&format!("Ход: {}/{}   Атака {}   Защита {}   Дал. {}", fmt_moves(u.moves), fmt_moves(d.moves), d.atk, d.def, d.range), tx, r.y + 92.0, 13, TEXT, false);
                 let hint = if Some(u.owner) != viewer {
                     "Чужой юнит"
                 } else if !my_turn {
@@ -478,9 +431,9 @@ impl App {
                 } else {
                     "ПКМ: идти в клетку / атаковать врага"
                 };
-                self.text(hint, tx, r.y + 114.0, 13, TEXT_DIM, false);
+                self.gfx.text(hint, tx, r.y + 114.0, 13, TEXT_DIM, false);
                 if d.uses_fuel {
-                    self.text("Тратит 1 топливо за переход", tx, r.y + 132.0, 12, FUEL, false);
+                    self.gfx.text("Тратит 1 топливо за переход", tx, r.y + 132.0, 12, FUEL, false);
                 }
             }
             Selection::Building(id) => {
@@ -493,19 +446,19 @@ impl App {
                 } else {
                     building_icon(b.kind, pc, 26.0);
                 }
-                self.text(d.name, tx, r.y + 30.0, 20, GILT, true);
-                self.text(&st.players[b.owner as usize].name, tx, r.y + 48.0, 13, col, false);
+                self.gfx.text(d.name, tx, r.y + 30.0, 20, GILT, true);
+                self.gfx.text(&st.players[b.owner as usize].name, tx, r.y + 48.0, 13, col, false);
                 self.bar(tx, r.y + 58.0, 150.0, b.hp, d.hp, "Прочн.");
                 if Some(b.owner) == viewer {
                     if let Some(s) = self.econ.as_ref().and_then(|e| e.2.status.get(&id)) {
                         let (t, c) = if s.active { ("Работает".to_string(), GOOD) } else { (format!("Простаивает: {}", s.reason.unwrap_or("?")), BAD) };
-                        self.text(&t, tx, r.y + 92.0, 14, c, true);
+                        self.gfx.text(&t, tx, r.y + 92.0, 14, c, true);
                     }
                 }
                 self.stat_row(tx, r.y + 114.0, &building_io(d), 13);
                 if Some(b.owner) == viewer && b.kind != BuildingKind::CityHall {
                     let br = Rect::new(r.x + r.w - 130.0, r.y + r.h - 38.0, 118.0, 28.0);
-                    if self.button(br, &format!("Снести (+{})", d.cost / 4), my_turn) {
+                    if self.gfx.button(br, &format!("Снести (+{})", d.cost / 4), my_turn) {
                         fr.actions.push(Action::Cmd(Command::Demolish { hex: b.hex, slot: b.slot }));
                     }
                 }
@@ -516,9 +469,9 @@ impl App {
                 if t.oil {
                     res_icon(Res::Crude, pc, 12.0);
                 }
-                self.text(t.terrain.name(), tx, r.y + 30.0, 20, GILT, true);
+                self.gfx.text(t.terrain.name(), tx, r.y + 30.0, 20, GILT, true);
                 let owner = t.owner.map(|o| st.players[o as usize].name.clone()).unwrap_or_else(|| "Ничья земля".into());
-                self.text(&owner, tx, r.y + 50.0, 13, t.owner.map(|o| rgb(st.players[o as usize].color)).unwrap_or(TEXT_DIM), false);
+                self.gfx.text(&owner, tx, r.y + 50.0, 13, t.owner.map(|o| rgb(st.players[o as usize].color)).unwrap_or(TEXT_DIM), false);
                 let mut y = r.y + 72.0;
                 let mut info = Vec::new();
                 if t.oil {
@@ -534,7 +487,7 @@ impl App {
                     None => "Непроходимо".into(),
                 });
                 for l in info {
-                    self.text(&l, tx, y, 13, TEXT, false);
+                    self.gfx.text(&l, tx, y, 13, TEXT, false);
                     y += 18.0;
                 }
             }
@@ -547,42 +500,30 @@ impl App {
         draw_rectangle(x, y, w, 12.0, Color::new(0.0, 0.0, 0.0, 0.6));
         draw_rectangle(x, y, w * f.clamp(0.0, 1.0), 12.0, if f > 0.6 { GOOD } else if f > 0.3 { COIN } else { BAD });
         draw_rectangle_lines(x, y, w, 12.0, 1.0, GILT_DIM);
-        self.text(&format!("{label} {v}/{max}"), x + w + 8.0, y + 11.0, 13, TEXT, false);
+        self.gfx.text(&format!("{label} {v}/{max}"), x + w + 8.0, y + 11.0, 13, TEXT, false);
     }
 
     // ---------- уведомления, подсказки ----------
 
     fn draw_notes(&self) {
-        let x = screen_width() - 370.0;
+        let x = uw() - 370.0;
         let mut y = TOP + 10.0;
         for n in self.notes.iter().rev() {
             let age = self.time - n.born;
-            if age > 9.0 {
+            let life = self.settings.notif_seconds;
+            if age > life {
                 continue;
             }
-            let a = if age > 7.0 { 1.0 - (age - 7.0) / 2.0 } else { 1.0 };
+            let a = if age > life - 2.0 { (life - age) / 2.0 } else { 1.0 };
             draw_rectangle(x, y, 360.0, 28.0, alpha(PANEL, 0.9 * a));
             draw_rectangle(x, y, 4.0, 28.0, alpha(n.color, a));
             draw_rectangle_lines(x, y, 360.0, 28.0, 1.0, alpha(GILT_DIM, a));
             let mut t = n.text.clone();
-            while self.text_w(&t, 14, false) > 340.0 && t.chars().count() > 4 {
+            while self.gfx.text_w(&t, 14, false) > 340.0 && t.chars().count() > 4 {
                 t = t.chars().take(t.chars().count() - 2).collect::<String>();
             }
-            self.text(&t, x + 12.0, y + 19.0, 14, alpha(n.color, a), false);
+            self.gfx.text(&t, x + 12.0, y + 19.0, 14, alpha(n.color, a), false);
             y += 32.0;
-        }
-    }
-
-    fn draw_update_banner(&self, fr: &mut Frame) {
-        if let UpdateStatus::Ready(v) = self.updater.status() {
-            let w = 430.0;
-            let r = Rect::new((screen_width() - w) / 2.0, TOP + 8.0, w, 44.0);
-            fr.rects.push(r);
-            panel(r);
-            self.text(&format!("Загружена новая версия {v}"), r.x + 14.0, r.y + 28.0, 15, GILT, true);
-            if self.button(Rect::new(r.x + w - 150.0, r.y + 8.0, 140.0, 28.0), "Перезапустить", true) {
-                fr.actions.push(Action::Restart);
-            }
         }
     }
 
@@ -603,7 +544,7 @@ impl App {
             }];
             return;
         }
-        if self.time - self.hover_since < 0.6 || self.drag.is_some() {
+        if self.time - self.hover_since < self.settings.tooltip_delay || self.drag.is_some() {
             return;
         }
         let mut tip = vec![(t.terrain.name().to_string(), GILT)];
@@ -639,22 +580,22 @@ impl App {
         if fr.tooltip.is_empty() {
             return;
         }
-        let w = fr.tooltip.iter().map(|(l, _)| self.text_w(l, 14, false)).fold(0.0, f32::max) + 24.0;
+        let w = fr.tooltip.iter().map(|(l, _)| self.gfx.text_w(l, 14, false)).fold(0.0, f32::max) + 24.0;
         let h = fr.tooltip.len() as f32 * 19.0 + 14.0;
         let m = mouse();
-        let x = (m.x + 18.0).min(screen_width() - w - 4.0);
-        let y = (m.y + 18.0).min(screen_height() - h - 4.0);
+        let x = (m.x + 18.0).min(uw() - w - 4.0);
+        let y = (m.y + 18.0).min(uh() - h - 4.0);
         panel(Rect::new(x, y, w, h));
         for (i, (l, c)) in fr.tooltip.iter().enumerate() {
-            self.text(l, x + 12.0, y + 22.0 + i as f32 * 19.0, 14, *c, i == 0);
+            self.gfx.text(l, x + 12.0, y + 22.0 + i as f32 * 19.0, 14, *c, i == 0);
         }
     }
 
     // ---------- оверлеи ----------
 
     fn modal(&self, w: f32, h: f32) -> Rect {
-        draw_rectangle(0.0, 0.0, screen_width(), screen_height(), Color::new(0.0, 0.02, 0.05, 0.72));
-        let r = Rect::new((screen_width() - w) / 2.0, (screen_height() - h) / 2.0, w, h);
+        draw_rectangle(0.0, 0.0, uw(), uh(), Color::new(0.0, 0.02, 0.05, 0.72));
+        let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
         panel(r);
         r
     }
@@ -662,10 +603,10 @@ impl App {
     fn draw_handover(&self, st: &GameState, p: u8, fr: &mut Frame) {
         let r = self.modal(460.0, 190.0);
         let pl = &st.players[p as usize];
-        self.text_c("ПЕРЕДАЧА ХОДА", r.x + r.w / 2.0, r.y + 32.0, 16, GILT_DIM, true);
-        self.text_c(&pl.name, r.x + r.w / 2.0, r.y + 72.0, 32, rgb(pl.color), true);
-        self.text_c(&format!("Ход {}", st.turn), r.x + r.w / 2.0, r.y + 106.0, 15, TEXT_DIM, false);
-        if self.button(Rect::new(r.x + r.w / 2.0 - 90.0, r.y + 130.0, 180.0, 36.0), "Начать ход", true) {
+        self.gfx.text_c("ПЕРЕДАЧА ХОДА", r.x + r.w / 2.0, r.y + 32.0, 16, GILT_DIM, true);
+        self.gfx.text_c(&pl.name, r.x + r.w / 2.0, r.y + 72.0, 32, rgb(pl.color), true);
+        self.gfx.text_c(&format!("Ход {}", st.turn), r.x + r.w / 2.0, r.y + 106.0, 15, TEXT_DIM, false);
+        if self.gfx.button(Rect::new(r.x + r.w / 2.0 - 90.0, r.y + 130.0, 180.0, 36.0), "Начать ход", true) {
             fr.actions.push(Action::Handover);
         }
     }
@@ -673,21 +614,22 @@ impl App {
     fn draw_victory(&self, st: &GameState, w: u8, fr: &mut Frame) {
         let r = self.modal(460.0, 200.0);
         let pl = &st.players[w as usize];
-        self.text_c("ПОБЕДА", r.x + r.w / 2.0, r.y + 40.0, 28, GILT, true);
-        self.text_c(&pl.name, r.x + r.w / 2.0, r.y + 84.0, 26, rgb(pl.color), true);
-        self.text_c(&format!("Ходов сыграно: {}", st.turn), r.x + r.w / 2.0, r.y + 116.0, 14, TEXT_DIM, false);
-        if self.button(Rect::new(r.x + r.w / 2.0 - 80.0, r.y + 142.0, 160.0, 36.0), "Выход", true) {
-            fr.actions.push(Action::Quit);
+        self.gfx.text_c("ПОБЕДА", r.x + r.w / 2.0, r.y + 40.0, 28, GILT, true);
+        self.gfx.text_c(&pl.name, r.x + r.w / 2.0, r.y + 84.0, 26, rgb(pl.color), true);
+        self.gfx.text_c(&format!("Ходов сыграно: {}", st.turn), r.x + r.w / 2.0, r.y + 116.0, 14, TEXT_DIM, false);
+        if self.gfx.button(Rect::new(r.x + r.w / 2.0 - 100.0, r.y + 142.0, 200.0, 36.0), "В главное меню", true) {
+            fr.actions.push(Action::Request(Request::ToMenu));
         }
     }
 
     fn draw_help(&self, fr: &mut Frame) {
-        let lines = [
+        let k = |b: Bind| key_name(self.settings.keys.get(b));
+        let lines: Vec<(String, Color)> = vec![
             ("Управление", GILT),
             ("ЛКМ — выбрать юнит/здание/клетку; перетаскивание — сдвиг карты", TEXT),
             ("ПКМ — приказ выбранному юниту: идти в слот или атаковать", TEXT),
-            ("Колесо — масштаб · WASD/стрелки — камера · H — к мэрии", TEXT),
-            ("Enter — следующий ход · Esc — отмена · F1 — справка · F11 — экран", TEXT),
+            (&*format!("Колесо — масштаб · {}{}{}{}/стрелки — камера · {} — к мэрии", k(Bind::Up), k(Bind::Left), k(Bind::Down), k(Bind::Right), k(Bind::Home)), TEXT),
+            (&*format!("{} — следующий ход · Esc — отмена/меню · {} — справка · {} — экран", k(Bind::EndTurn), k(Bind::Help), k(Bind::Fullscreen)), TEXT),
             ("", TEXT),
             ("Экономика", GILT),
             ("Большая клетка = 6 маленьких: в каждой здание или юнит.", TEXT),
@@ -699,22 +641,43 @@ impl App {
             ("Доход начисляется в конце вашего хода.", TEXT),
             ("", TEXT),
             ("Цель: разрушить мэрию противника.", GOOD),
-        ];
+        ]
+        .into_iter()
+        .map(|(a, c)| (a.to_string(), c))
+        .collect();
         let r = self.modal(600.0, lines.len() as f32 * 22.0 + 80.0);
         for (i, (l, c)) in lines.iter().enumerate() {
-            self.text(l, r.x + 24.0, r.y + 36.0 + i as f32 * 22.0, if *c == GILT { 17 } else { 14 }, *c, *c == GILT);
+            self.gfx.text(l, r.x + 24.0, r.y + 36.0 + i as f32 * 22.0, if *c == GILT { 17 } else { 14 }, *c, *c == GILT);
         }
-        if self.button(Rect::new(r.x + r.w / 2.0 - 60.0, r.y + r.h - 42.0, 120.0, 30.0), "Закрыть", true) {
+        if self.gfx.button(Rect::new(r.x + r.w / 2.0 - 60.0, r.y + r.h - 42.0, 120.0, 30.0), "Закрыть", true) {
             fr.actions.push(Action::Help);
         }
     }
 
-    pub fn draw_waiting(&self) {
-        let r = Rect::new((screen_width() - 480.0) / 2.0, (screen_height() - 130.0) / 2.0, 480.0, 130.0);
-        panel(r);
-        self.text_c("СЕТЕВАЯ ИГРА", r.x + r.w / 2.0, r.y + 34.0, 18, GILT, true);
-        self.text_c(self.backend.status(), r.x + r.w / 2.0, r.y + 72.0, 14, TEXT, false);
-        let dots = ".".repeat((self.time * 2.0) as usize % 4);
-        self.text_c(&format!("ожидание{dots}"), r.x + r.w / 2.0, r.y + 102.0, 13, TEXT_DIM, false);
+    fn draw_pause(&self, fr: &mut Frame) {
+        let hosting = self.server.is_some();
+        let r = self.modal(380.0, 370.0);
+        self.gfx.text_c("ПАУЗА", r.x + r.w / 2.0, r.y + 38.0, 22, GILT, true);
+        if !self.backend.is_local() {
+            self.gfx.text_c("сетевая игра продолжается", r.x + r.w / 2.0, r.y + 62.0, 12, TEXT_DIM, false);
+        }
+        let menu_label = if hosting { "В меню (сервер остановится)" } else { "В главное меню" };
+        let items: [(&str, Action); 5] = [
+            ("Продолжить", Action::Pause(false)),
+            ("Настройки", Action::Request(Request::Settings)),
+            ("Справка", Action::Help),
+            (menu_label, Action::Request(Request::ToMenu)),
+            ("Выйти из игры", Action::Request(Request::Quit)),
+        ];
+        let mut y = r.y + 84.0;
+        for (label, act) in items {
+            if self.gfx.button_sized(Rect::new(r.x + 40.0, y, r.w - 80.0, 44.0), label, true, 15) {
+                if matches!(act, Action::Help) {
+                    fr.actions.push(Action::Pause(false));
+                }
+                fr.actions.push(act);
+            }
+            y += 54.0;
+        }
     }
 }

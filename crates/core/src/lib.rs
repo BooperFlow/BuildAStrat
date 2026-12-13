@@ -1,6 +1,7 @@
 //! Ядро BuildAStrat: детерминированная пошаговая логика без графики.
 //! Используется и клиентом (локальная игра), и сервером (сетевая игра).
 
+pub mod ai;
 pub mod command;
 pub mod defs;
 pub mod economy;
@@ -15,4 +16,4 @@ pub use defs::{BuildingKind, Infra, Terrain, UnitKind};
 pub use economy::EconomyReport;
 pub use hex::Hex;
 pub use map::{Map, Slot, Tile};
-pub use state::{Building, GameConfig, GameState, Player, Unit};
+pub use state::{Building, GameConfig, GameState, MapSize, Player, PlayerSetup, Unit};

@@ -18,17 +18,67 @@ pub const MAX_PLAYERS: usize = 4;
 
 pub const PLAYER_COLORS: [[u8; 3]; MAX_PLAYERS] = [[45, 120, 230], [215, 55, 50], [40, 175, 85], [225, 175, 30]];
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlayerSetup {
+    pub name: String,
+    /// Управляется компьютером.
+    pub ai: bool,
+}
+
+impl PlayerSetup {
+    pub fn human(name: impl Into<String>) -> Self {
+        PlayerSetup { name: name.into(), ai: false }
+    }
+    pub fn ai(name: impl Into<String>) -> Self {
+        PlayerSetup { name: name.into(), ai: true }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MapSize {
+    Small,
+    Medium,
+    Large,
+}
+
+impl MapSize {
+    pub const ALL: [MapSize; 3] = [MapSize::Small, MapSize::Medium, MapSize::Large];
+
+    pub fn dims(self) -> (i32, i32) {
+        match self {
+            MapSize::Small => (26, 18),
+            MapSize::Medium => (34, 24),
+            MapSize::Large => (44, 30),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MapSize::Small => "Маленькая",
+            MapSize::Medium => "Средняя",
+            MapSize::Large => "Большая",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GameConfig {
     pub width: i32,
     pub height: i32,
     pub seed: u64,
-    pub players: Vec<String>,
+    pub players: Vec<PlayerSetup>,
+}
+
+impl GameConfig {
+    pub fn new(size: MapSize, seed: u64, players: Vec<PlayerSetup>) -> Self {
+        let (width, height) = size.dims();
+        GameConfig { width, height, seed, players }
+    }
 }
 
 impl Default for GameConfig {
     fn default() -> Self {
-        GameConfig { width: 34, height: 24, seed: 2026, players: vec!["Синие".into(), "Красные".into()] }
+        GameConfig::new(MapSize::Medium, 2026, vec![PlayerSetup::human("Синие"), PlayerSetup::ai("Красные")])
     }
 }
 
@@ -41,6 +91,8 @@ pub struct Player {
     pub fuel: i64,
     pub defeated: bool,
     pub city_hall: Hex,
+    #[serde(default)]
+    pub ai: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -101,17 +153,18 @@ impl GameState {
             winner: None,
             version: 0,
         };
-        for (i, name) in cfg.players.iter().take(n).enumerate() {
+        for (i, setup) in cfg.players.iter().take(n).enumerate() {
             let p = i as PlayerId;
             let hex = starts[i];
             st.players.push(Player {
                 id: p,
-                name: name.clone(),
+                name: setup.name.clone(),
                 color: PLAYER_COLORS[i],
                 money: START_MONEY,
                 fuel: START_FUEL,
                 defeated: false,
                 city_hall: hex,
+                ai: setup.ai,
             });
             let id = st.alloc_id();
             st.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex, slot: 0, hp: BuildingKind::CityHall.def().hp });
@@ -543,6 +596,23 @@ impl GameState {
         }
     }
 
+    /// Сыграть ходы всех компьютерных игроков подряд (не больше одного круга).
+    pub fn run_ai(&mut self) -> Vec<GameEvent> {
+        let mut ev = Vec::new();
+        for _ in 0..self.players.len() {
+            let p = self.current;
+            if self.winner.is_some() || !self.players[p as usize].ai {
+                break;
+            }
+            ev.extend(crate::ai::take_turn(self, p));
+        }
+        ev
+    }
+
+    pub fn human_count(&self) -> usize {
+        self.players.iter().filter(|p| !p.ai && !p.defeated).count()
+    }
+
     pub fn terrain(&self, hex: Hex) -> Option<Terrain> {
         self.map.get(hex).map(|t| t.terrain)
     }
@@ -564,7 +634,7 @@ mod tests {
 
     #[test]
     fn turn_rotation_and_income() {
-        let mut st = GameState::new(&GameConfig::default());
+        let mut st = GameState::new(&GameConfig { players: vec![PlayerSetup::human("a"), PlayerSetup::human("b")], ..GameConfig::default() });
         let money = st.players[0].money;
         assert!(st.apply(1, &Command::EndTurn).is_err());
         st.apply(0, &Command::EndTurn).unwrap();
@@ -572,6 +642,37 @@ mod tests {
         assert!(st.players[0].money > money - 10);
         st.apply(1, &Command::EndTurn).unwrap();
         assert_eq!((st.current, st.turn), (0, 2));
+    }
+
+    #[test]
+    fn ai_plays_and_returns_turn() {
+        let mut st = GameState::new(&GameConfig::default());
+        for _ in 0..30 {
+            st.apply(0, &Command::EndTurn).unwrap();
+            st.run_ai();
+            if st.winner.is_some() {
+                break;
+            }
+            assert_eq!(st.current, 0);
+        }
+        assert!(st.buildings.values().filter(|b| b.owner == 1).count() > 3, "ИИ должен строиться");
+        assert!(st.units.values().filter(|u| u.owner == 1).count() >= 2, "ИИ должен покупать войска");
+        let rep = st.economy(1);
+        assert!(rep.status.values().filter(|s| s.active).count() >= 3, "{:?}", rep.status);
+    }
+
+    #[test]
+    fn ai_vs_ai_finishes() {
+        let cfg = GameConfig { players: vec![PlayerSetup::ai("a"), PlayerSetup::ai("b")], ..GameConfig::new(MapSize::Small, 7, vec![]) };
+        let mut st = GameState::new(&cfg);
+        for _ in 0..120 {
+            st.run_ai();
+            if st.winner.is_some() {
+                break;
+            }
+        }
+        // главное — ИИ не ломает правила и не зависает
+        assert!(st.turn > 1);
     }
 
     #[test]

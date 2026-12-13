@@ -3,7 +3,7 @@
 use crate::icons::*;
 use crate::theme::*;
 use crate::view::*;
-use crate::{App, Selection, Tool};
+use crate::game::{App, Selection, Tool};
 use buildastrat_core::{BuildingKind, GameState, Hex, Infra, Slot, Terrain};
 use macroquad::prelude::*;
 
@@ -50,6 +50,7 @@ impl App {
             })
             .collect();
         let detail = z > 0.42;
+        let (show_grid, show_decor, show_banners) = (self.settings.show_grid, self.settings.show_decor, self.settings.show_banners);
         let viewer = self.backend.viewer();
 
         // 1. Местность: 6 треугольников с лёгкой разницей тона.
@@ -60,7 +61,7 @@ impl App {
             }
         }
         // 2. Декор в пустых слотах.
-        if detail {
+        if detail && show_decor {
             for &(i, _, c) in &visible {
                 let t = &st.map.tiles[i];
                 for k in 0..6 {
@@ -72,7 +73,7 @@ impl App {
         }
         // 3. Сетка: тонкие спицы слотов и контур гекса.
         let grid = Color::new(0.0, 0.0, 0.0, 0.16);
-        for &(i, _, c) in &visible {
+        for &(i, _, c) in visible.iter().filter(|_| show_grid) {
             if st.map.tiles[i].terrain == Terrain::Water {
                 continue;
             }
@@ -251,19 +252,19 @@ impl App {
             }
         }
         // 10. Баннеры мэрий (как городские баннеры Civ VI).
-        if z > 0.35 {
+        if z > 0.35 && show_banners {
             for b in st.buildings.values().filter(|b| b.kind == BuildingKind::CityHall) {
                 let c = self.view.w2s(hex_center(b.hex));
                 let p = &st.players[b.owner as usize];
                 let col = rgb(p.color);
                 let label = format!("★ {}", p.name);
-                let tw = self.text_w(&label, 13, true);
+                let tw = self.gfx.text_w(&label, 13, true);
                 let (w, hgt) = (tw + 18.0, 22.0);
                 let (x, y) = (c.x - w / 2.0, c.y - s * 0.97);
                 draw_rectangle(x, y, w, hgt, shade(col, 0.55));
                 draw_rectangle(x, y, w, hgt * 0.5, alpha(col, 0.5));
                 draw_rectangle_lines(x, y, w, hgt, 1.5, GILT);
-                self.text(&label, x + 9.0, y + 15.0, 13, TEXT, true);
+                self.gfx.text(&label, x + 9.0, y + 15.0, 13, TEXT, true);
                 let f = b.hp as f32 / b.kind.def().hp as f32;
                 draw_rectangle(x + 2.0, y + hgt - 4.0, (w - 4.0) * f.clamp(0.0, 1.0), 3.0, if f > 0.6 { GOOD } else if f > 0.3 { COIN } else { BAD });
             }

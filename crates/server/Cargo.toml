@@ -3,7 +3,14 @@ name = "buildastrat-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Авторитетный TCP-сервер BuildAStrat"
+description = "Авторитетный TCP-сервер BuildAStrat (отдельно или внутри игры)"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "buildastrat-server"
+path = "src/main.rs"
 
 [dependencies]
 buildastrat-core.workspace = true

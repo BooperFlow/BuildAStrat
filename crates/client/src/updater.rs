@@ -1,16 +1,20 @@
-//! Автообновление через GitHub Releases.
+//! Автообновление через GitHub Releases (Linux и Windows).
 //!
-//! В фоне запрашивает последний релиз, и если его версия новее текущей —
-//! скачивает бинарник `buildastrat-linux-x86_64`, проверяет его и атомарно
-//! подменяет текущий исполняемый файл. После этого UI предлагает перезапуск.
-//! Сеть — через системный `curl`, чтобы не тащить TLS-стек в игру.
+//! В фоне запрашивает последний релиз; если версия новее — скачивает бинарник
+//! для своей ОС, проверяет его и подменяет текущий исполняемый файл.
+//! Linux: атомарный rename поверх. Windows: работающий .exe переименовывается
+//! в .old (так можно), новый кладётся на его место. Сеть — через системный
+//! `curl` (есть в Linux и в Windows 10+), чтобы не тащить TLS в игру.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 pub const REPO: &str = "BooperFlow/BuildAStrat";
+#[cfg(windows)]
+pub const ASSET: &str = "buildastrat-windows-x86_64.exe";
+#[cfg(not(windows))]
 pub const ASSET: &str = "buildastrat-linux-x86_64";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -24,6 +28,19 @@ pub enum UpdateStatus {
     Failed(String),
 }
 
+impl UpdateStatus {
+    pub fn describe(&self) -> String {
+        match self {
+            UpdateStatus::Disabled => "Автообновление выключено".into(),
+            UpdateStatus::Checking => "Проверка обновлений…".into(),
+            UpdateStatus::UpToDate => "Установлена последняя версия".into(),
+            UpdateStatus::Downloading(v) => format!("Загрузка {v}…"),
+            UpdateStatus::Ready(v) => format!("Версия {v} загружена — перезапустите игру"),
+            UpdateStatus::Failed(e) => format!("Ошибка обновления: {e}"),
+        }
+    }
+}
+
 pub struct Updater {
     status: Arc<Mutex<UpdateStatus>>,
     exe: Option<PathBuf>,
@@ -33,9 +50,20 @@ fn parse_ver(s: &str) -> Vec<u64> {
     s.trim_start_matches('v').split(['.', '-']).map_while(|p| p.parse().ok()).collect()
 }
 
+fn command(prog: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(prog);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    c
+}
+
 fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", "120", "-H", "User-Agent: buildastrat-updater"])
+    let out = command("curl")
+        .args(["-fsSL", "--max-time", "180", "-H", "User-Agent: buildastrat-updater"])
         .args(args)
         .output()
         .map_err(|e| format!("curl недоступен: {e}"))?;
@@ -44,6 +72,27 @@ fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
     }
+}
+
+fn install(tmp: &Path, exe: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    }
+    #[cfg(windows)]
+    {
+        let old = exe.with_extension("old");
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(exe, &old).map_err(|e| format!("нет прав на запись: {e}"))?;
+        if let Err(e) = std::fs::rename(tmp, exe) {
+            let _ = std::fs::rename(&old, exe);
+            return Err(e.to_string());
+        }
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
+    std::fs::rename(tmp, exe).map_err(|e| format!("нет прав на запись: {e}"))
 }
 
 fn run(status: &Arc<Mutex<UpdateStatus>>, exe: PathBuf) -> Result<UpdateStatus, String> {
@@ -58,37 +107,46 @@ fn run(status: &Arc<Mutex<UpdateStatus>>, exe: PathBuf) -> Result<UpdateStatus, 
         .as_array()
         .and_then(|a| a.iter().find(|x| x["name"] == ASSET))
         .and_then(|x| x["browser_download_url"].as_str())
-        .ok_or("в релизе нет бинарника для Linux")?
+        .ok_or("в релизе нет сборки для этой ОС")?
         .to_string();
     *status.lock().unwrap() = UpdateStatus::Downloading(tag.clone());
 
     let tmp = exe.with_extension("update");
     curl(&["-o", tmp.to_str().ok_or("путь")?, &asset_url])?;
     let data = std::fs::read(&tmp).map_err(|e| e.to_string())?;
-    if data.len() < 100_000 || !data.starts_with(b"\x7fELF") {
+    let magic: &[u8] = if cfg!(windows) { b"MZ" } else { b"\x7fELF" };
+    if data.len() < 100_000 || !data.starts_with(magic) {
         let _ = std::fs::remove_file(&tmp);
         return Err("скачанный файл повреждён".into());
     }
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-    // rename атомарен; запущенный процесс продолжает работать со старым inode.
-    std::fs::rename(&tmp, &exe).map_err(|e| format!("нет прав на запись: {e}"))?;
+    install(&tmp, &exe)?;
     Ok(UpdateStatus::Ready(tag))
 }
 
 impl Updater {
-    pub fn start(enabled: bool) -> Self {
+    pub fn new() -> Self {
         let exe = std::env::current_exe().ok();
-        let initial = if enabled && exe.is_some() { UpdateStatus::Checking } else { UpdateStatus::Disabled };
-        let status = Arc::new(Mutex::new(initial.clone()));
-        if initial == UpdateStatus::Checking {
-            let (st, path) = (status.clone(), exe.clone().unwrap());
-            thread::spawn(move || {
-                let res = run(&st, path).unwrap_or_else(UpdateStatus::Failed);
-                *st.lock().unwrap() = res;
-            });
+        if let Some(e) = &exe {
+            let _ = std::fs::remove_file(e.with_extension("old"));
         }
-        Updater { status, exe }
+        Updater { status: Arc::new(Mutex::new(UpdateStatus::Disabled)), exe }
+    }
+
+    /// Запустить проверку в фоне (если не идёт другая).
+    pub fn check(&self) {
+        let Some(exe) = self.exe.clone() else { return };
+        {
+            let mut s = self.status.lock().unwrap();
+            if matches!(*s, UpdateStatus::Checking | UpdateStatus::Downloading(_) | UpdateStatus::Ready(_)) {
+                return;
+            }
+            *s = UpdateStatus::Checking;
+        }
+        let st = self.status.clone();
+        thread::spawn(move || {
+            let res = run(&st, exe).unwrap_or_else(UpdateStatus::Failed);
+            *st.lock().unwrap() = res;
+        });
     }
 
     pub fn status(&self) -> UpdateStatus {
@@ -97,10 +155,21 @@ impl Updater {
 
     /// Перезапуск в новую версию с теми же аргументами.
     pub fn restart(&self) -> String {
-        use std::os::unix::process::CommandExt;
         let Some(exe) = &self.exe else { return "неизвестен путь к игре".into() };
-        let err = Command::new(exe).args(std::env::args().skip(1)).exec();
-        format!("Не удалось перезапустить: {err}")
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let err = Command::new(exe).args(&args).exec();
+            format!("Не удалось перезапустить: {err}")
+        }
+        #[cfg(not(unix))]
+        {
+            match Command::new(exe).args(&args).spawn() {
+                Ok(_) => std::process::exit(0),
+                Err(e) => format!("Не удалось перезапустить: {e}"),
+            }
+        }
     }
 }
 

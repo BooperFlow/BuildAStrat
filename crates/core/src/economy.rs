@@ -184,7 +184,7 @@ mod tests {
 
     #[test]
     fn oil_chain_produces_fuel() {
-        let mut st = GameState::new(&GameConfig::default());
+        let mut st = GameState::new(&GameConfig { players: vec![PlayerSetup::human("a"), PlayerSetup::human("b")], ..GameConfig::default() });
         st.players[0].money = 10_000;
         let ch = st.players[0].city_hall;
         let oil = ch.neighbor(5).neighbor(5);
