@@ -32,7 +32,8 @@ impl App {
         fr.rects.push(r);
         panel(r);
         self.gfx.text("ДЕРЕВО ИССЛЕДОВАНИЙ", r.x + 24.0, r.y + 36.0, 22, GILT, true);
-        self.gfx.text(&format!("Наука: +{sci} в ход · НИИ дают больше всего · выберите доступную технологию"), r.x + 24.0, r.y + 58.0, 13, TEXT_DIM, false);
+        let sub = if r.h > r.w { format!("Наука: +{sci} в ход · НИИ дают больше всего") } else { format!("Наука: +{sci} в ход · НИИ дают больше всего · выберите доступную технологию") };
+        self.gfx.text(&sub, r.x + 24.0, r.y + 58.0, 13, TEXT_DIM, false);
         if self.gfx.button(Rect::new(r.x + r.w - 130.0, r.y + 14.0, 110.0, 30.0), "Закрыть", true) {
             fr.actions.push(Action::Tech(false));
         }
@@ -40,16 +41,21 @@ impl App {
         let cols = Tech::ALL.iter().map(|t| depth(*t)).max().unwrap_or(0) + 1;
         // вертикальный экран: эпохи идут сверху вниз, а не слева направо
         let tall = r.h > r.w;
-        let (nw, nh) = (if tall { 190.0 } else { 196.0 }, 76.0);
+        // в вертикальном окне эпоха занимает несколько строк по per_row технологий
+        let per_row = if tall { (((r.w - 36.0) / 202.0).floor() as usize).max(1) } else { usize::MAX };
+        let nw = if tall { (r.w - 48.0 - 12.0 * (per_row as f32 - 1.0)) / per_row as f32 } else { 196.0 };
+        let nh = 76.0;
         let gap_x = ((r.w - 60.0 - nw * cols as f32) / (cols as f32 - 1.0)).max(14.0);
-        let gap_y = ((r.h - 120.0 - (nh + 24.0) * cols as f32) / (cols as f32 - 1.0)).clamp(14.0, 40.0);
-        let era_y = |c: usize| r.y + 104.0 + c as f32 * (nh + 24.0 + gap_y);
+        let lines: Vec<usize> = (0..cols).map(|c| Tech::ALL.iter().filter(|t| depth(**t) == c).count().div_ceil(per_row.min(16)).max(1)).collect();
+        let total: f32 = lines.iter().map(|l| *l as f32 * (nh + 14.0) + 24.0).sum();
+        let gap_y = ((r.h - 120.0 - total) / (cols as f32 - 1.0)).clamp(10.0, 40.0);
+        let era_y = |c: usize| r.y + 104.0 + (0..c).map(|j| lines[j] as f32 * (nh + 14.0) + 24.0 + gap_y).sum::<f32>();
         let mut rows = vec![0usize; cols];
         let mut pos = std::collections::BTreeMap::new();
         for t in Tech::ALL {
             let c = depth(t);
             let (x, y) = if tall {
-                (r.x + 24.0 + rows[c] as f32 * (nw + 12.0), era_y(c) + 20.0)
+                (r.x + 24.0 + (rows[c] % per_row) as f32 * (nw + 12.0), era_y(c) + 20.0 + (rows[c] / per_row) as f32 * (nh + 14.0))
             } else {
                 (r.x + 30.0 + c as f32 * (nw + gap_x), r.y + 100.0 + rows[c] as f32 * (nh + 26.0))
             };
@@ -169,17 +175,25 @@ impl App {
     pub fn draw_diplomacy(&self, st: &GameState, fr: &mut Frame) {
         let Some(v) = self.backend.viewer() else { return };
         let others: Vec<u8> = (0..st.players.len() as u8).filter(|p| *p != v).collect();
-        let h = 110.0 + others.len() as f32 * 64.0 + 40.0;
-        draw_rectangle(0.0, 0.0, uw(), uh(), Color::new(0.0, 0.02, 0.05, 0.75));
-        let r = Rect::new((uw() - 780.0) / 2.0, (uh() - h) / 2.0, 780.0, h);
+        // узкий экран: кнопки — второй строкой под именем
+        let nr = narrow();
+        let row_h = if nr { 100.0 } else { 64.0 };
+        let w = if nr { uw() - 16.0 } else { 780.0 };
+        let h = if nr { 130.0 } else { 110.0 } + others.len() as f32 * row_h + 40.0;
+        draw_rectangle(-500.0, -500.0, uw() + 1000.0, uh() + 1000.0, Color::new(0.0, 0.02, 0.05, 0.75));
+        let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
         fr.rects.push(r);
         panel(r);
         self.gfx.text("ДИПЛОМАТИЯ", r.x + 24.0, r.y + 38.0, 22, GILT, true);
-        self.gfx.text("Союз только отмечает союзников; атака на союзника — с предупреждением.", r.x + 24.0, r.y + 62.0, 13, TEXT_DIM, false);
-        let mut y = r.y + 82.0;
+        let mut y = r.y + 62.0;
+        for l in self.gfx.wrap("Союз только отмечает союзников; атака на союзника — с предупреждением.", 13, r.w - 48.0) {
+            self.gfx.text(&l, r.x + 24.0, y, 13, TEXT_DIM, false);
+            y += 17.0;
+        }
+        y += 4.0;
         for p in others {
             let pl = &st.players[p as usize];
-            let rr = Rect::new(r.x + 20.0, y, r.w - 40.0, 56.0);
+            let rr = Rect::new(r.x + 20.0, y, r.w - 40.0, row_h - 8.0);
             draw_rectangle(rr.x, rr.y, rr.w, rr.h, Color::new(0.07, 0.12, 0.19, 1.0));
             draw_rectangle(rr.x + 12.0, rr.y + 18.0, 20.0, 20.0, rgb(pl.color));
             self.gfx.text(&pl.name, rr.x + 44.0, rr.y + 24.0, 16, TEXT, true);
@@ -199,10 +213,18 @@ impl App {
             } else {
                 ("нейтралитет", TEXT)
             };
-            self.gfx.text(status, rr.x + 210.0, rr.y + 34.0, 13, col, true);
+            if nr {
+                self.gfx.text(status, rr.x + rr.w - 12.0 - self.gfx.text_w(status, 13, true), rr.y + 24.0, 13, col, true);
+            } else {
+                self.gfx.text(status, rr.x + 210.0, rr.y + 34.0, 13, col, true);
+            }
             if !pl.defeated {
-                let b1 = Rect::new(rr.x + rr.w - 300.0, rr.y + 12.0, 140.0, 32.0);
-                let b2 = Rect::new(rr.x + rr.w - 150.0, rr.y + 12.0, 140.0, 32.0);
+                let (b1, b2) = if nr {
+                    let bw = (rr.w - 36.0) / 2.0;
+                    (Rect::new(rr.x + 12.0, rr.y + 54.0, bw, 34.0), Rect::new(rr.x + 24.0 + bw, rr.y + 54.0, bw, 34.0))
+                } else {
+                    (Rect::new(rr.x + rr.w - 300.0, rr.y + 12.0, 140.0, 32.0), Rect::new(rr.x + rr.w - 150.0, rr.y + 12.0, 140.0, 32.0))
+                };
                 if ally {
                     if self.gfx.button(b2, "Разорвать", true) {
                         fr.actions.push(Action::Cmd(Command::BreakAlliance { with: p }));
@@ -218,7 +240,7 @@ impl App {
                     fr.actions.push(Action::Cmd(Command::ProposeAlliance { to: p }));
                 }
             }
-            y += 64.0;
+            y += row_h;
         }
         if self.gfx.button(Rect::new(r.x + r.w / 2.0 - 80.0, r.y + r.h - 46.0, 160.0, 32.0), "Закрыть", true) {
             fr.actions.push(Action::Diplomacy(false));

@@ -157,6 +157,16 @@ impl Menu {
 
     /// Сколько места нужно текущей странице (для подгонки масштаба на телефоне).
     pub fn need(&self) -> (f32, f32) {
+        // телефон в портрете: страницы перестраиваются в одну колонку
+        if portrait() {
+            return match self.page {
+                Page::Main => (440.0, 720.0),
+                Page::Single => (440.0, 680.0),
+                Page::Multi => (440.0, 960.0),
+                Page::Load => (440.0, 760.0),
+                Page::World => (440.0, 1000.0),
+            };
+        }
         match self.page {
             Page::Main => (460.0, 720.0),
             Page::Single => (680.0, 600.0),
@@ -178,9 +188,12 @@ impl Menu {
             Page::Load => self.load_page(g),
             Page::World => self.world_page(g),
         };
-        g.text(&format!("Версия {VERSION}"), 16.0, uh() - 16.0, 13, TEXT_DIM, false);
+        let ver = format!("Версия {VERSION}");
+        g.text(&ver, 16.0, uh() - 16.0, 13, TEXT_DIM, false);
         let us = upd.describe();
-        g.text(&us, uw() - g.text_w(&us, 13, false) - 16.0, uh() - 16.0, 13, TEXT_DIM, false);
+        // не влезает рядом с версией — строкой выше
+        let uy = if g.text_w(&us, 13, false) + g.text_w(&ver, 13, false) + 48.0 > uw() { uh() - 36.0 } else { uh() - 16.0 };
+        g.text(&us, uw() - g.text_w(&us, 13, false) - 16.0, uy, 13, TEXT_DIM, false);
         if let Some((e, t, col)) = &self.error {
             if get_time() - t < 8.0 {
                 let w = g.text_w(e, 15, false) + 40.0;
@@ -242,23 +255,26 @@ impl Menu {
     }
 
     fn single_page(&mut self, g: &Gfx, settings: &Settings) -> Option<MenuOut> {
-        let (w, h) = (660.0, 570.0);
+        let nr = narrow();
+        let (w, h) = if nr { (uw() - 16.0, 640.0) } else { (660.0, 570.0) };
         let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
         panel(r);
         g.text("ОДИНОЧНАЯ ИГРА", r.x + 28.0, r.y + 42.0, 22, GILT, true);
         let lx = r.x + 28.0;
-        let cx = r.x + 330.0;
+        let chw = if nr { 200.0 } else { 300.0 };
+        let cx = if nr { r.x + w - 28.0 - chw } else { r.x + 330.0 };
         let mut y = r.y + 70.0;
 
         g.text("Мир", lx, y + 22.0, 16, TEXT, false);
         g.text(&self.world_summary(), lx + 60.0, y + 22.0, 14, TEXT_DIM, false);
-        if g.button(Rect::new(cx + 100.0, y, 200.0, 34.0), "Настроить мир…", true) {
+        let wb = if nr { Rect::new(lx, y + 34.0, w - 56.0, 38.0) } else { Rect::new(cx + 100.0, y, 200.0, 34.0) };
+        if g.button(wb, "Настроить мир…", true) {
             self.world_back = Page::Single;
             self.page = Page::World;
         }
-        y += 50.0;
+        y += if nr { 90.0 } else { 50.0 };
         g.text("Туман войны", lx, y + 20.0, 16, TEXT, false);
-        g.toggle(Rect::new(cx, y + 2.0, 52.0, 26.0), &mut self.fog);
+        g.toggle(Rect::new(if nr { cx + chw - 52.0 } else { cx }, y + 2.0, 52.0, 26.0), &mut self.fog);
         y += 48.0;
 
         g.text("Участники", lx, y + 16.0, 17, GILT, true);
@@ -270,12 +286,12 @@ impl Menu {
         };
         player_row(y, 0);
         g.text(&format!("{} (вы)", settings.name), lx + 30.0, y + 23.0, 16, TEXT, true);
-        g.text("Человек", cx + 110.0, y + 23.0, 15, TEXT_DIM, false);
+        g.text("Человек", cx + chw / 2.0 - 30.0, y + 23.0, 15, TEXT_DIM, false);
         y += 46.0;
         for i in 0..3 {
             player_row(y, i + 1);
             g.text(&format!("Игрок {}", i + 2), lx + 30.0, y + 23.0, 16, if self.slots[i] == 2 { TEXT_DIM } else { TEXT }, false);
-            g.choice(Rect::new(cx, y, 300.0, 34.0), &mut self.slots[i], &SLOT_OPTS);
+            g.choice(Rect::new(cx, y, chw, 34.0), &mut self.slots[i], &SLOT_OPTS);
             y += 46.0;
         }
         for l in g.wrap("«Человек (этот ПК)» — игра по очереди за одним компьютером, ход передаётся с экраном-заставкой.", 13, w - 56.0) {
@@ -285,10 +301,11 @@ impl Menu {
 
         let players = 1 + self.slots.iter().filter(|s| **s != 2).count();
         let by = r.y + r.h - 60.0;
-        if g.button(Rect::new(r.x + 28.0, by, 160.0, 38.0), "Назад", true) || (is_key_pressed(KeyCode::Escape) && self.focus.is_none()) {
+        let (bw1, bw2) = if nr { (130.0, 170.0) } else { (160.0, 200.0) };
+        if g.button(Rect::new(r.x + 28.0, by, bw1, 38.0), "Назад", true) || (is_key_pressed(KeyCode::Escape) && self.focus.is_none()) {
             self.page = Page::Main;
         }
-        if g.button_sized(Rect::new(r.x + r.w - 228.0, by, 200.0, 38.0), "Начать", players >= 2, 16) {
+        if g.button_sized(Rect::new(r.x + r.w - 28.0 - bw2, by, bw2, 38.0), "Начать", players >= 2, 16) {
             let mut setups = vec![PlayerSetup::human(settings.name.clone())];
             let (mut ai_n, mut hum_n) = (0, 1);
             for s in self.slots {
@@ -315,20 +332,29 @@ impl Menu {
     }
 
     fn multi_page(&mut self, g: &Gfx, settings: &mut Settings) -> Option<MenuOut> {
-        let (w, h) = (940.0_f32.min(uw() - 20.0), 660.0);
+        let nr = narrow();
+        let (w, h) = if nr { (uw() - 16.0, 940.0) } else { (940.0_f32.min(uw() - 20.0), 660.0) };
         let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
         panel(r);
         g.text("СЕТЕВАЯ ИГРА", r.x + 28.0, r.y + 42.0, 22, GILT, true);
-        g.text("Ваше имя", r.x + w - 420.0, r.y + 38.0, 15, TEXT, false);
-        g.text_field(Rect::new(r.x + w - 330.0, r.y + 16.0, 300.0, 34.0), &mut settings.name, 1, &mut self.focus, 20, any_char);
+        if nr {
+            g.text("Ваше имя", r.x + 28.0, r.y + 80.0, 15, TEXT, false);
+            g.text_field(Rect::new(r.x + 120.0, r.y + 58.0, w - 148.0, 34.0), &mut settings.name, 1, &mut self.focus, 20, any_char);
+        } else {
+            g.text("Ваше имя", r.x + w - 420.0, r.y + 38.0, 15, TEXT, false);
+            g.text_field(Rect::new(r.x + w - 330.0, r.y + 16.0, 300.0, 34.0), &mut settings.name, 1, &mut self.focus, 20, any_char);
+        }
 
-        let col = (w - 84.0) / 2.0;
+        // узкий экран: «Создать» и «Подключиться» друг под другом
+        let col = if nr { w - 56.0 } else { (w - 84.0) / 2.0 };
         let lx = r.x + 28.0;
-        let rx = lx + col + 28.0;
-        let top = r.y + 76.0;
-        for (x, t) in [(lx, "Создать сервер"), (rx, "Подключиться")] {
-            draw_rectangle_lines(x, top, col, 400.0, 1.0, alpha(GILT, 0.4));
-            g.text(t, x + 18.0, top + 32.0, 18, GILT, true);
+        let top = r.y + if nr { 108.0 } else { 76.0 };
+        let (rx, ctop) = if nr { (lx, top + 412.0) } else { (lx + col + 28.0, top) };
+        // узкий экран: блок подключения ниже и короче
+        let cbh = if nr { 340.0 } else { 400.0 };
+        for (x, t, ty, bh) in [(lx, "Создать сервер", top, 400.0), (rx, "Подключиться", ctop, cbh)] {
+            draw_rectangle_lines(x, ty, col, bh, 1.0, alpha(GILT, 0.4));
+            g.text(t, x + 18.0, ty + 32.0, 18, GILT, true);
         }
         let mut out = None;
 
@@ -387,7 +413,7 @@ impl Menu {
         }
 
         // клиент
-        let mut y = top + 54.0;
+        let mut y = ctop + 54.0;
         g.text("Адрес хоста (IP или IP:порт)", rx + 18.0, y + 16.0, 15, TEXT, false);
         y += 28.0;
         g.text_field(Rect::new(rx + 18.0, y, col - 36.0, 36.0), &mut self.address, 3, &mut self.focus, 60, addr_char);
@@ -401,13 +427,21 @@ impl Menu {
         y += 26.0;
         g.text_field(Rect::new(rx + 18.0, y, col - 36.0, 36.0), &mut self.join_pw, 5, &mut self.focus, 32, any_char);
         let can_join = !self.address.trim().is_empty();
-        if g.button_sized(Rect::new(rx + 18.0, top + 344.0, col - 36.0, 42.0), "Подключиться", can_join, 16) || (can_join && self.focus == Some(3) && is_key_pressed(KeyCode::Enter)) {
+        if g.button_sized(Rect::new(rx + 18.0, ctop + cbh - 56.0, col - 36.0, 42.0), "Подключиться", can_join, 16) || (can_join && self.focus == Some(3) && is_key_pressed(KeyCode::Enter)) {
             settings.last_address = self.address.trim().to_string();
             out = Some(MenuOut::Join(self.address.trim().to_string(), self.join_pw.trim().to_string()));
         }
 
-        // справка о способах подключения
+        // справка о способах подключения (на узком экране — только про шифрование)
         let mut y = top + 418.0;
+        if nr {
+            y = ctop + cbh + 14.0;
+            for l in g.wrap("Весь трафик зашифрован. Пароль комнаты не пустит посторонних.", 12, w - 56.0) {
+                g.text(&l, lx, y + 8.0, 12, GOOD, false);
+                y += 16.0;
+            }
+        }
+        if !nr {
         g.text("Весь трафик зашифрован (Noise: X25519 + ChaCha20-Poly1305). Пароль комнаты не пустит посторонних и защитит от подмены сервера.", lx, y - 4.0, 12, GOOD, false);
         y += 10.0;
         let help = [
@@ -424,11 +458,14 @@ impl Menu {
             }
             y += 24.0;
         }
+        }
 
-        if g.button(Rect::new(r.x + 28.0, r.y + r.h - 54.0, 160.0, 36.0), "Назад", true) || (is_key_pressed(KeyCode::Escape) && self.focus.is_none()) {
+        let bw1 = if nr { 110.0 } else { 160.0 };
+        if g.button(Rect::new(r.x + 28.0, r.y + r.h - 54.0, bw1, 36.0), "Назад", true) || (is_key_pressed(KeyCode::Escape) && self.focus.is_none()) {
             self.page = Page::Main;
         }
-        if g.button(Rect::new(r.x + r.w - 328.0, r.y + r.h - 54.0, 300.0, 36.0), "Продолжить сохранённую по сети…", true) {
+        let (cw2, cl) = if nr { (w - 56.0 - bw1 - 10.0, "Продолжить сохранённую…") } else { (300.0, "Продолжить сохранённую по сети…") };
+        if g.button(Rect::new(r.x + r.w - 28.0 - cw2, r.y + r.h - 54.0, cw2, 36.0), cl, true) {
             self.refresh();
             self.scroll = 0.0;
             self.page = Page::Load;
@@ -443,38 +480,44 @@ impl Menu {
 
     fn world_page(&mut self, g: &Gfx) -> Option<MenuOut> {
         use buildastrat_core::map::{MapGen, WorldType};
-        let (w, h) = (980.0_f32.min(uw() - 20.0), 680.0);
+        let nr = narrow();
+        let (w, h) = if nr { (uw() - 16.0, 980.0) } else { (980.0_f32.min(uw() - 20.0), 680.0) };
         let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
         panel(r);
         g.text("НАСТРОЙКА МИРА", r.x + 28.0, r.y + 42.0, 22, GILT, true);
         let lx = r.x + 28.0;
-        let cx = r.x + 230.0;
+        // узкий экран: поля прижаты вправо, ширина 220 (вместо 260)
+        let cx = if nr { r.x + w - 28.0 - 220.0 } else { r.x + 230.0 };
+        let fw = if nr { 220.0 } else { 260.0 };
         let mut y = r.y + 70.0;
         g.text("Тип мира", lx, y + 22.0, 15, TEXT, false);
         let names: Vec<&str> = WorldType::ALL.iter().map(|t| t.name()).collect();
         let mut wi = WorldType::ALL.iter().position(|t| *t == self.gen.world).unwrap_or(0);
-        if g.choice(Rect::new(cx, y, 260.0, 34.0), &mut wi, &names) {
+        if g.choice(Rect::new(cx, y, fw, 34.0), &mut wi, &names) {
             self.gen.world = WorldType::ALL[wi];
         }
         y += 40.0;
-        g.text(self.gen.world.desc(), lx, y + 12.0, 12, TEXT_DIM, false);
-        y += 26.0;
+        for l in g.wrap(self.gen.world.desc(), 12, w - 56.0) {
+            g.text(&l, lx, y + 12.0, 12, TEXT_DIM, false);
+            y += 16.0;
+        }
+        y += 10.0;
         g.text("Режим игры", lx, y + 22.0, 15, TEXT, false);
         let mut mi = usize::from(self.realtime);
-        if g.choice(Rect::new(cx, y, 260.0, 34.0), &mut mi, &["Пошаговый", "Реальное время (RTS)"]) {
+        if g.choice(Rect::new(cx, y, fw, 34.0), &mut mi, &["Пошаговый", "Реальное время (RTS)"]) {
             self.realtime = mi == 1;
         }
         y += 40.0;
-        g.text("Глобус (замкнут по горизонтали)", lx, y + 22.0, 15, TEXT, false);
-        g.toggle(Rect::new(cx + 208.0, y + 4.0, 52.0, 26.0), &mut self.gen.globe);
+        g.text(if nr { "Глобус" } else { "Глобус (замкнут по горизонтали)" }, lx, y + 22.0, 15, TEXT, false);
+        g.toggle(Rect::new(cx + fw - 52.0, y + 4.0, 52.0, 26.0), &mut self.gen.globe);
         y += 40.0;
         g.text("Размер", lx, y + 22.0, 15, TEXT, false);
         let sizes: Vec<&str> = MapSize::ALL.iter().map(|m| m.name()).collect();
-        g.choice(Rect::new(cx, y, 260.0, 34.0), &mut self.map_idx, &sizes);
+        g.choice(Rect::new(cx, y, fw, 34.0), &mut self.map_idx, &sizes);
         y += 46.0;
         g.text("Зерно", lx, y + 22.0, 15, TEXT, false);
-        g.text_field(Rect::new(cx, y, 150.0, 34.0), &mut self.seed, 10, &mut self.focus, 9, digit_char);
-        if g.button(Rect::new(cx + 160.0, y, 100.0, 34.0), "Случайно", true) {
+        g.text_field(Rect::new(cx, y, fw - 110.0, 34.0), &mut self.seed, 10, &mut self.focus, 9, digit_char);
+        if g.button(Rect::new(cx + fw - 100.0, y, 100.0, 34.0), "Случайно", true) {
             self.seed = random_seed().to_string();
         }
         y += 50.0;
@@ -482,7 +525,7 @@ impl Menu {
         for (label, v) in [("Вода", &mut gen.water), ("Рельеф (холмы, горы)", &mut gen.relief), ("Леса", &mut gen.forest), ("Пустыни", &mut gen.desert), ("Нефть", &mut gen.oil)] {
             g.text(label, lx, y + 22.0, 15, TEXT, false);
             let mut i = *v as usize;
-            if g.choice(Rect::new(cx, y, 260.0, 34.0), &mut i, &MapGen::LEVELS) {
+            if g.choice(Rect::new(cx, y, fw, 34.0), &mut i, &MapGen::LEVELS) {
                 *v = i as u8;
             }
             y += 44.0;
@@ -492,7 +535,7 @@ impl Menu {
         }
 
         // предпросмотр
-        let pr = Rect::new(r.x + 530.0, r.y + 70.0, w - 560.0, h - 150.0);
+        let pr = if nr { Rect::new(lx, y + 48.0, w - 56.0, (r.y + h - 100.0 - (y + 48.0)).max(120.0)) } else { Rect::new(r.x + 530.0, r.y + 70.0, w - 560.0, h - 150.0) };
         draw_rectangle(pr.x, pr.y, pr.w, pr.h, OCEAN);
         draw_rectangle_lines(pr.x, pr.y, pr.w, pr.h, 1.5, GILT_DIM);
         let seed: u64 = self.seed.parse().unwrap_or(0);
@@ -517,7 +560,7 @@ impl Menu {
                 draw_circle(c.x, c.y, (crate::view::HEX * sc * 0.3).max(1.0), Color::from_rgba(70, 130, 200, 255));
             }
         }
-        g.text("Предпросмотр (столицы ставятся при старте)", pr.x, pr.y + pr.h + 22.0, 12, TEXT_DIM, false);
+        g.text("Предпросмотр (столицы ставятся при старте)", pr.x, pr.y + pr.h + 18.0, 12, TEXT_DIM, false);
 
         if g.button(Rect::new(r.x + w - 228.0, r.y + h - 54.0, 200.0, 36.0), "Готово", true) || (is_key_pressed(KeyCode::Escape) && self.focus.is_none()) {
             self.page = self.world_back;
@@ -528,16 +571,18 @@ impl Menu {
 
 impl Menu {
     fn load_page(&mut self, g: &Gfx) -> Option<MenuOut> {
-        let (w, h) = (900.0_f32.min(uw() - 20.0), 620.0_f32.min(uh() - 40.0));
+        let nr = narrow();
+        let (w, h) = if nr { (uw() - 16.0, uh() - 40.0) } else { (900.0_f32.min(uw() - 20.0), 620.0_f32.min(uh() - 40.0)) };
         let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
         panel(r);
         g.text("ЗАГРУЗИТЬ ИГРУ", r.x + 28.0, r.y + 42.0, 22, GILT, true);
-        if let Some(dir) = saves::saves_dir() {
+        if let Some(dir) = saves::saves_dir().filter(|_| !nr) {
             let t = dir.display().to_string();
             g.text(&t, r.x + w - 28.0 - g.text_w(&t, 12, false), r.y + 40.0, 12, TEXT_DIM, false);
         }
         let list = Rect::new(r.x + 20.0, r.y + 62.0, w - 40.0, h - 136.0);
-        let row_h = 74.0;
+        // узкий экран: кнопки строки — второй строкой
+        let row_h = if nr { 112.0 } else { 74.0 };
         let max_scroll = (self.saves.len() as f32 * row_h - list.h).max(0.0);
         if list.contains(umouse()) {
             let (_, wy) = mouse_wheel();
@@ -586,21 +631,21 @@ impl Menu {
             }
             g.text(&tags.join(" · "), rr.x + 14.0, rr.y + 46.0, 13, TEXT_DIM, false);
             let mut px = rr.x + 14.0 + g.text_w(&tags.join(" · "), 13, false) + 20.0;
-            for (name, ai, col) in &sv.players {
+            for (name, ai, col) in sv.players.iter().filter(|_| !nr) {
                 draw_rectangle(px, rr.y + 35.0, 12.0, 12.0, rgb(*col));
                 let label = if *ai { format!("{name} (ИИ)") } else { name.clone() };
                 g.text(&label, px + 17.0, rr.y + 46.0, 13, TEXT, false);
                 px += g.text_w(&label, 13, false) + 32.0;
             }
-            let bx = rr.x + rr.w - 330.0;
-            if g.button(Rect::new(bx, rr.y + 16.0, 100.0, 34.0), "Играть", true) {
+            let (bx, byy) = if nr { (rr.x + 12.0, rr.y + 60.0) } else { (rr.x + rr.w - 330.0, rr.y + 16.0) };
+            if g.button(Rect::new(bx, byy, 100.0, 34.0), "Играть", true) {
                 out = Some(MenuOut::LoadLocal(sv.path.clone()));
             }
-            if g.button(Rect::new(bx + 108.0, rr.y + 16.0, 110.0, 34.0), "Как сервер", !sv.finished) {
+            if g.button(Rect::new(bx + 108.0, byy, 110.0, 34.0), "Как сервер", !sv.finished) {
                 out = Some(MenuOut::LoadHost(sv.path.clone()));
             }
             let confirm = self.confirm_delete.as_ref() == Some(&sv.path);
-            if g.button(Rect::new(bx + 226.0, rr.y + 16.0, 92.0, 34.0), if confirm { "Точно?" } else { "Удалить" }, true) {
+            if g.button(Rect::new(bx + 226.0, byy, 92.0, 34.0), if confirm { "Точно?" } else { "Удалить" }, true) {
                 if confirm {
                     delete = Some(sv.path.clone());
                 } else {
@@ -615,11 +660,14 @@ impl Menu {
             self.confirm_delete = None;
             self.refresh();
         }
-        g.text("«Как сервер» — продолжить сетевую партию: игроки входят под своими прежними именами.", r.x + 28.0, r.y + h - 66.0, 13, TEXT_DIM, false);
+        if !nr {
+            g.text("«Как сервер» — продолжить сетевую партию: игроки входят под своими прежними именами.", r.x + 28.0, r.y + h - 66.0, 13, TEXT_DIM, false);
+        }
         if g.button(Rect::new(r.x + 28.0, r.y + h - 52.0, 160.0, 36.0), "Назад", true) || is_key_pressed(KeyCode::Escape) {
             self.page = Page::Main;
         }
-        if g.button(Rect::new(r.x + w - 228.0, r.y + h - 52.0, 200.0, 36.0), "Открыть папку", true) {
+        // на Android папку открыть нечем
+        if !cfg!(target_os = "android") && g.button(Rect::new(r.x + w - 228.0, r.y + h - 52.0, 200.0, 36.0), "Открыть папку", true) {
             saves::open_folder();
         }
         out
@@ -659,23 +707,28 @@ impl Lobby {
         if self.backend.state().is_some() {
             return (Some(LobbyOut::Started), errors);
         }
-        let (w, h) = (760.0_f32.min(uw() - 20.0), 580.0);
+        let nr = narrow();
+        let (w, h) = if nr { (uw() - 16.0, 700.0) } else { (760.0_f32.min(uw() - 20.0), 580.0) };
         let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
         panel(r);
         g.text("ЛОББИ", r.x + 28.0, r.y + 42.0, 22, GILT, true);
         let sec = if self.password { "Зашифровано · пароль комнаты задан" } else { "Зашифровано · без пароля" };
-        let sx = r.x + w - 28.0 - g.text_w(sec, 13, true);
-        draw_rectangle(sx - 22.0, r.y + 28.0, 12.0, 10.0, if self.password { GOOD } else { GILT });
-        draw_circle_lines(sx - 16.0, r.y + 28.0, 5.0, 2.0, if self.password { GOOD } else { GILT });
-        g.text(sec, sx, r.y + 39.0, 13, if self.password { GOOD } else { GILT }, true);
+        // узкий экран: значок шифрования — строкой ниже заголовка
+        let (sx, sy) = if nr { (r.x + 50.0, r.y + 64.0) } else { (r.x + w - 28.0 - g.text_w(sec, 13, true), r.y + 39.0) };
+        draw_rectangle(sx - 22.0, sy - 11.0, 12.0, 10.0, if self.password { GOOD } else { GILT });
+        draw_circle_lines(sx - 16.0, sy - 11.0, 5.0, 2.0, if self.password { GOOD } else { GILT });
+        g.text(sec, sx, sy, 13, if self.password { GOOD } else { GILT }, true);
         let net = self.backend.net();
         let lost = net.is_some_and(|n| n.lost);
         let has_lobby = net.is_some_and(|n| n.lobby.is_some());
-        let mut y = r.y + 70.0;
+        let mut y = r.y + if nr { 84.0 } else { 70.0 };
 
         if let Some(srv) = &self.server {
-            g.text(&format!("Сервер запущен на порту {}. Сообщите друзьям адрес:", srv.port), r.x + 28.0, y + 16.0, 15, TEXT, false);
-            y += 30.0;
+            for l in g.wrap(&format!("Сервер запущен на порту {}. Сообщите друзьям адрес:", srv.port), 15, w - 56.0) {
+                g.text(&l, r.x + 28.0, y + 16.0, 15, TEXT, false);
+                y += 20.0;
+            }
+            y += 10.0;
             if self.addrs.is_empty() {
                 g.text("Сетевые адреса не найдены", r.x + 40.0, y + 16.0, 14, BAD, false);
                 y += 26.0;
@@ -686,9 +739,11 @@ impl Lobby {
                 let hov = rr.contains(umouse());
                 draw_rectangle(rr.x, rr.y, rr.w, rr.h, if hov { PANEL_HI } else { Color::new(0.07, 0.12, 0.19, 1.0) });
                 g.text(a.label, rr.x + 12.0, rr.y + 21.0, 14, if a.label == "Локальная сеть" { TEXT_DIM } else { GOOD }, true);
-                g.text(&full, rr.x + 170.0, rr.y + 21.0, 15, TEXT, true);
+                g.text(&full, rr.x + if nr { 130.0 } else { 170.0 }, rr.y + 21.0, 15, TEXT, true);
                 let copied = self.copied.as_ref().is_some_and(|(s, t)| *s == full && get_time() - t < 2.0);
-                g.text(if copied { "скопировано ✓" } else { "копировать" }, rr.x + rr.w - 120.0, rr.y + 21.0, 13, if copied { GOOD } else { TEXT_DIM }, false);
+                if !nr || copied {
+                    g.text(if copied { "скопировано ✓" } else { "копировать" }, rr.x + rr.w - 120.0, rr.y + 21.0, 13, if copied { GOOD } else { TEXT_DIM }, false);
+                }
                 if uclick(rr) {
                     macroquad::miniquad::window::clipboard_set(&full);
                     self.copied = Some((full, get_time()));
@@ -737,15 +792,16 @@ impl Lobby {
             g.text(&format!("Компьютер {}", k + 1), r.x + 54.0, y + 20.0, 15, TEXT_DIM, false);
             y += 28.0;
         }
-        g.text(self.backend.status(), r.x + 28.0, r.y + h - 76.0, 14, if lost { BAD } else { TEXT_DIM }, false);
+        g.text(self.backend.status(), r.x + 28.0, r.y + h - if nr { 124.0 } else { 76.0 }, 14, if lost { BAD } else { TEXT_DIM }, false);
 
         let by = r.y + h - 54.0;
         let mut out = None;
-        if g.button(Rect::new(r.x + 28.0, by, 160.0, 36.0), "Выйти", true) || is_key_pressed(KeyCode::Escape) {
+        if g.button(Rect::new(r.x + 28.0, by, if nr { 120.0 } else { 160.0 }, 36.0), "Выйти", true) || is_key_pressed(KeyCode::Escape) {
             out = Some(LobbyOut::Leave);
         }
         if lobby.host && !lost && lobby.seats.is_empty() {
-            let bx = r.x + 300.0;
+            // узкий экран: боты — строкой выше кнопок
+            let (bx, by) = if nr { (r.x + 28.0, by - 48.0) } else { (r.x + 300.0, by) };
             g.text(&format!("Боты: {}", lobby.ai), bx, by + 24.0, 15, TEXT, true);
             let free = 4usize.saturating_sub(lobby.players.len());
             if g.button(Rect::new(bx + 90.0, by, 70.0, 36.0), "− бот", lobby.ai > 0) {
@@ -758,7 +814,8 @@ impl Lobby {
         if lobby.host && !lost {
             // в загруженной партии отсутствующими державами временно управляет ИИ
             let ok = !lobby.seats.is_empty() || lobby.players.len() + lobby.ai >= 2;
-            if g.button_sized(Rect::new(r.x + w - 238.0, by, 210.0, 36.0), "Начать игру", ok, 16) {
+            let sw = if nr { 180.0 } else { 210.0 };
+            if g.button_sized(Rect::new(r.x + w - 28.0 - sw, by, sw, 36.0), "Начать игру", ok, 16) {
                 self.backend.start_game();
             }
             if !ok {

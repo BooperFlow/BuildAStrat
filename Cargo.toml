@@ -1,7 +1,12 @@
 [workspace]
 resolver = "2"
 members = ["crates/core", "crates/client", "crates/server"]
+exclude = ["vendor"]
 # Версия — в crates/*/Cargo.toml (одинаковая во всех трёх).
+
+# miniquad с патчем для Android: пересоздание активности не роняет игру (vendor/README.md)
+[patch.crates-io]
+miniquad = { path = "vendor/miniquad" }
 
 [profile.release]
 opt-level = 3

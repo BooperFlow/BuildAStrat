@@ -257,32 +257,61 @@ impl SettingsUi {
         SettingsUi { draft: s.clone(), original: s.clone(), tab: 0, capture: None, focus: None }
     }
 
+    /// Сколько места нужно окну (для подгонки масштаба на телефоне).
+    pub fn need() -> (f32, f32) {
+        if portrait() {
+            (440.0, 900.0)
+        } else {
+            (1000.0, 720.0)
+        }
+    }
+
     pub fn frame(&mut self, g: &Gfx, update_status: &str) -> Option<SettingsResult> {
-        draw_rectangle(0.0, 0.0, uw(), uh(), Color::new(0.0, 0.02, 0.05, 0.75));
-        let (w, h) = (820.0_f32.min(uw() - 20.0), 600.0_f32.min(uh() - 20.0));
+        draw_rectangle(-500.0, -500.0, uw() + 1000.0, uh() + 1000.0, Color::new(0.0, 0.02, 0.05, 0.75));
+        // узкий экран: вкладки сверху в два ряда, поля — под подписями
+        let nr = narrow();
+        let (w, h) = if nr { (uw() - 16.0, uh() - 20.0) } else { (820.0_f32.min(uw() - 20.0), 600.0_f32.min(uh() - 20.0)) };
         let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
         panel(r);
         g.text("НАСТРОЙКИ", r.x + 24.0, r.y + 38.0, 22, GILT, true);
 
-        // вкладки слева
         for (i, t) in TABS.iter().enumerate() {
-            let tr = Rect::new(r.x + 20.0, r.y + 64.0 + i as f32 * 46.0, 170.0, 38.0);
+            let tr = if nr {
+                let tw = (w - 40.0) / 3.0;
+                Rect::new(r.x + 20.0 + (i % 3) as f32 * tw, r.y + 56.0 + (i / 3) as f32 * 42.0, tw - 4.0, 38.0)
+            } else {
+                Rect::new(r.x + 20.0, r.y + 64.0 + i as f32 * 46.0, 170.0, 38.0)
+            };
             let act = i == self.tab;
             let hov = tr.contains(umouse());
             draw_rectangle(tr.x, tr.y, tr.w, tr.h, if act { Color::new(0.20, 0.30, 0.42, 1.0) } else if hov { PANEL_HI } else { Color::new(0.07, 0.13, 0.2, 1.0) });
             draw_rectangle_lines(tr.x, tr.y, tr.w, tr.h, 1.5, if act { GILT } else { GILT_DIM });
-            g.text(t, tr.x + 16.0, tr.y + 25.0, 16, if act { GILT } else { TEXT }, true);
+            if nr {
+                g.text_c(t, tr.x + tr.w / 2.0, tr.y + tr.h / 2.0, 15, if act { GILT } else { TEXT }, true);
+            } else {
+                g.text(t, tr.x + 16.0, tr.y + 25.0, 16, if act { GILT } else { TEXT }, true);
+            }
             if uclick(tr) {
                 self.tab = i;
                 self.capture = None;
             }
         }
 
-        let cx = r.x + 215.0;
-        let cw = r.w - 240.0;
-        let mut y = r.y + 70.0;
+        let (cx, cw) = if nr { (r.x + 20.0, w - 40.0) } else { (r.x + 215.0, r.w - 240.0) };
+        let mut y = r.y + if nr { 150.0 } else { 70.0 };
         let mut row = |g: &Gfx, label: &str, hint: &str| -> (f32, f32) {
             g.text(label, cx, y + 20.0, 16, TEXT, false);
+            if nr {
+                // подпись и подсказка сверху, поле — строкой ниже, справа
+                let mut yy = y + 26.0;
+                for l in g.wrap(hint, 12, cw) {
+                    g.text(&l, cx, yy + 12.0, 12, TEXT_DIM, false);
+                    yy += 16.0;
+                }
+                let ry = yy + 4.0;
+                y = ry + 44.0;
+                return (cx + cw - 280.0, ry);
+            }
             if !hint.is_empty() {
                 g.text(hint, cx, y + 38.0, 12, TEXT_DIM, false);
             }
@@ -417,7 +446,7 @@ impl SettingsUi {
                 if g.button(Rect::new(x + 80.0, yy, 200.0, 32.0), "Проверить сейчас", true) {
                     check_updates = true;
                 }
-                if let Some(dir) = config_dir() {
+                if let Some(dir) = config_dir().filter(|_| !nr) {
                     g.text(&format!("Файл настроек: {}", dir.join("settings.json").display()), cx, y + 20.0, 12, TEXT_DIM, false);
                 }
             }
@@ -428,15 +457,22 @@ impl SettingsUi {
 
         // нижние кнопки
         let by = r.y + r.h - 56.0;
-        if g.button(Rect::new(r.x + 24.0, by, 180.0, 36.0), "По умолчанию", true) {
+        // узкий экран: три равные кнопки
+        let bw = (w - 48.0 - 16.0) / 3.0;
+        let (b1, b2, b3) = if nr {
+            (Rect::new(r.x + 24.0, by, bw, 38.0), Rect::new(r.x + 32.0 + bw, by, bw, 38.0), Rect::new(r.x + 40.0 + bw * 2.0, by, bw, 38.0))
+        } else {
+            (Rect::new(r.x + 24.0, by, 180.0, 36.0), Rect::new(r.x + r.w - 380.0, by, 170.0, 36.0), Rect::new(r.x + r.w - 200.0, by, 176.0, 36.0))
+        };
+        if g.button(b1, if nr { "Сброс" } else { "По умолчанию" }, true) {
             let name = self.draft.name.clone();
             self.draft = Settings { name, ..Settings::default() };
         }
         let changed = self.draft != self.original;
-        if g.button(Rect::new(r.x + r.w - 380.0, by, 170.0, 36.0), "Отмена", true) || (is_key_pressed(KeyCode::Escape) && self.capture.is_none() && self.focus.is_none()) {
+        if g.button(b2, "Отмена", true) || (is_key_pressed(KeyCode::Escape) && self.capture.is_none() && self.focus.is_none()) {
             return Some(SettingsResult::Cancel);
         }
-        if g.button(Rect::new(r.x + r.w - 200.0, by, 176.0, 36.0), if changed { "Применить" } else { "Готово" }, true) {
+        if g.button(b3, if changed { "Применить" } else { "Готово" }, true) {
             if self.draft.port == 0 {
                 self.draft.port = buildastrat_core::protocol::DEFAULT_PORT;
             }

@@ -116,7 +116,11 @@ impl Shell {
             Screen::Lobby(lobby) => {
                 clear_background(OCEAN);
                 self.menu.draw_bg();
-                fit_ui(1000.0, 720.0);
+                if portrait() {
+                    fit_ui(440.0, 720.0);
+                } else {
+                    fit_ui(1000.0, 720.0);
+                }
                 let (out, errors) = lobby.frame(&self.gfx);
                 end_ui();
                 unfit_ui();
@@ -152,7 +156,8 @@ impl Shell {
             }
         }
 
-        fit_ui(1000.0, 720.0);
+        let (nw, nh) = SettingsUi::need();
+        fit_ui(nw, nh);
         if let Some(ui) = &mut self.settings_ui {
             match ui.frame(&self.gfx, &upd.describe()) {
                 Some(SettingsResult::Apply(s)) => {
@@ -164,9 +169,12 @@ impl Shell {
                 None => {}
             }
         }
-        self.update_banner(&upd);
         end_ui();
         unfit_ui();
+        // баннер обновления — в обычном масштабе
+        begin_ui();
+        self.update_banner(&upd);
+        end_ui();
         if let Some(a) = &mut self.audio {
             a.update(self.settings.master_volume, self.settings.music_volume, self.settings.sfx_volume);
         }

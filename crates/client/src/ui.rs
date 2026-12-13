@@ -133,8 +133,13 @@ impl App {
         // большие окна на маленьком экране — уменьшаем, чтобы влезли целиком
         let modal = self.friendly_confirm.is_some() || self.show_tech || self.show_diplo || self.paused || self.handover.is_some() || st.winner.is_some() || self.show_help;
         if modal && compact() {
-            if uh() > uw() {
-                fit_ui(880.0, 1000.0);
+            if portrait() {
+                // дерево — в две колонки по эпохам; остальные окна — узкие
+                if self.show_tech && self.friendly_confirm.is_none() {
+                    fit_ui(440.0, 1260.0);
+                } else {
+                    fit_ui(540.0, 900.0);
+                }
             } else {
                 fit_ui(1100.0, 720.0);
             }

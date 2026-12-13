@@ -1,6 +1,6 @@
 [package]
 name = "buildastrat"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2021"
 license = "MIT"
 description = "Клиент BuildAStrat на macroquad"
@@ -21,7 +21,7 @@ ndk-sys = "0.2"
 [package.metadata.android]
 package_name = "com.booperflow.buildastrat"
 label = "BuildAStrat"
-version_code = 900
+version_code = 901
 build_targets = ["aarch64-linux-android", "x86_64-linux-android"]
 res = "../../installer/android/res"
 icon = "@mipmap/ic_launcher"

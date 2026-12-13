@@ -101,6 +101,16 @@ pub fn umouse() -> Vec2 {
     (Vec2::from(mouse_position()) - ui_origin()) / ui_scale()
 }
 
+/// Экран вытянут по вертикали (телефон в портрете).
+pub fn portrait() -> bool {
+    screen_height() > screen_width() * 1.15
+}
+
+/// Узкая раскладка окон и меню: одна колонка.
+pub fn narrow() -> bool {
+    uw() < 640.0
+}
+
 /// Компактная раскладка: телефон, вертикальный экран, маленькое окно.
 pub fn compact() -> bool {
     uw() < 900.0 || uh() < 560.0
