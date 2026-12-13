@@ -55,6 +55,8 @@ pub struct Menu {
     /// Настройки генерации карты (общие для одиночной и сетевой игры).
     gen: buildastrat_core::map::MapGen,
     world_back: Page,
+    /// Режим: пошаговый (false) или реальное время (true).
+    realtime: bool,
     /// Предпросмотр: ключ настроек и сгенерированная карта.
     preview: Option<(String, Map)>,
     saves: Vec<SaveInfo>,
@@ -112,6 +114,7 @@ impl Menu {
             host_fog: true,
             gen: Default::default(),
             world_back: Page::Single,
+            realtime: false,
             preview: None,
             saves: saves::list(),
             scroll: 0.0,
@@ -291,7 +294,8 @@ impl Menu {
                 }
             }
             let seed = self.seed.parse().unwrap_or_else(|_| random_seed());
-            return Some(MenuOut::Local(GameConfig { fog: self.fog, gen: self.gen, ..GameConfig::new(MapSize::ALL[self.map_idx], seed, setups) }));
+            let mode = if self.realtime { buildastrat_core::GameMode::RealTime } else { buildastrat_core::GameMode::TurnBased };
+            return Some(MenuOut::Local(GameConfig { fog: self.fog, gen: self.gen, mode, ..GameConfig::new(MapSize::ALL[self.map_idx], seed, setups) }));
         }
         if players < 2 {
             g.text("Нужно хотя бы 2 участника", r.x + r.w - 228.0, by - 10.0, 13, BAD, false);
@@ -364,6 +368,7 @@ impl Menu {
                         password: self.host_pw.trim().to_string(),
                         gen: self.gen,
                         autosave: None,
+                        mode: if self.realtime { buildastrat_core::GameMode::RealTime } else { buildastrat_core::GameMode::TurnBased },
                     }));
                 }
                 _ => self.error("Неверный порт"),
@@ -421,12 +426,13 @@ impl Menu {
     }
 
     fn world_summary(&self) -> String {
-        format!("{} · {} · зерно {}", self.gen.world.name(), MapSize::ALL[self.map_idx].name(), self.seed)
+        let mode = if self.realtime { "реальное время" } else { "пошагово" };
+        format!("{} · {} · {mode}", self.gen.world.name(), MapSize::ALL[self.map_idx].name())
     }
 
     fn world_page(&mut self, g: &Gfx) -> Option<MenuOut> {
         use buildastrat_core::map::{MapGen, WorldType};
-        let (w, h) = (980.0_f32.min(uw() - 20.0), 640.0);
+        let (w, h) = (980.0_f32.min(uw() - 20.0), 680.0);
         let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
         panel(r);
         g.text("НАСТРОЙКА МИРА", r.x + 28.0, r.y + 42.0, 22, GILT, true);
@@ -442,6 +448,12 @@ impl Menu {
         y += 40.0;
         g.text(self.gen.world.desc(), lx, y + 12.0, 12, TEXT_DIM, false);
         y += 26.0;
+        g.text("Режим игры", lx, y + 22.0, 15, TEXT, false);
+        let mut mi = usize::from(self.realtime);
+        if g.choice(Rect::new(cx, y, 260.0, 34.0), &mut mi, &["Пошаговый", "Реальное время (RTS)"]) {
+            self.realtime = mi == 1;
+        }
+        y += 40.0;
         g.text("Глобус (замкнут по горизонтали)", lx, y + 22.0, 15, TEXT, false);
         g.toggle(Rect::new(cx + 208.0, y + 4.0, 52.0, 26.0), &mut self.gen.globe);
         y += 40.0;

@@ -86,6 +86,12 @@ impl App {
     // ---------- главный вход ----------
 
     pub fn draw_ui(&self, st: &GameState, fr: &mut Frame, blocked: bool) {
+        if let Some(d) = self.drag.as_ref().filter(|d| d.boxsel && d.moved) {
+            let (a, b) = (d.start.min(Vec2::from(mouse_position())), d.start.max(Vec2::from(mouse_position())));
+            let k = ui_scale();
+            draw_rectangle(a.x / k, a.y / k, (b.x - a.x) / k, (b.y - a.y) / k, Color::new(0.9, 0.8, 0.4, 0.12));
+            draw_rectangle_lines(a.x / k, a.y / k, (b.x - a.x) / k, (b.y - a.y) / k, 1.5, GILT);
+        }
         self.draw_top_bar(st, fr);
         self.draw_shop(st, fr);
         self.draw_minimap(st, fr);
@@ -576,7 +582,53 @@ impl App {
         }
     }
 
+    /// Реальное время: вместо кнопки хода — таймер цикла экономики и скорость.
+    fn draw_rt_clock(&self, st: &GameState, fr: &mut Frame) {
+        let mm = Self::minimap_rect();
+        let rad = 46.0;
+        let c = vec2(uw() - 18.0 - rad, mm.y - 14.0 - rad);
+        let f = (st.clock / buildastrat_core::rts::ROUND_SECS).clamp(0.0, 1.0);
+        let left = (buildastrat_core::rts::ROUND_SECS - st.clock).max(0.0);
+        let banner = Rect::new(c.x - rad - 250.0 + 14.0, c.y - 22.0, 250.0, 44.0);
+        fr.rects.push(banner);
+        fr.rects.push(Rect::new(c.x - rad, c.y - rad, rad * 2.0, rad * 2.0));
+        draw_rectangle(banner.x, banner.y, banner.w, banner.h, PANEL);
+        draw_rectangle_lines(banner.x, banner.y, banner.w, banner.h, 1.5, GILT_DIM);
+        self.gfx.text(&format!("ЦИКЛ {} · RTS", st.turn), banner.x + 14.0, banner.y + 20.0, 14, GILT, true);
+        self.gfx.text(&format!("доход и исследования через {left:.0} с"), banner.x + 14.0, banner.y + 36.0, 12, TEXT_DIM, false);
+        draw_circle(c.x, c.y, rad + 4.0, Color::new(0.03, 0.06, 0.1, 1.0));
+        draw_circle(c.x, c.y, rad - 3.0, Color::new(0.10, 0.2, 0.3, 1.0));
+        // кольцо прогресса цикла
+        let n = 48;
+        for i in 0..((n as f32 * f) as usize) {
+            let a0 = (-90.0 + i as f32 * 360.0 / n as f32).to_radians();
+            let a1 = (-90.0 + (i + 1) as f32 * 360.0 / n as f32).to_radians();
+            draw_line(c.x + a0.cos() * rad, c.y + a0.sin() * rad, c.x + a1.cos() * rad, c.y + a1.sin() * rad, 6.0, GILT);
+        }
+        self.gfx.text_c(&format!("{left:.0}"), c.x, c.y, 26, TEXT, true);
+        // скорость (одиночная игра)
+        if let Some(sp) = self.backend.speed() {
+            let opts = [(0.0, "‖"), (1.0, "x1"), (2.0, "x2"), (4.0, "x4")];
+            for (i, (v, l)) in opts.iter().enumerate() {
+                let r = Rect::new(banner.x + i as f32 * 52.0, banner.y - 36.0, 48.0, 30.0);
+                fr.rects.push(r);
+                let act = (sp - v).abs() < 0.01;
+                draw_rectangle(r.x, r.y, r.w, r.h, if act { Color::new(0.25, 0.22, 0.12, 1.0) } else { PANEL });
+                if self.gfx.button(r, l, true) {
+                    fr.actions.push(Action::Speed(*v));
+                }
+                if act {
+                    draw_rectangle_lines(r.x, r.y, r.w, r.h, 2.0, GILT);
+                }
+            }
+        }
+    }
+
     fn draw_end_turn(&self, st: &GameState, fr: &mut Frame) {
+        if st.is_realtime() {
+            self.draw_rt_clock(st, fr);
+            return;
+        }
         let mm = Self::minimap_rect();
         let rad = 46.0;
         let c = vec2(uw() - 18.0 - rad, mm.y - 14.0 - rad);
@@ -673,7 +725,8 @@ impl App {
                 let col = rgb(st.players[u.owner as usize].color);
                 draw_circle(pc.x, pc.y, 38.0, col);
                 unit_icon(u.kind, pc, 26.0, WHITE);
-                self.gfx.text(d.name, tx, r.y + 30.0, 20, GILT, true);
+                let title = if self.group.is_empty() { d.name.to_string() } else { format!("{} + ещё {}", d.name, self.group.len()) };
+                self.gfx.text(&title, tx, r.y + 30.0, 20, GILT, true);
                 self.gfx.text(&st.players[u.owner as usize].name, tx, r.y + 48.0, 13, col, false);
                 self.bar(tx, r.y + 58.0, 150.0, u.hp, d.hp, "ОЗ");
                 self.gfx.text(&format!("Ход: {}/{}   Атака {}   Защита {}   Дал. {}", fmt_moves(u.moves), fmt_moves(d.moves), d.atk, d.def, d.range), tx, r.y + 92.0, 13, TEXT, false);
@@ -684,7 +737,7 @@ impl App {
                 } else if u.attacked {
                     "Юнит уже действовал в этом ходу"
                 } else {
-                    "ПКМ: идти / атаковать (своих — с подтверждением)"
+                    if st.is_realtime() { "ПКМ: идти / атаковать · рамка ЛКМ — группа" } else { "ПКМ: идти / атаковать (своих — с подтверждением)" }
                 };
                 self.gfx.text(hint, tx, r.y + 114.0, 13, TEXT_DIM, false);
                 let supplied = st.is_supplied(id);

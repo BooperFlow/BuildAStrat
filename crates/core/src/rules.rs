@@ -38,6 +38,9 @@ impl GameState {
         if self.winner.is_some() || pl.defeated {
             return false;
         }
+        if self.is_realtime() {
+            return true;
+        }
         if self.bots_phase {
             self.current == p && self.is_bot(p)
         } else {
@@ -87,6 +90,14 @@ impl GameState {
             }
             None => self.new_round(),
         }
+    }
+
+    pub(crate) fn settle_pub(&mut self, p: PlayerId) -> Vec<GameEvent> {
+        self.settle(p)
+    }
+
+    pub(crate) fn new_round_pub(&mut self) -> Vec<GameEvent> {
+        self.new_round()
     }
 
     /// Итоги хода игрока: доход, топливо, население, наука.
@@ -636,7 +647,9 @@ impl GameState {
     pub(crate) fn embark(&mut self, p: PlayerId, unit: u32, transport: u32) -> R<Vec<GameEvent>> {
         self.check_embark(p, unit, transport)?;
         let (h, k) = (self.units[&unit].hex, self.units[&unit].slot);
-        self.map.get_mut(h).unwrap().slots[k as usize] = Slot::Empty;
+        if self.map.get(h).is_some_and(|t| t.slots[k as usize] == Slot::Unit(unit)) {
+            self.map.get_mut(h).unwrap().slots[k as usize] = Slot::Empty;
+        }
         let th = self.units[&transport].hex;
         let u = self.units.get_mut(&unit).unwrap();
         u.aboard = Some(transport);
@@ -660,7 +673,7 @@ impl GameState {
         if tile.terrain.move_cost().is_none() {
             return Err("Высадка только на сушу".into());
         }
-        if slot >= 6 || tile.slots[slot] != Slot::Empty {
+        if !self.is_realtime() && (slot >= 6 || tile.slots[slot] != Slot::Empty) {
             return Err("Клетка занята".into());
         }
         if self.has_enemy_unit(hex, p) {
@@ -680,7 +693,15 @@ impl GameState {
         u.slot = slot;
         u.moves = 0;
         u.entered = turn;
-        self.map.get_mut(hex).unwrap().slots[slot as usize] = Slot::Unit(unit);
+        if self.is_realtime() {
+            let (x, y) = hex.to_pixel(1.0);
+            let u = self.units.get_mut(&unit).unwrap();
+            u.pos = Some((x, y));
+            u.path.clear();
+            u.goal = None;
+        } else {
+            self.map.get_mut(hex).unwrap().slots[slot as usize] = Slot::Unit(unit);
+        }
         Ok(vec![])
     }
 }

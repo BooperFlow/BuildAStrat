@@ -41,10 +41,12 @@ pub struct Note {
 }
 
 pub struct Drag {
-    start: Vec2,
+    pub start: Vec2,
     cam: Vec2,
-    moved: bool,
+    pub moved: bool,
     left: bool,
+    /// Реальное время: ЛКМ-рамка выделяет юнитов вместо сдвига карты.
+    pub boxsel: bool,
 }
 
 /// Действия, которые UI собирает за кадр и применяет после отрисовки.
@@ -61,6 +63,8 @@ pub enum Action {
     Save,
     Tech(bool),
     Diplomacy(bool),
+    /// Скорость времени (реальный режим, одиночная игра).
+    Speed(f32),
     /// Ответ на предупреждение об атаке своих.
     FriendlyFire(bool),
     Request(Request),
@@ -128,6 +132,8 @@ pub struct App {
     pub world_max: Vec2,
     /// Ширина карты-глобуса в мировых единицах (0 — карта не замкнута).
     pub wrap_w: f32,
+    /// Реальное время: другие выделенные юниты (кроме основного в `selection`).
+    pub group: Vec<u32>,
 }
 
 impl App {
@@ -167,6 +173,7 @@ impl App {
             world_min: Vec2::ZERO,
             world_max: Vec2::ONE,
             wrap_w: 0.0,
+            group: Vec::new(),
         };
         if app.server.is_some() {
             app.note("Вы — хост. Не закрывайте игру, пока идёт партия.", TEXT_DIM);
@@ -342,7 +349,7 @@ impl App {
                 play(Sfx::YourTurn);
             }
             if self.backend.is_local() {
-                if st.human_count() > 1 && st.winner.is_none() && !st.players[cur as usize].ai {
+                if st.human_count() > 1 && st.winner.is_none() && !st.players[cur as usize].ai && !st.is_realtime() {
                     self.handover = Some(cur);
                 }
                 if first || st.human_count() > 1 {
@@ -438,8 +445,9 @@ impl App {
                 self.view.pos += before - self.view.s2w(mouse);
             }
             let left = is_mouse_button_pressed(MouseButton::Left) && self.tool.is_none();
+            let rt = self.backend.state().is_some_and(|s| s.is_realtime());
             if left || is_mouse_button_pressed(MouseButton::Middle) {
-                self.drag = Some(Drag { start: mouse, cam: self.view.pos, moved: false, left });
+                self.drag = Some(Drag { start: mouse, cam: self.view.pos, moved: false, left, boxsel: left && rt });
             }
         }
         if let Some(d) = &mut self.drag {
@@ -448,11 +456,15 @@ impl App {
                 if d.start.distance(mouse) > 6.0 {
                     d.moved = true;
                 }
-                if d.moved {
+                if d.moved && !d.boxsel {
                     self.view.pos = d.cam - (mouse - d.start) / self.view.zoom;
                 }
             } else {
                 self.click = d.left && !d.moved;
+                if d.boxsel && d.moved {
+                    let (a, b) = (d.start.min(mouse), d.start.max(mouse));
+                    self.select_box(Rect::new(a.x, a.y, b.x - a.x, b.y - a.y));
+                }
                 self.drag = None;
             }
         }
@@ -494,6 +506,74 @@ impl App {
         let Some(v) = viewer else { return out };
         let s8 = slot as u8;
 
+        if st.is_realtime() && self.tool.is_none() {
+            let wp = w / HEX;
+            // ближайший юнит под курсором (с учётом глобуса)
+            let ww = st.map.width as f32 * 3f32.sqrt();
+            let near = st
+                .units
+                .values()
+                .filter(|u| u.aboard.is_none() && (u.owner == v || st.map.index(u.hex).is_some_and(|i| self.fog_state(st, i) == 2)))
+                .filter_map(|u| {
+                    let (x, y) = u.pos?;
+                    let mut dx = x - wp.x;
+                    if st.map.wrap {
+                        dx -= (dx / ww).round() * ww;
+                    }
+                    let d = (dx * dx + (y - wp.y).powi(2)).sqrt();
+                    (d < 0.32).then_some((d, u.id))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|x| x.1);
+            if click {
+                self.group.clear();
+                self.selection = match (near, st.slot(hex, slot)) {
+                    (Some(id), _) => Selection::Unit(id),
+                    (None, Some(Slot::Building(id))) => Selection::Building(id),
+                    _ => Selection::Tile(hex),
+                };
+            }
+            if is_mouse_button_pressed(MouseButton::Right) {
+                let mut ids: Vec<u32> = self.group.clone();
+                if let Selection::Unit(id) = self.selection {
+                    ids.insert(0, id);
+                }
+                ids.retain(|id| st.units.get(id).is_some_and(|u| u.owner == v));
+                if ids.is_empty() {
+                    self.selection = Selection::None;
+                } else if let Some(t) = near.filter(|t| !ids.contains(t)) {
+                    let owner = st.units[&t].owner;
+                    let friendly = owner == v || st.is_ally(owner, v);
+                    for id in &ids {
+                        let cmd = Command::AttackUnit { unit: *id, target: t, force: friendly };
+                        if friendly && self.settings.confirm_friendly_fire {
+                            self.friendly_confirm = Some(cmd);
+                            break;
+                        }
+                        out.push(cmd);
+                    }
+                } else if let Some(Slot::Building(b)) = st.slot(hex, slot).filter(|s| match s {
+                    Slot::Building(b) => st.buildings.get(b).is_some_and(|b| b.owner != v && !st.is_ally(b.owner, v)),
+                    _ => false,
+                }) {
+                    let _ = b;
+                    for id in &ids {
+                        out.push(Command::Attack { unit: *id, hex, slot: s8, force: false });
+                    }
+                } else {
+                    // марш группой: небольшой разнос, чтобы не слипаться
+                    for (n, id) in ids.iter().enumerate() {
+                        let a = n as f32 * 2.4;
+                        let r = if n == 0 { 0.0 } else { 0.18 + 0.06 * (n / 6) as f32 };
+                        out.push(Command::MoveTo { unit: *id, x: wp.x + a.cos() * r, y: wp.y + a.sin() * r });
+                    }
+                }
+            }
+            for n in notes {
+                self.note(n, BAD);
+            }
+            return out;
+        }
         if let Some(tool) = self.tool {
             if is_mouse_button_pressed(MouseButton::Right) {
                 self.tool = None;
@@ -699,6 +779,7 @@ impl App {
             Action::Pause(p) => self.paused = p,
             Action::Save => self.save_game(None, false),
             Action::Tech(v) => self.show_tech = v,
+            Action::Speed(v) => self.backend.set_speed(v),
             Action::Diplomacy(v) => self.show_diplo = v,
             Action::FriendlyFire(yes) => {
                 if let Some(cmd) = self.friendly_confirm.take() {
@@ -763,5 +844,25 @@ impl App {
         } else {
             0
         }
+    }
+}
+
+impl App {
+    /// Реальное время: выделить своих юнитов в экранной рамке.
+    fn select_box(&mut self, r: Rect) {
+        let (Some(st), Some(v)) = (self.backend.state(), self.backend.viewer()) else { return };
+        let mut ids: Vec<u32> = st
+            .units
+            .values()
+            .filter(|u| u.owner == v && u.aboard.is_none())
+            .filter(|u| u.pos.is_some_and(|(x, y)| r.contains(self.world_screen(vec2(x, y) * HEX))))
+            .map(|u| u.id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        self.selection = Selection::Unit(ids.remove(0));
+        self.group = ids;
+        self.tool = None;
     }
 }

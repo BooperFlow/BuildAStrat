@@ -405,6 +405,30 @@ fn debug_screen(shell: &mut Shell) {
             app.show_diplo = which == "diplo";
             shell.screen = Screen::Game(Box::new(app));
         }
+        Ok("rts") => {
+            let cfg = buildastrat_core::GameConfig { mode: buildastrat_core::GameMode::RealTime, ..Default::default() };
+            let mut b = Backend::local(&cfg);
+            if let Backend::Local { state, .. } = &mut b {
+                // отправить своих юнитов в поход и прокрутить 6 секунд
+                let ids: Vec<u32> = state.units.values().filter(|u| u.owner == 0).map(|u| u.id).collect();
+                let ch = state.players[0].city_hall;
+                let (x, y) = ch.neighbor(1).neighbor(1).to_pixel(1.0);
+                for id in &ids {
+                    let _ = state.apply(0, &buildastrat_core::Command::MoveTo { unit: *id, x, y });
+                }
+                for _ in 0..30 {
+                    state.tick(0.2);
+                }
+            }
+            b.refresh_view();
+            let mut app = App::new(b, shell.gfx.clone(), shell.settings.clone(), None);
+            if let Some(st) = app.backend.state() {
+                let ids: Vec<u32> = st.units.values().filter(|u| u.owner == 0).map(|u| u.id).collect();
+                app.selection = game::Selection::Unit(ids[0]);
+                app.group = ids[1..].to_vec();
+            }
+            shell.screen = Screen::Game(Box::new(app));
+        }
         Ok("loadonly") => {
             shell.menu.refresh();
             shell.menu.debug_page("load");

@@ -51,7 +51,8 @@ pub struct NetClient {
 
 pub enum Backend {
     /// `view` — то, что видит текущий игрок: мир + его приказы в очереди.
-    Local { state: Box<GameState>, view: Box<GameState>, inbox: Vec<Feedback> },
+    /// `speed` — множитель времени в реальном режиме (0 — пауза).
+    Local { state: Box<GameState>, view: Box<GameState>, inbox: Vec<Feedback>, speed: f32 },
     Net(Box<NetClient>),
 }
 
@@ -70,7 +71,7 @@ impl Backend {
         let mut state = Box::new(GameState::new(cfg));
         let ev = state.run_ai();
         let view = Box::new(state.projected(state.current));
-        Backend::Local { state, view, inbox: vec![Feedback::Events(ev)] }
+        Backend::Local { state, view, inbox: vec![Feedback::Events(ev)], speed: 1.0 }
     }
 
     /// Пересчитать то, что видит игрок (после прямых правок состояния).
@@ -95,7 +96,7 @@ impl Backend {
         }
         let ev = state.run_ai();
         let view = Box::new(state.projected(state.current));
-        Backend::Local { state: Box::new(state), view, inbox: vec![Feedback::Events(ev)] }
+        Backend::Local { state: Box::new(state), view, inbox: vec![Feedback::Events(ev)], speed: 1.0 }
     }
 
     /// Подключение идёт в фоне — интерфейс не зависает.
@@ -132,6 +133,7 @@ impl Backend {
     /// От чьего лица показываем игру.
     pub fn viewer(&self) -> Option<u8> {
         match self {
+            Backend::Local { state, .. } if state.is_realtime() => Some(state.players.iter().position(|p| !p.ai).unwrap_or(0) as u8),
             Backend::Local { state, .. } => Some(state.current),
             Backend::Net(n) => n.me,
         }
@@ -157,8 +159,9 @@ impl Backend {
 
     pub fn send(&mut self, cmd: Command) {
         match self {
-            Backend::Local { state, view, inbox } => {
-                let p = state.current;
+            Backend::Local { state, view, inbox, .. } => {
+                // в реальном времени командует тот, кто за компьютером (первый человек)
+                let p = if state.is_realtime() { state.players.iter().position(|p| !p.ai).unwrap_or(0) as u8 } else { state.current };
                 inbox.push(match state.apply(p, &cmd) {
                     Ok(mut ev) => {
                         ev.extend(state.run_ai());
@@ -169,6 +172,20 @@ impl Backend {
                 **view = state.projected(state.current);
             }
             Backend::Net(n) => n.send(ClientMsg::Command(cmd)),
+        }
+    }
+
+    /// Скорость времени (реальный режим, только локально).
+    pub fn speed(&self) -> Option<f32> {
+        match self {
+            Backend::Local { state, speed, .. } if state.is_realtime() => Some(*speed),
+            _ => None,
+        }
+    }
+
+    pub fn set_speed(&mut self, v: f32) {
+        if let Backend::Local { speed, .. } = self {
+            *speed = v;
         }
     }
 
@@ -188,7 +205,17 @@ impl Backend {
 
     pub fn poll(&mut self) -> Vec<Feedback> {
         match self {
-            Backend::Local { inbox, .. } => std::mem::take(inbox),
+            Backend::Local { state, view, inbox, speed } => {
+                if state.is_realtime() && *speed > 0.0 {
+                    let ev = state.tick(macroquad::time::get_frame_time() * *speed);
+                    if !ev.is_empty() {
+                        inbox.push(Feedback::Events(ev));
+                    }
+                    let me = state.players.iter().position(|p| !p.ai).unwrap_or(0) as u8;
+                    **view = state.projected(me);
+                }
+                std::mem::take(inbox)
+            }
             Backend::Net(n) => {
                 if n.retry_at.is_some_and(|t| std::time::Instant::now() >= t) {
                     n.retry_at = None;
@@ -225,6 +252,14 @@ impl Backend {
                         }
                         NetIn::Msg(ServerMsg::Snapshot(s)) => n.state = Some(*s),
                         NetIn::Msg(ServerMsg::Events(ev)) => n.inbox.push(Feedback::Events(ev)),
+                        NetIn::Msg(ServerMsg::Units { clock, turn, units }) => {
+                            if let Some(st) = &mut n.state {
+                                st.units = units.into_iter().map(|u| (u.id, u)).collect();
+                                st.clock = clock;
+                                st.turn = turn;
+                                st.version += 1;
+                            }
+                        }
                         NetIn::Msg(ServerMsg::Rejected(e)) => n.inbox.push(Feedback::Error(e)),
                         NetIn::Lost(e) => {
                             n.writer = None;

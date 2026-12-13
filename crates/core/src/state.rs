@@ -92,6 +92,23 @@ pub struct GameConfig {
     pub fog: bool,
     #[serde(default)]
     pub gen: MapGen,
+    #[serde(default)]
+    pub mode: GameMode,
+}
+
+/// Пошаговая игра или стратегия в реальном времени.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GameMode {
+    #[default]
+    TurnBased,
+    RealTime,
+}
+
+/// Цель атаки в реальном времени.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Target {
+    Unit(u32),
+    Building(u32),
 }
 
 fn yes() -> bool {
@@ -101,7 +118,7 @@ fn yes() -> bool {
 impl GameConfig {
     pub fn new(size: MapSize, seed: u64, players: Vec<PlayerSetup>) -> Self {
         let (width, height) = size.dims();
-        GameConfig { width, height, seed, players, fog: true, gen: MapGen::default() }
+        GameConfig { width, height, seed, players, fog: true, gen: MapGen::default(), mode: GameMode::TurnBased }
     }
 }
 
@@ -185,6 +202,21 @@ pub struct Unit {
     /// Груз транспорта.
     #[serde(default)]
     pub cargo: Vec<u32>,
+    // --- реальное время ---
+    /// Позиция на карте (в размерах гекса); юнит не занимает слот.
+    #[serde(default)]
+    pub pos: Option<(f32, f32)>,
+    /// Путь по клеткам и точка назначения.
+    #[serde(default)]
+    pub path: Vec<Hex>,
+    #[serde(default)]
+    pub goal: Option<(f32, f32)>,
+    /// Цель атаки (догнать и бить).
+    #[serde(default)]
+    pub target: Option<Target>,
+    /// Секунд до следующего выстрела.
+    #[serde(default)]
+    pub cooldown: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -222,6 +254,14 @@ pub struct GameState {
     pub orders: Vec<Order>,
     #[serde(default)]
     pub order_seq: u64,
+    #[serde(default)]
+    pub mode: GameMode,
+    /// Реальное время: секунд с начала текущего цикла экономики.
+    #[serde(default)]
+    pub clock: f32,
+    /// Реальное время: секунд до следующего решения ботов.
+    #[serde(default)]
+    pub bot_clock: f32,
     /// Последний ход, когда A атаковал B (для решений ИИ в дипломатии).
     #[serde(default)]
     pub hostility: BTreeMap<String, u32>,
@@ -258,7 +298,7 @@ pub struct AttackPreview {
     pub target_name: String,
 }
 
-fn damage(atk: i32, def: i32, hp: i32, max_hp: i32) -> i32 {
+pub(crate) fn damage(atk: i32, def: i32, hp: i32, max_hp: i32) -> i32 {
     let base = (atk * 2 - def).max(1);
     (base * (hp + max_hp) / (2 * max_hp)).max(1)
 }
@@ -285,6 +325,9 @@ impl GameState {
             proposals: BTreeSet::new(),
             orders: Vec::new(),
             order_seq: 0,
+            mode: cfg.mode,
+            clock: 0.0,
+            bot_clock: 0.0,
             hostility: BTreeMap::new(),
         };
         for (i, setup) in cfg.players.iter().take(n).enumerate() {
@@ -333,8 +376,38 @@ impl GameState {
         let id = self.alloc_id();
         let d = kind.def();
         let entered = self.turn;
-        self.units.insert(id, Unit { id, kind, owner, hex, slot, hp: d.hp, moves: if ready { d.moves } else { 0 }, attacked: !ready, entered, aboard: None, cargo: Vec::new() });
-        self.map.get_mut(hex).expect("hex").slots[slot as usize] = Slot::Unit(id);
+        let rt = self.mode == GameMode::RealTime;
+        // в реальном времени юнит стоит в точке, а не в слоте
+        let pos = rt.then(|| {
+            let (x, y) = hex.to_pixel(1.0);
+            let (cx, cy) = Hex::corner_offset(slot as usize % 6, 0.45);
+            let (dx, dy) = Hex::corner_offset((slot as usize + 1) % 6, 0.45);
+            (x + (cx + dx) / 2.0, y + (cy + dy) / 2.0)
+        });
+        self.units.insert(
+            id,
+            Unit {
+                id,
+                kind,
+                owner,
+                hex,
+                slot,
+                hp: d.hp,
+                moves: if ready { d.moves } else { 0 },
+                attacked: !ready,
+                entered,
+                aboard: None,
+                cargo: Vec::new(),
+                pos,
+                path: Vec::new(),
+                goal: None,
+                target: None,
+                cooldown: 0.0,
+            },
+        );
+        if !rt {
+            self.map.get_mut(hex).expect("hex").slots[slot as usize] = Slot::Unit(id);
+        }
         id
     }
 
@@ -359,6 +432,10 @@ impl GameState {
     }
 
     pub fn has_enemy_unit(&self, hex: Hex, player: PlayerId) -> bool {
+        if self.mode == GameMode::RealTime {
+            let hex = self.map.canon(hex);
+            return self.units.values().any(|u| u.owner != player && u.aboard.is_none() && u.hex == hex);
+        }
         self.map.get(hex).is_some_and(|t| {
             t.slots.iter().any(|s| matches!(s, Slot::Unit(id) if self.units.get(id).is_some_and(|u| u.owner != player)))
         })
@@ -667,6 +744,13 @@ impl GameState {
         if (player as usize) >= self.players.len() || self.players[player as usize].defeated {
             return Err("Вы выбыли из игры".into());
         }
+        // реальное время: все действуют сразу, без очереди и ходов
+        if self.mode == GameMode::RealTime {
+            if matches!(cmd, Command::EndTurn | Command::UndoOrder) {
+                return Ok(vec![]);
+            }
+            return self.exec(player, cmd);
+        }
         // дипломатию и выбор исследования можно в любой момент
         let anytime = matches!(cmd, Command::ProposeAlliance { .. } | Command::AnswerAlliance { .. } | Command::BreakAlliance { .. } | Command::SetResearch { .. });
         if !anytime && !self.can_act(player) {
@@ -811,6 +895,21 @@ impl GameState {
                 self.players[player as usize].stock.add(Material::Steel, -kind.def().steel);
                 self.spawn_unit(kind, player, hex, slot, false);
                 vec![GameEvent::UnitBought { player, kind, hex }]
+            }
+            Command::MoveUnit { unit, hex, slot } if self.mode == GameMode::RealTime => {
+                let (x, y) = hex.to_pixel(1.0);
+                let (cx, cy) = Hex::corner_offset(slot as usize % 6, 0.45);
+                let (dx, dy) = Hex::corner_offset((slot as usize + 1) % 6, 0.45);
+                self.rt_order_move(player, unit, (x + (cx + dx) / 2.0, y + (cy + dy) / 2.0))?
+            }
+            Command::MoveTo { unit, x, y } => self.rt_order_move(player, unit, (x, y))?,
+            Command::AttackUnit { unit, target, force } => self.rt_order_attack(player, unit, Target::Unit(target), force)?,
+            Command::Attack { unit, hex, slot, force } if self.mode == GameMode::RealTime => {
+                let t = match self.slot(hex, slot as usize) {
+                    Some(Slot::Building(b)) => Target::Building(b),
+                    _ => return Err("Нет цели".into()),
+                };
+                self.rt_order_attack(player, unit, t, force)?
             }
             Command::MoveUnit { unit, hex, slot } => {
                 let cost = self.check_move(player, unit, hex, slot as usize)?;
@@ -1060,6 +1159,10 @@ impl GameState {
         !self.fog || self.explored.get(p as usize).and_then(|e| e.get(idx / 64)).is_some_and(|w| w >> (idx % 64) & 1 == 1)
     }
 
+    pub(crate) fn update_explored_pub(&mut self) {
+        self.update_explored()
+    }
+
     fn update_explored(&mut self) {
         if !self.fog {
             return;
@@ -1147,7 +1250,8 @@ impl GameState {
         let mut lost_units = Vec::new();
         for u in self.units.values() {
             let ok = u.owner < n_players
-                && (u.aboard.is_some_and(|t| self.units.get(&t).is_some_and(|tr| tr.cargo.contains(&u.id)))
+                && (u.pos.is_some()
+                    || u.aboard.is_some_and(|t| self.units.get(&t).is_some_and(|tr| tr.cargo.contains(&u.id)))
                     || ((u.slot as usize) < 6 && self.map.get(u.hex).is_some_and(|t| t.slots[u.slot as usize] == Slot::Unit(u.id))));
             if !ok {
                 lost_units.push(u.id);

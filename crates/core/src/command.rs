@@ -50,6 +50,10 @@ pub enum Command {
     Embark { unit: u32, transport: u32 },
     /// Высадить юнит с транспорта на соседнюю сушу.
     Disembark { unit: u32, hex: Hex, slot: u8 },
+    /// Реальное время: идти в точку карты (в размерах гекса).
+    MoveTo { unit: u32, x: f32, y: f32 },
+    /// Реальное время: атаковать юнит (догнать и бить).
+    AttackUnit { unit: u32, target: u32, force: bool },
 }
 
 impl Command {
@@ -76,6 +80,8 @@ impl Command {
             Command::Capture { .. } => "захват клетки".into(),
             Command::Embark { .. } => "посадка на корабль".into(),
             Command::Disembark { .. } => "высадка".into(),
+            Command::MoveTo { .. } => "передвижение".into(),
+            Command::AttackUnit { .. } => "атака".into(),
         }
     }
 }

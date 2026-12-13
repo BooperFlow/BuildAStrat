@@ -16,6 +16,13 @@ fn dir() -> PathBuf {
 /// Доиграть несколько ходов: правила, экономика, ИИ, туман — без паник и с ходом вперёд.
 fn keep_playing(mut st: GameState) {
     let start_turn = st.turn;
+    if st.is_realtime() {
+        for _ in 0..200 {
+            st.tick(0.25);
+        }
+        assert!(st.turn > start_turn || st.winner.is_some(), "реальное время идёт");
+        return;
+    }
     for _ in 0..12 {
         if st.winner.is_some() {
             break;
@@ -109,6 +116,16 @@ fn make_fixtures() {
     let path = dir().join(format!("v{SAVE_FORMAT}_game-{ver}_midgame.json"));
     if !path.exists() {
         std::fs::write(&path, SaveFile::new(st.clone(), ver, 0, format!("Эталон {ver}"), false).to_json()).unwrap();
+    }
+    // партия в реальном времени
+    let rt_cfg = GameConfig { mode: buildastrat_core::GameMode::RealTime, ..cfg.clone() };
+    let mut rt = GameState::new(&rt_cfg);
+    for _ in 0..300 {
+        rt.tick(0.2);
+    }
+    let path = dir().join(format!("v{SAVE_FORMAT}_game-{ver}_realtime.json"));
+    if !path.exists() {
+        std::fs::write(&path, SaveFile::new(rt, ver, 0, format!("Эталон RTS {ver}"), false).to_json()).unwrap();
     }
     // «голое» состояние старого вида: без полей, появившихся в 0.3.0
     let mut v: serde_json::Value = serde_json::to_value(&st).unwrap();

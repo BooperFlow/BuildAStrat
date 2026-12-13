@@ -42,6 +42,8 @@ pub struct ServerConfig {
     pub gen: buildastrat_core::map::MapGen,
     /// Куда сохранять партию после каждого хода (выделенный сервер).
     pub autosave: Option<std::path::PathBuf>,
+    /// Пошаговый режим или реальное время.
+    pub mode: buildastrat_core::GameMode,
 }
 
 impl Default for ServerConfig {
@@ -59,6 +61,7 @@ impl Default for ServerConfig {
             password: String::new(),
             gen: Default::default(),
             autosave: None,
+            mode: Default::default(),
         }
     }
 }
@@ -265,7 +268,7 @@ impl Server {
                 }
                 setups.push(PlayerSetup::ai(format!("Компьютер {}", i + 1)));
             }
-            GameState::new(&GameConfig { fog: self.cfg.fog, gen: self.cfg.gen, ..GameConfig::new(self.cfg.map, self.cfg.seed, setups) })
+            GameState::new(&GameConfig { fog: self.cfg.fog, gen: self.cfg.gen, mode: self.cfg.mode, ..GameConfig::new(self.cfg.map, self.cfg.seed, setups) })
         };
         self.tokens = (0..st.players.len()).map(|_| new_token()).collect();
         let events = st.run_ai();
@@ -277,6 +280,29 @@ impl Server {
         self.state = Some(st);
         self.say("Игра началась".into());
         self.publish(events);
+    }
+
+    /// Реальное время: шаг симуляции и лёгкая рассылка юнитов.
+    fn rt_step(&mut self, dt: f32, full: bool) {
+        let Some(st) = self.state.as_mut() else { return };
+        if !st.is_realtime() {
+            return;
+        }
+        let events = st.tick(dt);
+        if full || events.iter().any(|e| !matches!(e, GameEvent::Attack { .. })) {
+            self.publish(events);
+            return;
+        }
+        let st = self.state.as_ref().unwrap();
+        for c in self.conns.iter_mut().filter(|c| c.alive) {
+            let Some(p) = c.pid else { continue };
+            let view = st.view_for(p);
+            let units = view.units.into_values().collect();
+            send(&mut c.writer, &ServerMsg::Units { clock: st.clock, turn: st.turn, units });
+            if !events.is_empty() {
+                send(&mut c.writer, &ServerMsg::Events(events.clone()));
+            }
+        }
     }
 
     fn publish(&mut self, events: Vec<GameEvent>) {
@@ -330,7 +356,25 @@ pub fn start(cfg: ServerConfig) -> std::io::Result<ServerHandle> {
 
     let mut srv = Server { cfg, conns: Vec::new(), state: None, tokens: Vec::new(), shared: shared.clone(), tx: tx.clone() };
     let thread = thread::spawn(move || {
-        while let Ok(ev) = rx.recv() {
+        let mut last = std::time::Instant::now();
+        let mut last_full = std::time::Instant::now();
+        loop {
+            // реальное время: тик 10 раз в секунду, полный снимок — раз в секунду
+            let ev = match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(ev) => Some(ev),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(_) => break,
+            };
+            if last.elapsed() >= Duration::from_millis(100) {
+                let dt = last.elapsed().as_secs_f32();
+                last = std::time::Instant::now();
+                let full = last_full.elapsed() >= Duration::from_secs(1);
+                if full {
+                    last_full = std::time::Instant::now();
+                }
+                srv.rt_step(dt, full);
+            }
+            let Some(ev) = ev else { continue };
             match ev {
                 Ev::Stop => break,
                 Ev::Join(w, name, token, reader) => srv.on_join(w, name, token, reader),

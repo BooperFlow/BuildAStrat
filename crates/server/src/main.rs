@@ -1,4 +1,4 @@
-//! Выделенный сервер: `buildastrat-server --port 7777 --players 2 --ai 1 --seed 42 --map medium [--no-fog] [--load save.json] [--password пароль] [--save файл]`
+//! Выделенный сервер: `buildastrat-server --port 7777 --players 2 --ai 1 --seed 42 --map medium [--no-fog] [--load save.json] [--password пароль] [--save файл] [--realtime]`
 //! Партия сохраняется в начале каждого хода (по умолчанию buildastrat-server-autosave.json) —
 //! продолжить: `--load buildastrat-server-autosave.json`.
 //! Трафик всегда зашифрован (Noise); с паролем в комнату не войдёт посторонний.
@@ -27,6 +27,7 @@ fn main() {
         fog: !std::env::args().any(|a| a == "--no-fog"),
         password: arg("--password", String::new()),
         gen: Default::default(),
+        mode: if std::env::args().any(|a| a == "--realtime") { buildastrat_core::GameMode::RealTime } else { buildastrat_core::GameMode::TurnBased },
         autosave: Some(std::path::PathBuf::from(arg("--save", String::from("buildastrat-server-autosave.json")))),
         auto_start: true,
         log: true,

@@ -167,7 +167,7 @@ impl App {
             }
         }
         // 7. Подсветка: досягаемость выбранного юнита, цели атаки.
-        if let (Selection::Unit(uid), Some((_, _, reach))) = (self.selection, &self.reach) {
+        if let (Selection::Unit(uid), Some((_, _, reach)), false) = (self.selection, &self.reach, st.is_realtime()) {
             if let Some(u) = st.units.get(&uid) {
                 let mine = viewer == Some(u.owner);
                 if mine && u.moves > 0 {
@@ -239,27 +239,44 @@ impl App {
                         if fog[i] < 2 && Some(u.owner) != viewer {
                             continue;
                         }
-                        let col = rgb(st.players[u.owner as usize].color);
-                        let ready = Some(u.owner) == viewer && st.can_act(u.owner) && (u.moves > 0 && !u.attacked);
-                        let ally = viewer.is_some_and(|v| st.is_ally(v, u.owner));
-                        if ready {
-                            draw_circle(p.x, p.y, r * 1.22, GILT);
-                        } else if ally {
-                            draw_circle(p.x, p.y, r * 1.24, ALLY);
-                        }
-                        draw_circle(p.x, p.y, r * 1.08, Color::new(0.05, 0.07, 0.1, 1.0));
-                        draw_circle(p.x, p.y, r * 0.98, col);
-                        draw_circle_lines(p.x, p.y, r * 0.98, 1.0, shade(col, 1.4));
-                        unit_icon(u.kind, p, r * 0.72, WHITE);
-                        let max = u.kind.def().hp;
-                        if u.hp < max {
-                            hp_bar(p + vec2(0.0, r * 1.3), r * 1.8, u.hp as f32 / max as f32);
-                        }
+                        self.draw_unit_badge(st, u, p, r, viewer);
                     }
                     Slot::Empty => {}
                 }
             }
             let _ = h;
+        }
+        // реальное время: юниты в своих точках
+        if st.is_realtime() {
+            let r = s * 0.25;
+            for u in st.units.values().filter(|u| u.aboard.is_none()) {
+                let Some((x, y)) = u.pos else { continue };
+                let seen = st.map.index(u.hex).is_some_and(|i| fog[i] == 2);
+                if !seen && Some(u.owner) != viewer {
+                    continue;
+                }
+                let p = self.world_screen(vec2(x, y) * HEX);
+                if p.x < -s || p.y < -s || p.x > sw + s || p.y > sh + s {
+                    continue;
+                }
+                // путь выбранных своих юнитов
+                let selected = self.selection == Selection::Unit(u.id) || self.group.contains(&u.id);
+                if selected && Some(u.owner) == viewer {
+                    let mut prev = p;
+                    for h in &u.path {
+                        let q = self.hex_screen(*h);
+                        line(prev, q, 2.0, Color::new(1.0, 1.0, 1.0, 0.5));
+                        prev = q;
+                    }
+                    if let Some((gx, gy)) = u.goal {
+                        let q = self.world_screen(vec2(gx, gy) * HEX);
+                        line(prev, q, 2.0, Color::new(1.0, 1.0, 1.0, 0.5));
+                        draw_circle_lines(q.x, q.y, 6.0, 2.0, GILT);
+                    }
+                    draw_circle_lines(p.x, p.y, r * 1.45, 2.5, GILT);
+                }
+                self.draw_unit_badge(st, u, p, r, viewer);
+            }
         }
         // радиоактивное заражение
         for &(i, h, c) in &known {
@@ -285,7 +302,7 @@ impl App {
         }
         // 9. Выделение и наведение.
         let sel_slots: Vec<(Hex, usize)> = match self.selection {
-            Selection::Unit(id) => st.units.get(&id).map(|u| vec![(u.hex, u.slot as usize)]).unwrap_or_default(),
+            Selection::Unit(id) => st.units.get(&id).filter(|_| !st.is_realtime()).map(|u| vec![(u.hex, u.slot as usize)]).unwrap_or_default(),
             Selection::Building(id) => st
                 .buildings
                 .get(&id)
@@ -499,5 +516,31 @@ impl App {
 
     pub fn hex_screen(&self, h: Hex) -> Vec2 {
         self.world_screen(hex_center(h))
+    }
+}
+
+impl App {
+    /// Круглый значок юнита (как в Civ VI) с полоской здоровья.
+    fn draw_unit_badge(&self, st: &GameState, u: &buildastrat_core::Unit, p: Vec2, r: f32, viewer: Option<u8>) {
+        let col = rgb(st.players[u.owner as usize].color);
+        let ready = !st.is_realtime() && Some(u.owner) == viewer && st.can_act(u.owner) && (u.moves > 0 && !u.attacked);
+        let ally = viewer.is_some_and(|v| st.is_ally(v, u.owner));
+        if ready {
+            draw_circle(p.x, p.y, r * 1.22, GILT);
+        } else if ally {
+            draw_circle(p.x, p.y, r * 1.24, ALLY);
+        }
+        draw_circle(p.x, p.y, r * 1.08, Color::new(0.05, 0.07, 0.1, 1.0));
+        draw_circle(p.x, p.y, r * 0.98, col);
+        draw_circle_lines(p.x, p.y, r * 0.98, 1.0, shade(col, 1.4));
+        unit_icon(u.kind, p, r * 0.72, WHITE);
+        if !u.cargo.is_empty() {
+            draw_circle(p.x + r * 0.8, p.y - r * 0.8, r * 0.35, GILT);
+            self.gfx.text_c(&u.cargo.len().to_string(), p.x + r * 0.8, p.y - r * 0.8, 11, BLACK, true);
+        }
+        let max = u.kind.def().hp;
+        if u.hp < max {
+            hp_bar(p + vec2(0.0, r * 1.3), r * 1.8, u.hp as f32 / max as f32);
+        }
     }
 }
