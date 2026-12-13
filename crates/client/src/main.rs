@@ -1,7 +1,7 @@
 //! BuildAStrat — пошаговая стратегия в современном сеттинге.
 //!
 //! Запуск без аргументов открывает главное меню. Для быстрого старта:
-//!   --connect HOST[:PORT]   — сразу подключиться к серверу
+//!   --connect HOST[:PORT] [--password P]  — сразу подключиться к серверу
 //!   --windowed              — в окне (F11 — переключить)
 //!   --no-update             — не проверять обновления
 
@@ -71,7 +71,8 @@ impl Shell {
         let mut shell = Shell { audio: None, gfx, settings, updater, menu, screen: Screen::Menu, settings_ui: None };
         if let Some(addr) = arg("--connect") {
             let name = arg("--name").unwrap_or_else(|| shell.settings.name.clone());
-            shell.screen = Screen::Lobby(Box::new(Lobby::new(Backend::connect(&addr, &name), None)));
+            let pw = arg("--password").unwrap_or_default();
+            shell.screen = Screen::Lobby(Box::new(Lobby::new(Backend::connect(&addr, &name, &pw), None, !pw.is_empty())));
         }
         shell
     }
@@ -163,18 +164,19 @@ impl Shell {
             MenuOut::Host(cfg) => {
                 self.save();
                 let port = cfg.port;
+                let pw = cfg.password.clone();
                 match buildastrat_server::start(cfg) {
                     Ok(handle) => {
-                        let backend = Backend::connect(&format!("127.0.0.1:{}", handle.port), &self.settings.name);
-                        self.screen = Screen::Lobby(Box::new(Lobby::new(backend, Some(handle))));
+                        let backend = Backend::connect(&format!("127.0.0.1:{}", handle.port), &self.settings.name, &pw);
+                        self.screen = Screen::Lobby(Box::new(Lobby::new(backend, Some(handle), !pw.is_empty())));
                     }
                     Err(e) => self.menu.error(format!("Не удалось открыть порт {port}: {e}")),
                 }
             }
-            MenuOut::Join(addr) => {
+            MenuOut::Join(addr, pw) => {
                 self.save();
-                let backend = Backend::connect(&addr, &self.settings.name);
-                self.screen = Screen::Lobby(Box::new(Lobby::new(backend, None)));
+                let backend = Backend::connect(&addr, &self.settings.name, &pw);
+                self.screen = Screen::Lobby(Box::new(Lobby::new(backend, None, !pw.is_empty())));
             }
             MenuOut::LoadLocal(path) => match saves::load(&path) {
                 Ok(f) => {
@@ -193,6 +195,7 @@ impl Shell {
                         auto_start: false,
                         log: false,
                         load: Some(Box::new(f.state)),
+                        password: self.menu.host_password(),
                         ..Default::default()
                     };
                     self.on_menu(MenuOut::Host(cfg));
@@ -297,7 +300,14 @@ fn debug_screen(shell: &mut Shell) {
             app.paused = std::env::var("BUILDASTRAT_SCREEN").as_deref() == Ok("pause");
             shell.screen = Screen::Game(Box::new(app));
         }
-        Ok("host") => shell.on_menu(MenuOut::Host(buildastrat_server::ServerConfig { port: 7799, ai: 1, auto_start: false, log: false, ..Default::default() })),
+        Ok("host") => shell.on_menu(MenuOut::Host(buildastrat_server::ServerConfig {
+            port: 7799,
+            ai: 1,
+            auto_start: false,
+            log: false,
+            password: "demo".into(),
+            ..Default::default()
+        })),
         Ok("fog") => {
             let cfg = buildastrat_core::GameConfig::default();
             let mut b = Backend::local(&cfg);

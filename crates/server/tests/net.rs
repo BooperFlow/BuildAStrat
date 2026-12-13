@@ -1,32 +1,34 @@
 //! Сквозные тесты сервера через настоящие TCP-сокеты.
 
-use buildastrat_core::protocol::{decode, encode, ClientMsg, ServerMsg, PROTOCOL_VERSION};
+use buildastrat_core::protocol::{ClientMsg, ServerMsg, PROTOCOL_VERSION};
 use buildastrat_core::{Command, GameConfig, GameState, PlayerSetup};
+use buildastrat_server::secure::{self, SecureReader, SecureWriter};
 use buildastrat_server::{start, ServerConfig};
-use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
 struct Client {
-    w: TcpStream,
-    r: BufReader<TcpStream>,
+    w: SecureWriter,
+    r: SecureReader,
 }
 
 impl Client {
     fn join(port: u16, name: &str, token: Option<String>) -> Client {
+        Self::join_pw(port, name, token, "").unwrap()
+    }
+    fn join_pw(port: u16, name: &str, token: Option<String>, pw: &str) -> std::io::Result<Client> {
         let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let mut c = Client { w: s.try_clone().unwrap(), r: BufReader::new(s) };
+        let (w, r) = secure::connect(s, pw, PROTOCOL_VERSION)?;
+        r.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut c = Client { w, r };
         c.send(ClientMsg::Hello { name: name.into(), protocol: PROTOCOL_VERSION, token });
-        c
+        Ok(c)
     }
     fn send(&mut self, m: ClientMsg) {
-        self.w.write_all(encode(&m).as_bytes()).unwrap();
+        self.w.send_json(&m).unwrap();
     }
     fn next(&mut self) -> ServerMsg {
-        let mut l = String::new();
-        self.r.read_line(&mut l).unwrap();
-        decode(&l).unwrap()
+        self.r.recv_json().unwrap()
     }
     fn welcome(&mut self) -> (u8, String) {
         loop {
@@ -61,7 +63,7 @@ impl Client {
         }
     }
     fn close(self) {
-        let _ = self.w.shutdown(std::net::Shutdown::Both);
+        self.w.shutdown();
     }
 }
 
@@ -135,4 +137,15 @@ fn continue_from_save_by_name() {
     let s = a.snapshot_where(|_| true);
     assert_eq!(s.turn, turn);
     assert!(s.players.iter().all(|p| !p.away));
+}
+
+#[test]
+fn room_password_required() {
+    let srv = start(ServerConfig { port: 0, password: "дача-42".into(), log: false, ..Default::default() }).unwrap();
+    let wrong = Client::join_pw(srv.port, "Вор", None, "123");
+    assert_eq!(wrong.err().unwrap().kind(), std::io::ErrorKind::PermissionDenied);
+    let none = Client::join_pw(srv.port, "Вор", None, "");
+    assert!(none.is_err());
+    let mut ok = Client::join_pw(srv.port, "Аня", None, " дача-42 ").unwrap();
+    ok.lobby();
 }

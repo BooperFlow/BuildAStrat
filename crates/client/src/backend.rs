@@ -1,9 +1,9 @@
 //! Источник состояния игры: локальная партия (с ИИ и/или hotseat) или сетевой сервер.
 //! Интерфейс работает с обоими одинаково — через `send(Command)` и `poll()`.
 
-use buildastrat_core::protocol::{decode, encode, ClientMsg, ServerMsg, DEFAULT_PORT, PROTOCOL_VERSION};
+use buildastrat_core::protocol::{ClientMsg, ServerMsg, DEFAULT_PORT, PROTOCOL_VERSION};
 use buildastrat_core::{Command, GameConfig, GameEvent, GameState};
-use std::io::{BufRead, BufReader, Write};
+use buildastrat_server::secure::{self, SecureWriter};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{channel, Receiver};
 use std::thread;
@@ -25,7 +25,7 @@ pub struct LobbyInfo {
 }
 
 enum NetIn {
-    Connected(TcpStream),
+    Connected(SecureWriter),
     Msg(ServerMsg),
     Lost(String),
 }
@@ -33,13 +33,14 @@ enum NetIn {
 pub struct NetClient {
     addr: String,
     name: String,
+    password: String,
     token: Option<String>,
     retry_at: Option<std::time::Instant>,
     pub reconnecting: bool,
     pub attempts: u32,
     state: Option<GameState>,
     me: Option<u8>,
-    writer: Option<TcpStream>,
+    writer: Option<SecureWriter>,
     pending: Vec<ClientMsg>,
     rx: Receiver<NetIn>,
     pub status: String,
@@ -80,13 +81,14 @@ impl Backend {
     }
 
     /// Подключение идёт в фоне — интерфейс не зависает.
-    pub fn connect(addr: &str, name: &str) -> Self {
+    pub fn connect(addr: &str, name: &str, password: &str) -> Self {
         let addr = with_port(addr);
-        let rx = spawn_conn(addr.clone(), name.to_string(), None);
+        let rx = spawn_conn(addr.clone(), name.to_string(), None, password.to_string());
         Backend::Net(Box::new(NetClient {
             status: format!("Подключение к {addr}…"),
             addr,
             name: name.to_string(),
+            password: password.to_string(),
             token: None,
             retry_at: None,
             reconnecting: false,
@@ -166,7 +168,7 @@ impl Backend {
                     n.retry_at = None;
                     n.attempts += 1;
                     n.status = format!("Переподключение к {} (попытка {})…", n.addr, n.attempts);
-                    n.rx = spawn_conn(n.addr.clone(), n.name.clone(), n.token.clone());
+                    n.rx = spawn_conn(n.addr.clone(), n.name.clone(), n.token.clone(), n.password.clone());
                 }
                 while let Ok(msg) = n.rx.try_recv() {
                     match msg {
@@ -222,7 +224,7 @@ impl Backend {
     }
 }
 
-fn spawn_conn(addr: String, name: String, token: Option<String>) -> Receiver<NetIn> {
+fn spawn_conn(addr: String, name: String, token: Option<String>, password: String) -> Receiver<NetIn> {
     let (tx, rx) = channel();
     let hello = ClientMsg::Hello { name, protocol: PROTOCOL_VERSION, token };
     thread::spawn(move || {
@@ -232,33 +234,40 @@ fn spawn_conn(addr: String, name: String, token: Option<String>) -> Receiver<Net
             s.set_nodelay(true).ok();
             Ok::<_, String>(s)
         })();
-        let mut stream = match stream {
+        let stream = match stream {
             Ok(s) => s,
             Err(e) => {
                 let _ = tx.send(NetIn::Lost(format!("не удалось подключиться к {addr}: {e}")));
                 return;
             }
         };
-        if stream.write_all(encode(&hello).as_bytes()).is_err() {
+        // зашифрованный канал (Noise); пароль комнаты проверяется здесь
+        let (mut w, mut r) = match secure::connect(stream, &password, PROTOCOL_VERSION) {
+            Ok(x) => x,
+            Err(e) => {
+                let _ = tx.send(NetIn::Lost(e.to_string()));
+                return;
+            }
+        };
+        if w.send_json(&hello).is_err() {
             let _ = tx.send(NetIn::Lost("сервер закрыл соединение".into()));
             return;
         }
-        let Ok(w) = stream.try_clone() else { return };
         let _ = tx.send(NetIn::Connected(w));
-        for line in BufReader::new(stream).lines() {
-            match line.map_err(|e| e.to_string()).and_then(|l| decode::<ServerMsg>(&l)) {
+        loop {
+            match r.recv_json::<ServerMsg>() {
                 Ok(m) => {
                     if tx.send(NetIn::Msg(m)).is_err() {
                         return;
                     }
                 }
                 Err(e) => {
-                    let _ = tx.send(NetIn::Lost(e));
+                    let msg = if e.kind() == std::io::ErrorKind::UnexpectedEof { "сервер закрыл соединение".to_string() } else { e.to_string() };
+                    let _ = tx.send(NetIn::Lost(msg));
                     return;
                 }
             }
         }
-        let _ = tx.send(NetIn::Lost("сервер закрыл соединение".into()));
     });
     rx
 }
@@ -267,7 +276,7 @@ impl NetClient {
     fn send(&mut self, m: ClientMsg) {
         match &mut self.writer {
             Some(w) => {
-                if let Err(e) = w.write_all(encode(&m).as_bytes()) {
+                if let Err(e) = w.send_json(&m) {
                     self.inbox.push(Feedback::Error(format!("Ошибка сети: {e}")));
                 }
             }
@@ -280,7 +289,7 @@ impl Drop for NetClient {
     fn drop(&mut self) {
         // закрыть сокет, чтобы поток чтения и сервер узнали об уходе
         if let Some(w) = &self.writer {
-            let _ = w.shutdown(std::net::Shutdown::Both);
+            w.shutdown();
         }
     }
 }
@@ -304,10 +313,10 @@ mod tests {
 
     #[test]
     fn client_reconnects_after_drop() {
-        let srv = start(ServerConfig { port: 0, max_humans: 2, auto_start: true, log: false, ..Default::default() }).unwrap();
+        let srv = start(ServerConfig { port: 0, max_humans: 2, auto_start: true, log: false, password: "пароль".into(), ..Default::default() }).unwrap();
         let addr = format!("127.0.0.1:{}", srv.port);
-        let mut a = Backend::connect(&addr, "Аня");
-        let mut b = Backend::connect(&addr, "Боря");
+        let mut a = Backend::connect(&addr, "Аня", "пароль");
+        let mut b = Backend::connect(&addr, "Боря", "пароль");
         assert!(pump(&mut a, 10, |x| x.state().is_some()));
         assert!(pump(&mut b, 10, |x| x.state().is_some() && x.viewer().is_some()));
         // подключения асинхронные — места могут достаться в любом порядке
@@ -315,7 +324,7 @@ mod tests {
 
         // обрыв связи у Бори
         if let Backend::Net(n) = &b {
-            n.writer.as_ref().unwrap().shutdown(std::net::Shutdown::Both).unwrap();
+            n.writer.as_ref().unwrap().shutdown();
         }
         assert!(pump(&mut b, 5, |x| x.net().is_some_and(|n| n.reconnecting)), "клиент должен заметить обрыв");
         assert!(pump(&mut a, 5, |x| x.state().is_some_and(|s| s.players[pb].away)));

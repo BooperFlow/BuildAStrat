@@ -1,4 +1,5 @@
-//! Выделенный сервер: `buildastrat-server --port 7777 --players 2 --ai 1 --seed 42 --map medium [--no-fog] [--load save.json]`
+//! Выделенный сервер: `buildastrat-server --port 7777 --players 2 --ai 1 --seed 42 --map medium [--no-fog] [--load save.json] [--password пароль]`
+//! Трафик всегда зашифрован (Noise); с паролем в комнату не войдёт посторонний.
 //! Игра начинается, когда подключатся все игроки-люди.
 
 use buildastrat_core::MapSize;
@@ -22,6 +23,7 @@ fn main() {
         seed: arg("--seed", 2026u64),
         map,
         fog: !std::env::args().any(|a| a == "--no-fog"),
+        password: arg("--password", String::new()),
         auto_start: true,
         log: true,
         load: std::env::args()
@@ -37,7 +39,14 @@ fn main() {
         cfg.max_humans = st.players.iter().filter(|p| !p.ai && !p.defeated).count().max(1);
         println!("Загружено сохранение: ход {}, мест для людей {}", st.turn, cfg.max_humans);
     }
-    println!("BuildAStrat сервер v{}: порт {}, людей {}, ИИ {}", env!("CARGO_PKG_VERSION"), cfg.port, cfg.max_humans, cfg.ai);
+    println!(
+        "BuildAStrat сервер v{}: порт {}, людей {}, ИИ {}, шифрование Noise, пароль: {}",
+        env!("CARGO_PKG_VERSION"),
+        cfg.port,
+        cfg.max_humans,
+        cfg.ai,
+        if cfg.password.is_empty() { "нет" } else { "задан" }
+    );
     match start(cfg) {
         Ok(h) => h.join(),
         Err(e) => eprintln!("Не удалось открыть порт: {e}"),

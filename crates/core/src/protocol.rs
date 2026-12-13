@@ -1,11 +1,12 @@
-//! Сетевой протокол: JSON по строкам поверх TCP.
+//! Сетевой протокол: JSON-сообщения внутри зашифрованного канала Noise
+//! (транспорт — `buildastrat_server::secure`).
 //! Сервер авторитетный: проверяет команды и рассылает снимок состояния.
 
 use crate::command::{Command, GameEvent};
 use crate::state::GameState;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 pub const DEFAULT_PORT: u16 = 7777;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

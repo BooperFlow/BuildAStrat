@@ -19,7 +19,7 @@ pub enum MenuOut {
     LoadLocal(PathBuf),
     LoadHost(PathBuf),
     Host(ServerConfig),
-    Join(String),
+    Join(String, String),
     Settings,
     Quit,
 }
@@ -46,6 +46,8 @@ pub struct Menu {
     host_map: usize,
     port: String,
     address: String,
+    host_pw: String,
+    join_pw: String,
     focus: Option<u32>,
     fog: bool,
     host_fog: bool,
@@ -98,6 +100,8 @@ impl Menu {
             host_map: MapSize::ALL.iter().position(|m| *m == settings.map_size).unwrap_or(1),
             port: settings.port.to_string(),
             address: settings.last_address.clone(),
+            host_pw: String::new(),
+            join_pw: String::new(),
             focus: None,
             fog: true,
             host_fog: true,
@@ -106,6 +110,10 @@ impl Menu {
             confirm_delete: None,
             error: None,
         }
+    }
+
+    pub fn host_password(&self) -> String {
+        self.host_pw.trim().to_string()
     }
 
     /// Перечитать список сохранений (после возврата в меню).
@@ -278,7 +286,7 @@ impl Menu {
     }
 
     fn multi_page(&mut self, g: &Gfx, settings: &mut Settings) -> Option<MenuOut> {
-        let (w, h) = (940.0_f32.min(uw() - 20.0), 610.0);
+        let (w, h) = (940.0_f32.min(uw() - 20.0), 660.0);
         let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
         panel(r);
         g.text("СЕТЕВАЯ ИГРА", r.x + 28.0, r.y + 42.0, 22, GILT, true);
@@ -290,7 +298,7 @@ impl Menu {
         let rx = lx + col + 28.0;
         let top = r.y + 76.0;
         for (x, t) in [(lx, "Создать сервер"), (rx, "Подключиться")] {
-            draw_rectangle_lines(x, top, col, 350.0, 1.0, alpha(GILT, 0.4));
+            draw_rectangle_lines(x, top, col, 400.0, 1.0, alpha(GILT, 0.4));
             g.text(t, x + 18.0, top + 32.0, 18, GILT, true);
         }
         let mut out = None;
@@ -318,7 +326,11 @@ impl Menu {
         y += 46.0;
         g.text("Туман войны", lx + 18.0, y + 22.0, 15, TEXT, false);
         g.toggle(Rect::new(fx, y + 4.0, 52.0, 26.0), &mut self.host_fog);
-        if g.button_sized(Rect::new(lx + 18.0, top + 294.0, col - 36.0, 42.0), "Создать сервер", true, 16) {
+        y += 46.0;
+        g.text("Пароль комнаты", lx + 18.0, y + 16.0, 15, TEXT, false);
+        g.text("необязательно", lx + 18.0, y + 32.0, 11, TEXT_DIM, false);
+        g.text_field(Rect::new(fx, y, 200.0, 34.0), &mut self.host_pw, 4, &mut self.focus, 32, any_char);
+        if g.button_sized(Rect::new(lx + 18.0, top + 344.0, col - 36.0, 42.0), "Создать сервер", true, 16) {
             match self.port.parse::<u16>() {
                 Ok(p) if p > 0 => {
                     settings.port = p;
@@ -332,6 +344,7 @@ impl Menu {
                         auto_start: false,
                         log: false,
                         load: None,
+                        password: self.host_pw.trim().to_string(),
                     }));
                 }
                 _ => self.error("Неверный порт"),
@@ -348,14 +361,20 @@ impl Menu {
             g.text(&l, rx + 18.0, y + 12.0, 13, TEXT_DIM, false);
             y += 18.0;
         }
+        y += 14.0;
+        g.text("Пароль комнаты (если задан)", rx + 18.0, y + 16.0, 15, TEXT, false);
+        y += 26.0;
+        g.text_field(Rect::new(rx + 18.0, y, col - 36.0, 36.0), &mut self.join_pw, 5, &mut self.focus, 32, any_char);
         let can_join = !self.address.trim().is_empty();
-        if g.button_sized(Rect::new(rx + 18.0, top + 294.0, col - 36.0, 42.0), "Подключиться", can_join, 16) || (can_join && self.focus == Some(3) && is_key_pressed(KeyCode::Enter)) {
+        if g.button_sized(Rect::new(rx + 18.0, top + 344.0, col - 36.0, 42.0), "Подключиться", can_join, 16) || (can_join && self.focus == Some(3) && is_key_pressed(KeyCode::Enter)) {
             settings.last_address = self.address.trim().to_string();
-            out = Some(MenuOut::Join(self.address.trim().to_string()));
+            out = Some(MenuOut::Join(self.address.trim().to_string(), self.join_pw.trim().to_string()));
         }
 
         // справка о способах подключения
-        let mut y = top + 368.0;
+        let mut y = top + 418.0;
+        g.text("Весь трафик зашифрован (Noise: X25519 + ChaCha20-Poly1305). Пароль комнаты не пустит посторонних и защитит от подмены сервера.", lx, y - 4.0, 12, GOOD, false);
+        y += 10.0;
         let help = [
             ("Локальная сеть:", "все в одной Wi-Fi/LAN — подключайтесь по адресу «Локальная сеть» из лобби хоста."),
             ("Через VPN:", "Tailscale, ZeroTier, Radmin VPN или Hamachi — все входят в одну виртуальную сеть и подключаются по VPN-адресу хоста. Ничего настраивать на роутере не нужно."),
@@ -464,14 +483,15 @@ pub enum LobbyOut {
 pub struct Lobby {
     pub backend: Backend,
     pub server: Option<ServerHandle>,
+    password: bool,
     addrs: Vec<LocalAddr>,
     copied: Option<(String, f64)>,
 }
 
 impl Lobby {
-    pub fn new(backend: Backend, server: Option<ServerHandle>) -> Self {
+    pub fn new(backend: Backend, server: Option<ServerHandle>, password: bool) -> Self {
         let addrs = if server.is_some() { local_addrs() } else { Vec::new() };
-        Lobby { backend, server, addrs, copied: None }
+        Lobby { backend, server, password, addrs, copied: None }
     }
 
     pub fn frame(&mut self, g: &Gfx) -> (Option<LobbyOut>, Vec<String>) {
@@ -491,6 +511,11 @@ impl Lobby {
         let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
         panel(r);
         g.text("ЛОББИ", r.x + 28.0, r.y + 42.0, 22, GILT, true);
+        let sec = if self.password { "Зашифровано · пароль комнаты задан" } else { "Зашифровано · без пароля" };
+        let sx = r.x + w - 28.0 - g.text_w(sec, 13, true);
+        draw_rectangle(sx - 22.0, r.y + 28.0, 12.0, 10.0, if self.password { GOOD } else { GILT });
+        draw_circle_lines(sx - 16.0, r.y + 28.0, 5.0, 2.0, if self.password { GOOD } else { GILT });
+        g.text(sec, sx, r.y + 39.0, 13, if self.password { GOOD } else { GILT }, true);
         let net = self.backend.net();
         let lost = net.is_some_and(|n| n.lost);
         let mut y = r.y + 70.0;

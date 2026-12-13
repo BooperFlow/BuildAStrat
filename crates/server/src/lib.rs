@@ -6,11 +6,14 @@
 //! Свободные места занимает ИИ. Отключившийся игрок становится «отсутствующим»
 //! (за него ходит компьютер) и может вернуться: по токену или по имени.
 //! Можно стартовать из сохранения — игроки занимают свои места по имени.
+//! Весь трафик зашифрован (см. [`secure`]).
 
-use buildastrat_core::protocol::{decode, encode, ClientMsg, ServerMsg, PROTOCOL_VERSION};
+pub mod secure;
+
+use buildastrat_core::protocol::{ClientMsg, ServerMsg, PROTOCOL_VERSION};
+use secure::{SecureReader, SecureWriter};
 use buildastrat_core::{GameConfig, GameEvent, GameState, MapSize, PlayerSetup};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -33,6 +36,8 @@ pub struct ServerConfig {
     pub log: bool,
     /// Продолжить сохранённую партию.
     pub load: Option<Box<GameState>>,
+    /// Пароль комнаты (пусто — без пароля, но канал всё равно зашифрован).
+    pub password: String,
 }
 
 impl Default for ServerConfig {
@@ -47,19 +52,20 @@ impl Default for ServerConfig {
             auto_start: true,
             log: true,
             load: None,
+            password: String::new(),
         }
     }
 }
 
 enum Ev {
-    Join(TcpStream, String, Option<String>, BufReader<TcpStream>),
+    Join(SecureWriter, String, Option<String>, SecureReader),
     Msg(usize, ClientMsg),
     Gone(usize),
     Stop,
 }
 
 struct Conn {
-    writer: TcpStream,
+    writer: SecureWriter,
     name: String,
     alive: bool,
     pid: Option<u8>,
@@ -108,8 +114,8 @@ fn same_name(a: &str, b: &str) -> bool {
     a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
-fn send(w: &mut TcpStream, msg: &ServerMsg) {
-    let _ = w.write_all(encode(msg).as_bytes());
+fn send(w: &mut SecureWriter, msg: &ServerMsg) {
+    let _ = w.send_json(msg);
 }
 
 fn new_token() -> String {
@@ -143,17 +149,15 @@ impl Server {
         self.cfg.load.as_ref().map(|s| s.players.iter().filter(|p| !p.ai && !p.defeated).map(|p| p.name.clone()).collect()).unwrap_or_default()
     }
 
-    fn add_conn(&mut self, writer: TcpStream, name: String, reader: BufReader<TcpStream>, pid: Option<u8>) -> usize {
+    fn add_conn(&mut self, writer: SecureWriter, name: String, mut reader: SecureReader, pid: Option<u8>) -> usize {
         let idx = self.conns.len();
         self.conns.push(Conn { writer, name, alive: true, pid });
         let tx = self.tx.clone();
         thread::spawn(move || {
-            for line in reader.lines() {
-                let Ok(l) = line else { break };
-                if let Ok(m) = decode::<ClientMsg>(&l) {
-                    if tx.send(Ev::Msg(idx, m)).is_err() {
-                        return;
-                    }
+            // любая ошибка (обрыв, подделка, мусор) — разрываем соединение
+            while let Ok(m) = reader.recv_json::<ClientMsg>() {
+                if tx.send(Ev::Msg(idx, m)).is_err() {
+                    return;
                 }
             }
             let _ = tx.send(Ev::Gone(idx));
@@ -161,7 +165,7 @@ impl Server {
         idx
     }
 
-    fn on_join(&mut self, mut writer: TcpStream, name: String, token: Option<String>, reader: BufReader<TcpStream>) {
+    fn on_join(&mut self, mut writer: SecureWriter, name: String, token: Option<String>, reader: SecureReader) {
         // идёт игра — только возвращение на своё место
         if let Some(st) = &self.state {
             let by_token = token.and_then(|t| self.tokens.iter().position(|x| *x == t));
@@ -289,6 +293,7 @@ pub fn start(cfg: ServerConfig) -> std::io::Result<ServerHandle> {
     let (tx, rx) = channel::<Ev>();
     let stop = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(Mutex::new(None));
+    let key = Arc::new(secure::room_key(&cfg.password));
 
     {
         let (tx, stop) = (tx.clone(), stop.clone());
@@ -298,8 +303,8 @@ pub fn start(cfg: ServerConfig) -> std::io::Result<ServerHandle> {
                     break;
                 }
                 let Ok(stream) = stream else { continue };
-                let tx = tx.clone();
-                thread::spawn(move || handshake(stream, tx));
+                let (tx, key) = (tx.clone(), key.clone());
+                thread::spawn(move || handshake(stream, &key, tx));
             }
         });
     }
@@ -349,30 +354,26 @@ pub fn start(cfg: ServerConfig) -> std::io::Result<ServerHandle> {
                 }
             }
         }
-        for c in srv.conns.iter_mut() {
-            let _ = c.writer.shutdown(std::net::Shutdown::Both);
+        for c in srv.conns.iter() {
+            c.writer.shutdown();
         }
     });
 
     Ok(ServerHandle { port, shared, tx, stop, thread: Some(thread) })
 }
 
-fn handshake(stream: TcpStream, tx: Sender<Ev>) {
+fn handshake(stream: TcpStream, key: &[u8; 32], tx: Sender<Ev>) {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let Ok(read) = stream.try_clone() else { return };
-    let mut reader = BufReader::new(read);
-    let mut line = String::new();
-    if reader.read_line(&mut line).is_err() {
-        return;
-    }
-    let mut w = stream;
-    match decode::<ClientMsg>(&line) {
+    // шифрованный канал; неверный пароль или чужая версия — соединение закрывается
+    let Ok((mut w, mut r)) = secure::accept(stream, key, PROTOCOL_VERSION) else { return };
+    let _ = r.set_read_timeout(Some(Duration::from_secs(10)));
+    match r.recv_json::<ClientMsg>() {
         Ok(ClientMsg::Hello { name, protocol, token }) if protocol == PROTOCOL_VERSION => {
-            let _ = w.set_read_timeout(None);
-            let name: String = name.trim().chars().take(24).collect();
+            let _ = r.set_read_timeout(None);
+            let name: String = name.trim().chars().filter(|c| !c.is_control()).take(24).collect();
             let name = if name.is_empty() { "Игрок".to_string() } else { name };
-            let _ = tx.send(Ev::Join(w, name, token, reader));
+            let token = token.filter(|t| t.len() <= 64);
+            let _ = tx.send(Ev::Join(w, name, token, r));
         }
         Ok(ClientMsg::Hello { .. }) => send(&mut w, &ServerMsg::Rejected("Разные версии игры — обновитесь".into())),
         _ => {}
