@@ -1,6 +1,7 @@
 //! Справочник: местность, инфраструктура, здания, юниты.
 //! Баланс меняется здесь — клиент и сервер берут цифры отсюда.
 
+use crate::tech::Tech;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -85,6 +86,14 @@ impl Infra {
         }
     }
 
+    pub fn tech(self) -> Tech {
+        match self {
+            Infra::Road | Infra::PowerLine => Tech::Electrification,
+            Infra::WaterPipe => Tech::WaterSupply,
+            Infra::OilPipe => Tech::OilDrilling,
+        }
+    }
+
     pub fn desc(self) -> &'static str {
         match self {
             Infra::Road => "Здания работают, только если их клетка связана дорогой с мэрией. По дорогам войска ходят вдвое быстрее.",
@@ -106,6 +115,13 @@ pub enum BuildingKind {
     OilWell,
     Refinery,
     MilitaryBase,
+    /// Дочерний город (основывается колонистами).
+    Town,
+    SupplyDepot,
+    ResearchLab,
+    NuclearPlant,
+    MissileSilo,
+    HydroPlant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +155,14 @@ pub struct BuildingDef {
     pub req: Requirement,
     /// Порядок снабжения: меньше — раньше получает ресурсы.
     pub priority: u8,
+    /// Очки науки за ход, когда здание работает.
+    pub science: i64,
+    /// Нужная технология.
+    pub tech: Option<Tech>,
+    /// Сколько жителей должно работать в здании.
+    pub workers: i64,
+    /// Сколько жителей вмещает (жильё и города).
+    pub housing: i64,
 }
 
 const BASE: BuildingDef = BuildingDef {
@@ -159,6 +183,10 @@ const BASE: BuildingDef = BuildingDef {
     money_idle: 0,
     req: Requirement::None,
     priority: 5,
+    science: 0,
+    tech: Some(Tech::Electrification),
+    workers: 0,
+    housing: 0,
 };
 
 const CITY_HALL: BuildingDef = BuildingDef {
@@ -168,18 +196,90 @@ const CITY_HALL: BuildingDef = BuildingDef {
     defense: 6,
     power_out: 4,
     money: 15,
+    science: 2,
     priority: 0,
+    tech: None,
+    housing: 6,
+    ..BASE
+};
+const TOWN: BuildingDef = BuildingDef {
+    name: "Город",
+    desc: "Дочерний город: своя территория, доход и немного энергии. Дороги можно вести к нему, как к мэрии. Потеря города — не поражение.",
+    hp: 35,
+    defense: 4,
+    power_out: 2,
+    money: 6,
+    science: 1,
+    priority: 0,
+    tech: None,
+    housing: 4,
+    ..BASE
+};
+const SUPPLY_DEPOT: BuildingDef = BuildingDef {
+    name: "Опорный пункт",
+    desc: "Юниты рядом с ним (и с военной базой) восстанавливают здоровье — только если к пункту подведена дорога. Можно ставить и на ничейной земле у своей дороги.",
+    cost: 45,
+    hp: 15,
+    defense: 3,
+    priority: 4,
+    workers: 1,
+    ..BASE
+};
+const RESEARCH_LAB: BuildingDef = BuildingDef {
+    name: "НИИ",
+    desc: "Научно-исследовательский институт: очки исследований. Нужна энергия.",
+    cost: 60,
+    power_in: 2,
+    science: 4,
+    priority: 5,
+    workers: 2,
+    ..BASE
+};
+const NUCLEAR_PLANT: BuildingDef = BuildingDef {
+    name: "АЭС",
+    desc: "Атомная электростанция: очень много энергии без топлива, нужна вода.",
+    cost: 200,
+    hp: 25,
+    water_in: 2,
+    power_out: 25,
+    priority: 3,
+    tech: Some(Tech::NuclearPower),
+    workers: 3,
+    ..BASE
+};
+const HYDRO_PLANT: BuildingDef = BuildingDef {
+    name: "ГЭС",
+    desc: "Гидроэлектростанция: энергия без топлива. Строится у водоёма.",
+    cost: 75,
+    hp: 18,
+    power_out: 6,
+    req: Requirement::NearWater,
+    priority: 1,
+    workers: 1,
+    ..BASE
+};
+const MISSILE_SILO: BuildingDef = BuildingDef {
+    name: "Ракетная шахта",
+    desc: "Хранит и запускает ядерные ракеты (дальность 14 клеток). Нужна энергия.",
+    cost: 220,
+    hp: 25,
+    defense: 5,
+    power_in: 3,
+    priority: 4,
+    tech: Some(Tech::NuclearWeapons),
+    workers: 2,
     ..BASE
 };
 const HOUSING: BuildingDef = BuildingDef {
     name: "Жилой дом",
-    desc: "Налоги с жителей. Нужны энергия и вода, иначе доход падает.",
+    desc: "Дом на 5 жителей (с энергией и водой; без них — на 2). Жители платят налоги и работают в зданиях.",
     cost: 40,
     power_in: 1,
     water_in: 1,
-    money: 6,
+    money: 2,
     money_idle: 1,
     priority: 7,
+    housing: 5,
     ..BASE
 };
 const OFFICE: BuildingDef = BuildingDef {
@@ -189,6 +289,8 @@ const OFFICE: BuildingDef = BuildingDef {
     power_in: 3,
     money: 11,
     priority: 6,
+    tech: Some(Tech::Services),
+    workers: 3,
     ..BASE
 };
 const POWER_PLANT: BuildingDef = BuildingDef {
@@ -199,6 +301,7 @@ const POWER_PLANT: BuildingDef = BuildingDef {
     fuel_in: 1,
     power_out: 12,
     priority: 3,
+    workers: 2,
     ..BASE
 };
 const SOLAR: BuildingDef = BuildingDef {
@@ -207,6 +310,7 @@ const SOLAR: BuildingDef = BuildingDef {
     cost: 55,
     power_out: 3,
     priority: 1,
+    tech: Some(Tech::Photovoltaics),
     ..BASE
 };
 const WATER_PUMP: BuildingDef = BuildingDef {
@@ -217,6 +321,8 @@ const WATER_PUMP: BuildingDef = BuildingDef {
     water_out: 8,
     req: Requirement::NearWater,
     priority: 2,
+    tech: Some(Tech::WaterSupply),
+    workers: 1,
     ..BASE
 };
 const OIL_WELL: BuildingDef = BuildingDef {
@@ -227,6 +333,8 @@ const OIL_WELL: BuildingDef = BuildingDef {
     crude_out: 4,
     req: Requirement::OnOil,
     priority: 2,
+    tech: Some(Tech::OilDrilling),
+    workers: 1,
     ..BASE
 };
 const REFINERY: BuildingDef = BuildingDef {
@@ -239,6 +347,8 @@ const REFINERY: BuildingDef = BuildingDef {
     crude_in: 4,
     fuel_out: 4,
     priority: 3,
+    tech: Some(Tech::Refining),
+    workers: 3,
     ..BASE
 };
 const MILITARY_BASE: BuildingDef = BuildingDef {
@@ -249,13 +359,18 @@ const MILITARY_BASE: BuildingDef = BuildingDef {
     defense: 4,
     power_in: 2,
     priority: 4,
+    tech: Some(Tech::MilitaryScience),
+    workers: 2,
     ..BASE
 };
 
 impl BuildingKind {
     /// Что продаётся в магазине.
-    pub const SHOP: [BuildingKind; 8] = [
+    pub const SHOP: [BuildingKind; 13] = [
         BuildingKind::Housing,
+        BuildingKind::ResearchLab,
+        BuildingKind::SupplyDepot,
+        BuildingKind::HydroPlant,
         BuildingKind::Office,
         BuildingKind::SolarPlant,
         BuildingKind::PowerPlant,
@@ -263,6 +378,8 @@ impl BuildingKind {
         BuildingKind::OilWell,
         BuildingKind::Refinery,
         BuildingKind::MilitaryBase,
+        BuildingKind::NuclearPlant,
+        BuildingKind::MissileSilo,
     ];
 
     pub fn def(self) -> &'static BuildingDef {
@@ -276,7 +393,18 @@ impl BuildingKind {
             BuildingKind::OilWell => &OIL_WELL,
             BuildingKind::Refinery => &REFINERY,
             BuildingKind::MilitaryBase => &MILITARY_BASE,
+            BuildingKind::Town => &TOWN,
+            BuildingKind::SupplyDepot => &SUPPLY_DEPOT,
+            BuildingKind::ResearchLab => &RESEARCH_LAB,
+            BuildingKind::NuclearPlant => &NUCLEAR_PLANT,
+            BuildingKind::MissileSilo => &MISSILE_SILO,
+            BuildingKind::HydroPlant => &HYDRO_PLANT,
         }
+    }
+
+    /// Центр города (столица или дочерний): занимает всю клетку.
+    pub fn is_city(self) -> bool {
+        matches!(self, BuildingKind::CityHall | BuildingKind::Town)
     }
 }
 
@@ -286,6 +414,7 @@ pub enum UnitKind {
     Apc,
     Tank,
     Artillery,
+    Settlers,
 }
 
 #[derive(Debug)]
@@ -304,8 +433,11 @@ pub struct UnitDef {
     pub upkeep: i64,
     /// Покупается только у военной базы (иначе — и у мэрии).
     pub needs_base: bool,
+    /// Сколько жителей уходит в войска при покупке.
+    pub recruits: i64,
     /// Радиус обзора (туман войны).
     pub sight: i32,
+    pub tech: Option<Tech>,
 }
 
 const INFANTRY: UnitDef = UnitDef {
@@ -321,6 +453,8 @@ const INFANTRY: UnitDef = UnitDef {
     upkeep: 1,
     needs_base: false,
     sight: 2,
+    tech: None,
+    recruits: 1,
 };
 const APC: UnitDef = UnitDef {
     name: "БТР",
@@ -335,6 +469,8 @@ const APC: UnitDef = UnitDef {
     upkeep: 2,
     needs_base: true,
     sight: 3,
+    tech: Some(Tech::Motorization),
+    recruits: 1,
 };
 const TANK: UnitDef = UnitDef {
     name: "Танк",
@@ -349,6 +485,8 @@ const TANK: UnitDef = UnitDef {
     upkeep: 3,
     needs_base: true,
     sight: 2,
+    tech: Some(Tech::Armor),
+    recruits: 1,
 };
 const ARTILLERY: UnitDef = UnitDef {
     name: "Артиллерия",
@@ -363,10 +501,29 @@ const ARTILLERY: UnitDef = UnitDef {
     upkeep: 2,
     needs_base: true,
     sight: 3,
+    tech: Some(Tech::MilitaryScience),
+    recruits: 1,
+};
+
+const SETTLERS: UnitDef = UnitDef {
+    name: "Колонисты",
+    desc: "Основывают новый город на свободной земле (не ближе 4 клеток к другим городам). Не воюют.",
+    cost: 80,
+    hp: 6,
+    atk: 0,
+    def: 1,
+    range: 0,
+    moves: 4,
+    uses_fuel: false,
+    upkeep: 1,
+    needs_base: false,
+    sight: 2,
+    tech: Some(Tech::Urbanization),
+    recruits: 2,
 };
 
 impl UnitKind {
-    pub const SHOP: [UnitKind; 4] = [UnitKind::Infantry, UnitKind::Apc, UnitKind::Tank, UnitKind::Artillery];
+    pub const SHOP: [UnitKind; 5] = [UnitKind::Infantry, UnitKind::Apc, UnitKind::Tank, UnitKind::Artillery, UnitKind::Settlers];
 
     pub fn def(self) -> &'static UnitDef {
         match self {
@@ -374,6 +531,7 @@ impl UnitKind {
             UnitKind::Apc => &APC,
             UnitKind::Tank => &TANK,
             UnitKind::Artillery => &ARTILLERY,
+            UnitKind::Settlers => &SETTLERS,
         }
     }
 }

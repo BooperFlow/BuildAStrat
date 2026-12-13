@@ -12,6 +12,8 @@ pub enum Res {
     Water,
     Crude,
     Fuel,
+    Population,
+    Science,
 }
 
 struct P {
@@ -86,6 +88,14 @@ pub fn res_icon(r: Res, center: Vec2, s: f32) {
             drop_shape(center, s * 1.12, c(200, 190, 170));
             drop_shape(center, s, CRUDE);
         }
+        Res::Population => {
+            let col = c(235, 210, 190);
+            draw_circle(center.x - s * 0.35, center.y - s * 0.35, s * 0.28, shade(col, 0.8));
+            draw_circle(center.x - s * 0.35, center.y + s * 0.45, s * 0.42, shade(col, 0.8));
+            draw_circle(center.x + s * 0.2, center.y - s * 0.25, s * 0.32, col);
+            draw_circle(center.x + s * 0.2, center.y + s * 0.6, s * 0.5, col);
+        }
+        Res::Science => science_icon(center, s),
         Res::Fuel => {
             let p = P { c: center, s };
             p.rect(-0.55, -0.55, 1.1, 1.3, FUEL);
@@ -164,7 +174,98 @@ pub fn building_icon(kind: BuildingKind, center: Vec2, s: f32) {
             star(center, s * 0.55, c(245, 225, 140));
         }
         BuildingKind::CityHall => city_hall(center, s, GILT),
+        BuildingKind::Town => town(center, s, GILT),
+        BuildingKind::SupplyDepot => {
+            // мешки с песком и ящик с красным крестом
+            for (x, y) in [(-0.6, 0.35), (-0.15, 0.35), (0.3, 0.35), (-0.38, 0.05), (0.07, 0.05)] {
+                p.quad((x, y), (x + 0.45, y), (x + 0.42, y + 0.28), (x + 0.03, y + 0.28), c(176, 160, 112));
+            }
+            p.rect(0.15, -0.7, 0.55, 0.5, c(110, 120, 80));
+            p.rect(0.37, -0.65, 0.11, 0.4, c(220, 60, 50));
+            p.rect(0.22, -0.51, 0.41, 0.11, c(220, 60, 50));
+            p.line((-0.5, 0.05), (-0.5, -0.8), 0.06, c(80, 80, 80));
+            p.tri((-0.5, -0.8), (-0.05, -0.65), (-0.5, -0.5), c(220, 60, 50));
+        }
+        BuildingKind::ResearchLab => {
+            p.rect(-0.7, -0.1, 1.4, 0.7, c(210, 215, 225));
+            p.rect(-0.7, -0.18, 1.4, 0.1, c(120, 130, 150));
+            science_icon(center + vec2(0.0, -0.45) * s, s * 0.45);
+            for i in 0..4 {
+                p.rect(-0.55 + i as f32 * 0.32, 0.08, 0.18, 0.2, c(140, 190, 230));
+            }
+        }
+        BuildingKind::NuclearPlant => {
+            p.quad((-0.85, 0.6), (-0.05, 0.6), (-0.15, -0.5), (-0.75, -0.5), c(200, 200, 196));
+            p.quad((-0.05, 0.6), (0.75, 0.6), (0.65, -0.5), (0.05, -0.5), c(186, 186, 182));
+            p.circle(-0.35, -0.7, 0.2, alpha(WHITE, 0.85));
+            p.circle(0.4, -0.75, 0.2, alpha(WHITE, 0.85));
+            trefoil(center + vec2(0.0, 0.15) * s, s * 0.32, c(250, 210, 40), c(30, 30, 30));
+        }
+        BuildingKind::MissileSilo => {
+            p.rect(-0.75, 0.35, 1.5, 0.3, c(90, 95, 90));
+            p.rect(-0.18, -0.55, 0.36, 0.95, c(225, 225, 225));
+            p.tri((-0.18, -0.55), (0.0, -0.9), (0.18, -0.55), c(200, 50, 45));
+            p.tri((-0.18, 0.4), (-0.38, 0.4), (-0.18, 0.1), c(200, 50, 45));
+            p.tri((0.18, 0.4), (0.38, 0.4), (0.18, 0.1), c(200, 50, 45));
+            trefoil(center + vec2(0.0, -0.1) * s, s * 0.14, c(250, 210, 40), c(30, 30, 30));
+        }
+        BuildingKind::HydroPlant => {
+            p.quad((-0.85, -0.5), (0.85, -0.5), (0.6, 0.55), (-0.6, 0.55), c(170, 170, 165));
+            p.rect(-0.85, -0.6, 1.7, 0.14, c(130, 130, 128));
+            for x in [-0.4, 0.0, 0.4] {
+                p.rect(x - 0.07, 0.2, 0.14, 0.35, WATER);
+            }
+            p.rect(-0.6, 0.55, 1.2, 0.15, WATER);
+            bolt(center + vec2(0.0, -0.15) * s, s * 0.28, POWER);
+        }
     }
+}
+
+/// Дочерний город: поменьше мэрии, с флажком.
+pub fn town(center: Vec2, s: f32, flag: Color) {
+    let p = P { c: center, s };
+    p.rect(-0.85, 0.35, 1.7, 0.18, c(200, 192, 172));
+    p.rect(-0.75, -0.2, 0.7, 0.55, c(232, 220, 190));
+    p.tri((-0.85, -0.2), (-0.4, -0.6), (0.05, -0.2), c(176, 72, 52));
+    p.rect(0.05, -0.45, 0.7, 0.8, c(220, 214, 200));
+    p.tri((0.0, -0.45), (0.4, -0.8), (0.8, -0.45), c(150, 60, 45));
+    for (x, y) in [(-0.6, -0.05), (-0.3, -0.05), (0.2, -0.3), (0.5, -0.3), (0.2, 0.0), (0.5, 0.0)] {
+        p.rect(x, y, 0.14, 0.14, c(140, 190, 230));
+    }
+    p.line((0.4, -0.8), (0.4, -1.15), 0.04, c(60, 60, 60));
+    p.rect(0.4, -1.15, 0.3, 0.18, flag);
+}
+
+/// Колба — значок науки.
+pub fn science_icon(center: Vec2, s: f32) {
+    let p = P { c: center, s };
+    let glass = c(150, 220, 255);
+    p.rect(-0.15, -0.8, 0.3, 0.6, glass);
+    p.tri((-0.15, -0.2), (0.15, -0.2), (0.0, -0.2), glass);
+    p.quad((-0.15, -0.25), (0.15, -0.25), (0.65, 0.65), (-0.65, 0.65), glass);
+    p.quad((-0.4, 0.2), (0.4, 0.2), (0.62, 0.62), (-0.62, 0.62), c(90, 200, 120));
+    p.rect(-0.25, -0.88, 0.5, 0.12, c(220, 230, 240));
+}
+
+/// Знак радиации.
+pub fn trefoil(center: Vec2, r: f32, bg: Color, fg: Color) {
+    draw_circle(center.x, center.y, r, bg);
+    for k in 0..3 {
+        let a0 = (-90.0 + k as f32 * 120.0 - 30.0_f32).to_radians();
+        for i in 0..6 {
+            let a = a0 + (i as f32 / 6.0) * 60.0_f32.to_radians();
+            let b = a0 + ((i + 1) as f32 / 6.0) * 60.0_f32.to_radians();
+            let (r1, r2) = (r * 0.28, r * 0.9);
+            let p1 = center + vec2(a.cos(), a.sin()) * r1;
+            let p2 = center + vec2(a.cos(), a.sin()) * r2;
+            let p3 = center + vec2(b.cos(), b.sin()) * r2;
+            let p4 = center + vec2(b.cos(), b.sin()) * r1;
+            draw_triangle(p1, p2, p3, fg);
+            draw_triangle(p1, p3, p4, fg);
+        }
+    }
+    draw_circle(center.x, center.y, r * 0.2, fg);
+    draw_circle(center.x, center.y, r * 0.12, bg);
 }
 
 /// Большая мэрия на всю клетку; `flag` — цвет игрока.
@@ -213,6 +314,17 @@ pub fn unit_icon(kind: UnitKind, center: Vec2, s: f32, fg: Color) {
             p.quad((-0.6, 0.08), (0.62, 0.08), (0.5, -0.12), (-0.5, -0.12), fg);
             p.rect(-0.3, -0.38, 0.55, 0.28, fg);
             p.line((0.2, -0.26), (0.85, -0.36), 0.11, fg);
+        }
+        UnitKind::Settlers => {
+            // повозка с флагом
+            p.quad((-0.7, -0.05), (0.6, -0.05), (0.5, 0.3), (-0.6, 0.3), fg);
+            p.circle(-0.4, 0.4, 0.17, fg);
+            p.circle(0.3, 0.4, 0.17, fg);
+            p.circle(-0.4, 0.4, 0.07, dk);
+            p.circle(0.3, 0.4, 0.07, dk);
+            p.quad((-0.6, -0.05), (0.5, -0.05), (0.35, -0.45), (-0.45, -0.45), shade(fg, 0.85));
+            p.line((0.6, -0.05), (0.6, -0.85), 0.06, fg);
+            p.tri((0.6, -0.85), (0.95, -0.72), (0.6, -0.58), fg);
         }
         UnitKind::Artillery => {
             p.line((-0.55, 0.3), (0.75, -0.5), 0.17, fg);

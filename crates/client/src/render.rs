@@ -97,13 +97,14 @@ impl App {
         for &(i, h, c) in &known {
             let Some(o) = st.map.tiles[i].owner else { continue };
             let col = rgb(st.players[o as usize].color);
+            let ally = viewer.is_some_and(|v| st.is_ally(v, o));
             fill_hex(c, s, alpha(col, 0.10));
             for k in 0..6 {
                 let other = st.map.get(h.neighbor(k)).and_then(|t| t.owner);
                 if other != Some(o) {
                     let (a, b) = (c + corner(k) * s * 0.93, c + corner(k + 1) * s * 0.93);
                     line(a, b, (4.0 * z).max(2.0), col);
-                    line(c + corner(k) * s * 0.86, c + corner(k + 1) * s * 0.86, (2.0 * z).max(1.0), alpha(col, 0.35));
+                    line(c + corner(k) * s * 0.86, c + corner(k + 1) * s * 0.86, (2.0 * z).max(1.0), if ally { alpha(ALLY, 0.8) } else { alpha(col, 0.35) });
                 }
             }
         }
@@ -169,9 +170,13 @@ impl App {
         for &(i, h, c) in &known {
             let t = &st.map.tiles[i];
             if let Slot::Building(id) = t.slots[0] {
-                if let Some(b) = st.buildings.get(&id).filter(|b| b.kind == BuildingKind::CityHall) {
+                if let Some(b) = st.buildings.get(&id).filter(|b| b.kind.is_city()) {
                     let col = rgb(st.players[b.owner as usize].color);
-                    city_hall(c + vec2(0.0, 0.2) * s, s * 0.6, col);
+                    if b.kind == BuildingKind::CityHall {
+                        city_hall(c + vec2(0.0, 0.2) * s, s * 0.6, col);
+                    } else {
+                        town(c + vec2(0.0, 0.25) * s, s * 0.55, col);
+                    }
                     continue;
                 }
             }
@@ -203,9 +208,12 @@ impl App {
                             continue;
                         }
                         let col = rgb(st.players[u.owner as usize].color);
-                        let ready = Some(u.owner) == viewer && st.current == u.owner && (u.moves > 0 && !u.attacked);
+                        let ready = Some(u.owner) == viewer && st.can_act(u.owner) && (u.moves > 0 && !u.attacked);
+                        let ally = viewer.is_some_and(|v| st.is_ally(v, u.owner));
                         if ready {
                             draw_circle(p.x, p.y, r * 1.22, GILT);
+                        } else if ally {
+                            draw_circle(p.x, p.y, r * 1.24, ALLY);
                         }
                         draw_circle(p.x, p.y, r * 1.08, Color::new(0.05, 0.07, 0.1, 1.0));
                         draw_circle(p.x, p.y, r * 0.98, col);
@@ -221,6 +229,22 @@ impl App {
             }
             let _ = h;
         }
+        // радиоактивное заражение
+        for &(i, h, c) in &known {
+            let t = &st.map.tiles[i];
+            if t.fallout > 0 {
+                let a = 0.18 + 0.03 * t.fallout as f32;
+                fill_hex(c, s, Color::new(0.55, 0.75, 0.1, a));
+                for k in 0..6 {
+                    let p1 = c + corner(k) * s * 0.85;
+                    let p2 = c + corner(k + 1) * s * 0.85;
+                    line(p1, (p1 + p2) * 0.5 + (c - (p1 + p2) * 0.5) * 0.2, 2.0, Color::new(0.1, 0.1, 0.0, 0.35));
+                }
+                if detail && (h.q + h.r) % 2 == 0 {
+                    trefoil(c + vec2(0.0, -0.45) * s, s * 0.13, Color::new(0.95, 0.85, 0.1, 0.9), Color::new(0.1, 0.1, 0.1, 0.9));
+                }
+            }
+        }
         // разведано, но не видно сейчас — затемняем
         for &(i, _, c) in &known {
             if fog[i] == 1 {
@@ -233,7 +257,7 @@ impl App {
             Selection::Building(id) => st
                 .buildings
                 .get(&id)
-                .map(|b| if b.kind == BuildingKind::CityHall { (0..6).map(|k| (b.hex, k)).collect() } else { vec![(b.hex, b.slot as usize)] })
+                .map(|b| if b.kind.is_city() { (0..6).map(|k| (b.hex, k)).collect() } else { vec![(b.hex, b.slot as usize)] })
                 .unwrap_or_default(),
             _ => vec![],
         };
@@ -265,8 +289,24 @@ impl App {
                     let ok = st.check_buy_unit(v, kind, h, k).is_ok();
                     tri(c, s, k, if ok { Color::new(0.3, 1.0, 0.4, 0.35) } else { Color::new(1.0, 0.2, 0.2, 0.35) });
                 }
+                Some(Tool::Nuke) => {
+                    let ok = !matches!(st.check_launch(v, h, true), Err(_));
+                    let col = if ok { Color::new(1.0, 0.25, 0.1, 0.35) } else { Color::new(0.5, 0.5, 0.5, 0.3) };
+                    for x in h.range(1) {
+                        fill_hex(self.view.w2s(hex_center(x)), s, col);
+                    }
+                    trefoil(c, s * 0.3, Color::new(0.95, 0.85, 0.1, 0.95), Color::new(0.1, 0.1, 0.1, 0.95));
+                }
                 None => tri(c, s, k, Color::new(1.0, 1.0, 1.0, 0.16)),
             }
+        }
+        // ядерные вспышки
+        for (pos, born) in &self.blasts {
+            let t = ((self.time - born) / 2.5).clamp(0.0, 1.0);
+            let c = self.view.w2s(*pos);
+            let r = s * (0.5 + t * 2.6);
+            draw_circle(c.x, c.y, r, Color::new(1.0, 0.95 - t * 0.5, 0.6 - t * 0.6, (1.0 - t) * 0.75));
+            draw_circle_lines(c.x, c.y, r * 1.15, 6.0 * z, Color::new(1.0, 0.6, 0.2, (1.0 - t) * 0.8));
         }
         // всплывающие цифры урона
         for f in &self.floaters {
@@ -280,17 +320,21 @@ impl App {
         }
         // 10. Баннеры мэрий (как городские баннеры Civ VI).
         if z > 0.35 && show_banners {
-            for b in st.buildings.values().filter(|b| b.kind == BuildingKind::CityHall && st.map.index(b.hex).is_some_and(|i| fog[i] > 0)) {
+            for b in st.buildings.values().filter(|b| b.kind.is_city() && st.map.index(b.hex).is_some_and(|i| fog[i] > 0)) {
                 let c = self.view.w2s(hex_center(b.hex));
                 let p = &st.players[b.owner as usize];
                 let col = rgb(p.color);
-                let label = format!("★ {}", p.name);
+                let ally = viewer.is_some_and(|v| st.is_ally(v, b.owner));
+                let mut label = if b.kind == BuildingKind::CityHall { format!("★ {}", p.name) } else { format!("{} · город", p.name) };
+                if ally {
+                    label.push_str(" · союзник");
+                }
                 let tw = self.gfx.text_w(&label, 13, true);
                 let (w, hgt) = (tw + 18.0, 22.0);
                 let (x, y) = (c.x - w / 2.0, c.y - s * 0.97);
                 draw_rectangle(x, y, w, hgt, shade(col, 0.55));
                 draw_rectangle(x, y, w, hgt * 0.5, alpha(col, 0.5));
-                draw_rectangle_lines(x, y, w, hgt, 1.5, GILT);
+                draw_rectangle_lines(x, y, w, hgt, 1.5, if ally { ALLY } else { GILT });
                 self.gfx.text(&label, x + 9.0, y + 15.0, 13, TEXT, true);
                 let f = b.hp as f32 / b.kind.def().hp as f32;
                 draw_rectangle(x + 2.0, y + hgt - 4.0, (w - 4.0) * f.clamp(0.0, 1.0), 3.0, if f > 0.6 { GOOD } else if f > 0.3 { COIN } else { BAD });

@@ -8,6 +8,7 @@ use crate::game::{Action, App, Frame, Request, Selection, Tool};
 use crate::gfx::*;
 use crate::settings::{key_name, Bind};
 use buildastrat_core::defs::{BuildingDef, Requirement};
+use buildastrat_core::tech::Tech;
 use buildastrat_core::{BuildingKind, Command, GameState, Infra, Slot, UnitKind};
 use macroquad::prelude::*;
 
@@ -49,6 +50,8 @@ pub fn building_io(d: &BuildingDef) -> Vec<(Res, i64)> {
     push(Res::Crude, d.crude_out as i64 - d.crude_in as i64);
     push(Res::Fuel, d.fuel_out - d.fuel_in);
     push(Res::Money, d.money);
+    push(Res::Science, d.science);
+    push(Res::Population, d.housing);
     v
 }
 
@@ -59,6 +62,8 @@ fn res_name(r: Res) -> &'static str {
         Res::Water => "вода",
         Res::Crude => "нефть",
         Res::Fuel => "топливо",
+        Res::Population => "жители",
+        Res::Science => "наука",
     }
 }
 
@@ -103,7 +108,19 @@ impl App {
             return;
         }
         if let Some(cmd) = &self.friendly_confirm {
-            self.draw_friendly_confirm(st, cmd, fr);
+            match cmd {
+                Command::LaunchNuke { target, .. } => self.draw_nuke_confirm(st, *target, fr),
+                _ => self.draw_friendly_confirm(st, cmd, fr),
+            }
+            return;
+        }
+        if self.show_tech {
+            self.draw_tech_tree(st, fr);
+            self.draw_tooltip(fr);
+            return;
+        }
+        if self.show_diplo {
+            self.draw_diplomacy(st, fr);
             return;
         }
         if self.paused {
@@ -157,16 +174,67 @@ impl App {
             item(Res::Power, format!("{}/{}", e.power_used, e.power_prod), String::new(), TEXT, "Энергия: потребление / выработка\nРаспределяется по ЛЭП");
             item(Res::Water, format!("{}/{}", e.water_used, e.water_prod), String::new(), TEXT, "Вода: потребление / подача\nРаспределяется по водопроводу");
             item(Res::Crude, format!("{}/{}", e.crude_used, e.crude_prod), String::new(), TEXT, "Сырая нефть: переработка / добыча\nИдёт по нефтепроводу");
+            let g = e.pop_growth;
+            item(
+                Res::Population,
+                format!("{}/{}", e.population, e.pop_capacity),
+                format!("({})", signed(g)),
+                col(g),
+                &format!(
+                    "Население: жители / вместимость домов и городов\nНалоги: +{} в ход (1 с жителя)\nРабочих нужно зданиям: {} (занято {})\nКаждый новый юнит — призыв жителей\nРост за ход: {}",
+                    e.taxes,
+                    e.workers_needed,
+                    e.workers_used,
+                    signed(g)
+                ),
+            );
+        }
+        if p.nukes > 0 {
+            item(Res::Fuel, format!("☢ {}", p.nukes), String::new(), BAD, "Ядерные ракеты на складе\nУдар: «Войска» → «Ядерный удар»");
         }
 
         // справа: ход и текущий игрок
-        let cur = &st.players[st.current as usize];
+        let cur = p;
         let help = Rect::new(sw - 40.0, 6.0, 30.0, 26.0);
         if self.gfx.button(help, "?", true) {
             fr.actions.push(Action::Help);
         }
+        // дипломатия (значок, если есть предложения нам)
+        let incoming = st.proposals.iter().any(|(_, to)| *to == v);
+        let dr = Rect::new(sw - 172.0, 6.0, 124.0, 26.0);
+        if self.gfx.button(dr, "Дипломатия", true) {
+            fr.actions.push(Action::Diplomacy(true));
+        }
+        if incoming {
+            draw_circle(dr.x + dr.w - 4.0, dr.y + 4.0, 6.0, ALLY);
+        }
+        // исследование (как в Civ VI — текущая технология и сколько ходов)
+        let sci = e.map_or(0, |e| e.science);
+        let (label, frac) = match p.research {
+            Some(t) => {
+                let d = t.def();
+                let left = (d.cost - p.science).max(0);
+                let turns = if sci > 0 { (left + sci - 1) / sci } else { 99 };
+                (format!("{} · {} х.", d.name, turns), p.science as f32 / d.cost as f32)
+            }
+            None => ("Выберите исследование".to_string(), 0.0),
+        };
+        let rw = self.gfx.text_w(&label, 13, true) + 46.0;
+        let rr = Rect::new(dr.x - rw - 8.0, 5.0, rw, 28.0);
+        let hov = rr.contains(mouse());
+        draw_rectangle(rr.x, rr.y, rr.w, rr.h, if hov { PANEL_HI } else { Color::new(0.05, 0.12, 0.2, 1.0) });
+        draw_rectangle(rr.x, rr.y + rr.h - 3.0, rr.w * frac.clamp(0.0, 1.0), 3.0, SCIENCE);
+        draw_rectangle_lines(rr.x, rr.y, rr.w, rr.h, 1.0, if p.research.is_none() { SCIENCE } else { GILT_DIM });
+        res_icon(Res::Science, vec2(rr.x + 15.0, rr.y + 14.0), 9.0);
+        self.gfx.text(&label, rr.x + 30.0, rr.y + 19.0, 13, if p.research.is_none() { SCIENCE } else { TEXT }, true);
+        if hov {
+            fr.tooltip = vec![("Исследования".into(), SCIENCE), (format!("Наука: +{sci} в ход (НИИ, города)"), TEXT), ("Нажмите, чтобы открыть дерево технологий".into(), TEXT_DIM)];
+            if is_mouse_button_pressed(MouseButton::Left) {
+                fr.actions.push(Action::Tech(true));
+            }
+        }
         let t = format!("ХОД {}", st.turn);
-        let mut rx = sw - 52.0;
+        let mut rx = rr.x - 14.0;
         let nw = self.gfx.text_w(&cur.name, 16, true);
         rx -= nw;
         self.gfx.text(&cur.name, rx, y, 16, rgb(cur.color), true);
@@ -175,11 +243,7 @@ impl App {
         draw_rectangle_lines(rx, 12.0, 12.0, 12.0, 1.0, GILT);
         rx -= 16.0 + self.gfx.text_w(&t, 16, true);
         self.gfx.text(&t, rx, y, 16, GILT, true);
-        if !self.backend.is_local() {
-            let me = format!("Вы: {}", p.name);
-            rx -= 20.0 + self.gfx.text_w(&me, 14, false);
-            self.gfx.text(&me, rx, y, 14, TEXT_DIM, false);
-        }
+        let _ = rx;
     }
 
     // ---------- магазин (слева снизу) ----------
@@ -193,13 +257,33 @@ impl App {
             I(Infra),
             Dozer,
             U(UnitKind),
+            NukeBuy,
+            NukeStrike,
         }
+        let me = &st.players[v as usize];
         let items: Vec<Item> = match self.shop_tab {
             0 => BuildingKind::SHOP.iter().map(|k| Item::B(*k)).collect(),
             1 => Infra::ALL.iter().map(|k| Item::I(*k)).chain([Item::Dozer]).collect(),
-            _ => UnitKind::SHOP.iter().map(|k| Item::U(*k)).collect(),
+            _ => {
+                let mut v: Vec<Item> = UnitKind::SHOP.iter().map(|k| Item::U(*k)).collect();
+                if me.knows(Tech::NuclearWeapons) {
+                    v.push(Item::NukeBuy);
+                    v.push(Item::NukeStrike);
+                }
+                v
+            }
         };
-        let row_h = 42.0;
+        // чего ещё не изучено
+        let locked = |it: &Item| -> Option<Tech> {
+            let t = match it {
+                Item::B(k) => k.def().tech,
+                Item::I(k) => Some(k.tech()),
+                Item::U(k) => k.def().tech,
+                _ => None,
+            };
+            t.filter(|t| !me.knows(*t))
+        };
+        let row_h = if items.len() > 9 { 35.0 } else { 42.0 };
         let w = 330.0;
         let h = 78.0 + row_h * items.len() as f32 + 8.0;
         let r = Rect::new(10.0, uh() - h - 10.0, w, h);
@@ -246,7 +330,28 @@ impl App {
                     tip.push(("Зажмите ЛКМ и ведите, чтобы прокладывать".into(), TEXT_DIM));
                     (Tool::Infra(*k), k.name(), k.cost(), tip)
                 }
-                Item::Dozer => (Tool::Bulldozer, "Бульдозер", 0, vec![("Бульдозер".into(), GILT), ("Убирает все сети в клетке (кроме дороги у мэрии).".into(), TEXT)]),
+                Item::Dozer => (Tool::Bulldozer, "Бульдозер", 0, vec![("Бульдозер".into(), GILT), ("Убирает ваши сети в клетке (кроме дороги у города).".into(), TEXT)]),
+                Item::NukeBuy => (
+                    Tool::Nuke,
+                    "Собрать ракету",
+                    buildastrat_core::state::NUKE_COST,
+                    vec![
+                        ("Ядерная ракета".into(), GILT),
+                        (format!("{} денег и {} топлива; нужна работающая шахта", buildastrat_core::state::NUKE_COST, buildastrat_core::state::NUKE_FUEL), TEXT),
+                        (format!("На складе: {}", me.nukes), TEXT_DIM),
+                    ],
+                ),
+                Item::NukeStrike => (
+                    Tool::Nuke,
+                    "Ядерный удар",
+                    0,
+                    vec![
+                        ("Ядерный удар".into(), BAD),
+                        (format!("Цель в радиусе {} клеток от шахты, разведанная", buildastrat_core::state::NUKE_RANGE), TEXT),
+                        ("Уничтожает войска и постройки в радиусе 1, заражает землю".into(), TEXT),
+                        ("Всегда с подтверждением".into(), TEXT_DIM),
+                    ],
+                ),
                 Item::U(k) => {
                     let d = k.def();
                     let mut tip = vec![(d.name.to_string(), GILT)];
@@ -257,8 +362,9 @@ impl App {
                     (Tool::Unit(*k), d.name, d.cost, tip)
                 }
             };
-            let active = self.tool == Some(tool);
+            let active = self.tool == Some(tool) && !matches!(it, Item::NukeBuy);
             let hov = rr.contains(mouse());
+            let lock = locked(it);
             draw_rectangle(rr.x, rr.y, rr.w, rr.h, if active { Color::new(0.25, 0.22, 0.12, 1.0) } else if hov { PANEL_HI } else { Color::new(0.07, 0.12, 0.19, 1.0) });
             draw_rectangle_lines(rr.x, rr.y, rr.w, rr.h, if active { 2.0 } else { 1.0 }, if active { GILT } else { alpha(GILT_DIM, 0.6) });
             // иконка
@@ -291,17 +397,36 @@ impl App {
                     draw_circle(ic.x, ic.y, 14.0, rgb(st.players[v as usize].color));
                     unit_icon(*k, ic, 10.0, WHITE);
                 }
+                Item::NukeBuy | Item::NukeStrike => trefoil(ic, 13.0, Color::new(0.95, 0.85, 0.1, 1.0), Color::new(0.1, 0.1, 0.1, 1.0)),
             }
-            self.gfx.text(name, rr.x + 44.0, rr.y + 17.0, 15, TEXT, true);
+            let compact = row_h < 40.0;
+            let (ny, sy) = if compact { (rr.y + 14.0, rr.y + 27.0) } else { (rr.y + 17.0, rr.y + 32.0) };
+            self.gfx.text(name, rr.x + 44.0, ny, if compact { 14 } else { 15 }, if lock.is_some() { TEXT_DIM } else { TEXT }, true);
+            if let Some(t) = lock {
+                draw_rectangle(rr.x, rr.y, rr.w, rr.h, Color::new(0.0, 0.0, 0.0, 0.35));
+                self.gfx.text(&format!("нужно: {} ({})", t.def().name, t.def().year), rr.x + 44.0, sy, 11, SCIENCE, false);
+                if hov {
+                    let mut tip = tip;
+                    tip.insert(1, (format!("Откроется исследованием «{}»", t.def().name), SCIENCE));
+                    fr.tooltip = tip;
+                }
+                continue;
+            }
             match it {
                 Item::B(k) => {
-                    self.stat_row(rr.x + 44.0, rr.y + 33.0, &building_io(k.def()), 12);
+                    let w = self.stat_row(rr.x + 44.0, sy + 1.0, &building_io(k.def()), if compact { 11 } else { 12 });
+                    if k.def().workers > 0 {
+                        res_icon(Res::Population, vec2(rr.x + 50.0 + w, sy - 3.0), 5.0);
+                        self.gfx.text(&format!("{}", k.def().workers), rr.x + 58.0 + w, sy + 1.0, 11, TEXT_DIM, true);
+                    }
                 }
                 Item::U(k) => {
                     let d = k.def();
-                    self.gfx.text(&format!("Атк {} · Защ {} · Ход {} · Дал {}", d.atk, d.def, fmt_moves(d.moves), d.range), rr.x + 44.0, rr.y + 32.0, 12, TEXT_DIM, false);
+                    self.gfx.text(&format!("Атк {} · Защ {} · Ход {} · {} чел.", d.atk, d.def, fmt_moves(d.moves), d.recruits), rr.x + 44.0, sy, 11, TEXT_DIM, false);
                 }
-                _ => self.gfx.text("клетка", rr.x + 44.0, rr.y + 32.0, 12, TEXT_DIM, false),
+                Item::NukeBuy => self.gfx.text(&format!("на складе: {}", me.nukes), rr.x + 44.0, sy, 11, TEXT_DIM, false),
+                Item::NukeStrike => self.gfx.text("выбрать цель на карте", rr.x + 44.0, sy, 11, TEXT_DIM, false),
+                _ => self.gfx.text("клетка", rr.x + 44.0, sy, 11, TEXT_DIM, false),
             }
             if cost > 0 {
                 let ct = cost.to_string();
@@ -312,7 +437,11 @@ impl App {
             if hov {
                 fr.tooltip = tip;
                 if is_mouse_button_pressed(MouseButton::Left) {
-                    fr.actions.push(Action::Tool(if active { None } else { Some(tool) }));
+                    if matches!(it, Item::NukeBuy) {
+                        fr.actions.push(Action::Cmd(Command::BuyNuke));
+                    } else {
+                        fr.actions.push(Action::Tool(if active { None } else { Some(tool) }));
+                    }
                 }
             }
         }
@@ -384,11 +513,24 @@ impl App {
             if self.confirm_end.is_some() {
                 ("ТОЧНО ЗАВЕРШИТЬ?".to_string(), format!("Ещё раз — конец хода  ·  {key}"))
             } else {
-                let sub = if ready_units > 0 { format!("Готовых юнитов: {ready_units}  ·  {key}") } else { key.to_string() };
-                ("СЛЕДУЮЩИЙ ХОД".to_string(), sub)
+                let orders = self.backend.viewer().map_or(0, |v| st.orders_of(v));
+                let mut sub = format!("Приказов: {orders}");
+                if ready_units > 0 {
+                    sub.push_str(&format!(" · свободных юнитов: {ready_units}"));
+                }
+                sub.push_str(&format!("  ·  {key}"));
+                ("ГОТОВО — ВЫПОЛНИТЬ ПРИКАЗЫ".to_string(), sub)
             }
+        } else if self.handover.is_some() && self.backend.viewer().is_some_and(|v| st.can_act(v)) {
+            ("ПЕРЕДАЧА ХОДА".to_string(), "нажмите «Начать ход»".into())
+        } else if st.bots_phase {
+            (format!("ХОДИТ КОМПЬЮТЕР: {}", st.players[st.current as usize].name.to_uppercase()), "ожидание…".into())
         } else {
-            (format!("ХОДИТ: {}", st.players[st.current as usize].name.to_uppercase()), "ожидание…".into())
+            // динамические ходы: ждём остальных людей
+            let waiting = st.waiting_humans();
+            let names: Vec<&str> = waiting.iter().map(|p| st.players[*p as usize].name.as_str()).collect();
+            let humans = st.players.iter().filter(|p| !p.ai && !p.defeated && !p.away).count();
+            ("ВЫ ГОТОВЫ — ЖДЁМ ДРУГИХ".to_string(), format!("Готовы {}/{} · ждём: {}", humans - waiting.len(), humans, names.join(", ")))
         };
         let bw = (self.gfx.text_w(&title, 15, true).max(self.gfx.text_w(&sub, 12, false)) + 40.0).max(200.0);
         let banner = Rect::new(c.x - rad - bw + 14.0, c.y - 22.0, bw, 44.0);
@@ -396,6 +538,22 @@ impl App {
         draw_rectangle_lines(banner.x, banner.y, banner.w, banner.h, 1.5, GILT_DIM);
         self.gfx.text(&title, banner.x + 14.0, banner.y + 20.0, 15, if my { GILT } else { TEXT_DIM }, true);
         self.gfx.text(&sub, banner.x + 14.0, banner.y + 36.0, 12, TEXT_DIM, false);
+        // отмена последнего приказа (пока не нажато «Готово»)
+        let orders = self.backend.viewer().map_or(0, |v| st.orders_of(v));
+        if my && orders > 0 {
+            let ur = Rect::new(banner.x, banner.y - 36.0, 190.0, 30.0);
+            fr.rects.push(ur);
+            if self.gfx.button(ur, "↶ Отменить приказ", true) {
+                fr.actions.push(Action::Cmd(Command::UndoOrder));
+            }
+            if ur.contains(mouse()) {
+                fr.tooltip = vec![
+                    ("Очередь приказов".into(), GILT),
+                    ("Приказы всех игроков выполнятся по порядку, когда все нажмут «Готово».".into(), TEXT),
+                    ("Если приказ к тому времени невозможен — он отменится с уведомлением.".into(), TEXT_DIM),
+                ];
+            }
+        }
         let hov = c.distance(mouse()) < rad || banner.contains(mouse());
         fr.rects.push(banner);
         fr.rects.push(Rect::new(c.x - rad, c.y - rad, rad * 2.0, rad * 2.0));
@@ -453,8 +611,32 @@ impl App {
                     "ПКМ: идти / атаковать (своих — с подтверждением)"
                 };
                 self.gfx.text(hint, tx, r.y + 114.0, 13, TEXT_DIM, false);
+                let supplied = st.is_supplied(id);
+                let mut info = if supplied { "Снабжение: лечится (+4/ход)".to_string() } else { "Нет снабжения — здоровье не восстанавливается".to_string() };
                 if d.uses_fuel {
-                    self.gfx.text("Тратит 1 топливо за переход", tx, r.y + 132.0, 12, FUEL, false);
+                    info.push_str(" · тратит топливо");
+                }
+                self.gfx.text(&info, tx, r.y + 132.0, 12, if supplied { GOOD } else { FUEL }, false);
+                // действия юнита
+                if Some(u.owner) == viewer && my_turn {
+                    let br = Rect::new(r.x + r.w - 150.0, r.y + 38.0, 138.0, 28.0);
+                    if u.kind == UnitKind::Settlers {
+                        match st.check_found_city(u.owner, id) {
+                            Ok(_) => {
+                                if self.gfx.button(br, "Основать город", true) {
+                                    fr.actions.push(Action::Cmd(Command::FoundCity { unit: id }));
+                                }
+                            }
+                            Err(e) => {
+                                self.gfx.button(br, "Основать город", false);
+                                if br.contains(mouse()) {
+                                    fr.tooltip = vec![("Нельзя основать город".into(), BAD), (e, TEXT)];
+                                }
+                            }
+                        }
+                    } else if st.check_sabotage(u.owner, id).is_ok() && self.gfx.button(br, "Уничтожить сети", true) {
+                        fr.actions.push(Action::Cmd(Command::Sabotage { unit: id }));
+                    }
                 }
             }
             Selection::Building(id) => {
@@ -464,6 +646,8 @@ impl App {
                 draw_circle(pc.x, pc.y, 38.0, Color::from_rgba(228, 222, 206, 255));
                 if b.kind == BuildingKind::CityHall {
                     city_hall(pc + vec2(0.0, 10.0), 28.0, col);
+                } else if b.kind == BuildingKind::Town {
+                    town(pc + vec2(0.0, 10.0), 28.0, col);
                 } else {
                     building_icon(b.kind, pc, 26.0);
                 }
@@ -477,7 +661,7 @@ impl App {
                     }
                 }
                 self.stat_row(tx, r.y + 114.0, &building_io(d), 13);
-                if Some(b.owner) == viewer && b.kind != BuildingKind::CityHall {
+                if Some(b.owner) == viewer && !b.kind.is_city() {
                     let br = Rect::new(r.x + r.w - 130.0, r.y + r.h - 38.0, 118.0, 28.0);
                     if self.gfx.button(br, &format!("Снести (+{})", d.cost / 4), my_turn) {
                         fr.actions.push(Action::Cmd(Command::Demolish { hex: b.hex, slot: b.slot }));
@@ -687,6 +871,11 @@ impl App {
             ("Доход начисляется в конце вашего хода.", TEXT),
             ("Туман войны: видно свою территорию и всё рядом с вашими войсками.", TEXT),
             ("", TEXT),
+            ("Ход: все люди одновременно отдают приказы; после «Готово» всех они", TEXT),
+            ("выполняются по очереди (конфликтующий более поздний — отменяется), потом ходят боты.", TEXT),
+            ("Население: дома дают жителей; жители платят налоги, работают и идут в армию.", TEXT),
+            ("Юниты лечатся только у опорного пункта или базы с подведённой дорогой.", TEXT),
+            ("Колонисты основывают новые города; сети можно тянуть и по чужой земле.", TEXT),
             ("Цель: разрушить мэрию противника.", GOOD),
         ]
         .into_iter()

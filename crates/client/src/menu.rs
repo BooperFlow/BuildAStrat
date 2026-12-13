@@ -30,6 +30,8 @@ enum Page {
     Single,
     Multi,
     Load,
+    /// Настройка мира (возврат — на `world_back`).
+    World,
 }
 
 const SLOT_OPTS: [&str; 3] = ["Компьютер", "Человек (этот ПК)", "Закрыт"];
@@ -43,7 +45,6 @@ pub struct Menu {
     slots: [usize; 3],
     host_humans: usize,
     host_ai: usize,
-    host_map: usize,
     port: String,
     address: String,
     host_pw: String,
@@ -51,6 +52,11 @@ pub struct Menu {
     focus: Option<u32>,
     fog: bool,
     host_fog: bool,
+    /// Настройки генерации карты (общие для одиночной и сетевой игры).
+    gen: buildastrat_core::map::MapGen,
+    world_back: Page,
+    /// Предпросмотр: ключ настроек и сгенерированная карта.
+    preview: Option<(String, Map)>,
     saves: Vec<SaveInfo>,
     scroll: f32,
     confirm_delete: Option<PathBuf>,
@@ -97,7 +103,6 @@ impl Menu {
             slots: [0, 2, 2],
             host_humans: 0,
             host_ai: 0,
-            host_map: MapSize::ALL.iter().position(|m| *m == settings.map_size).unwrap_or(1),
             port: settings.port.to_string(),
             address: settings.last_address.clone(),
             host_pw: String::new(),
@@ -105,6 +110,9 @@ impl Menu {
             focus: None,
             fog: true,
             host_fog: true,
+            gen: Default::default(),
+            world_back: Page::Single,
+            preview: None,
             saves: saves::list(),
             scroll: 0.0,
             confirm_delete: None,
@@ -135,6 +143,10 @@ impl Menu {
             "single" => Page::Single,
             "multi" => Page::Multi,
             "load" => Page::Load,
+            "world" => {
+                self.gen.world = buildastrat_core::map::WorldType::Archipelago;
+                Page::World
+            }
             _ => Page::Main,
         };
     }
@@ -150,6 +162,7 @@ impl Menu {
             Page::Single => self.single_page(g, settings),
             Page::Multi => self.multi_page(g, settings),
             Page::Load => self.load_page(g),
+            Page::World => self.world_page(g),
         };
         g.text(&format!("Версия {VERSION}"), 16.0, uh() - 16.0, 13, TEXT_DIM, false);
         let us = upd.describe();
@@ -223,16 +236,13 @@ impl Menu {
         let cx = r.x + 330.0;
         let mut y = r.y + 70.0;
 
-        g.text("Карта", lx, y + 22.0, 16, TEXT, false);
-        let opts: Vec<&str> = MapSize::ALL.iter().map(|m| m.name()).collect();
-        g.choice(Rect::new(cx, y, 300.0, 34.0), &mut self.map_idx, &opts);
-        y += 50.0;
-        g.text("Зерно карты", lx, y + 22.0, 16, TEXT, false);
-        g.text_field(Rect::new(cx, y, 190.0, 34.0), &mut self.seed, 10, &mut self.focus, 9, digit_char);
-        if g.button(Rect::new(cx + 200.0, y, 100.0, 34.0), "Случайно", true) {
-            self.seed = random_seed().to_string();
+        g.text("Мир", lx, y + 22.0, 16, TEXT, false);
+        g.text(&self.world_summary(), lx + 60.0, y + 22.0, 14, TEXT_DIM, false);
+        if g.button(Rect::new(cx + 100.0, y, 200.0, 34.0), "Настроить мир…", true) {
+            self.world_back = Page::Single;
+            self.page = Page::World;
         }
-        y += 48.0;
+        y += 50.0;
         g.text("Туман войны", lx, y + 20.0, 16, TEXT, false);
         g.toggle(Rect::new(cx, y + 2.0, 52.0, 26.0), &mut self.fog);
         y += 48.0;
@@ -281,7 +291,7 @@ impl Menu {
                 }
             }
             let seed = self.seed.parse().unwrap_or_else(|_| random_seed());
-            return Some(MenuOut::Local(GameConfig { fog: self.fog, ..GameConfig::new(MapSize::ALL[self.map_idx], seed, setups) }));
+            return Some(MenuOut::Local(GameConfig { fog: self.fog, gen: self.gen, ..GameConfig::new(MapSize::ALL[self.map_idx], seed, setups) }));
         }
         if players < 2 {
             g.text("Нужно хотя бы 2 участника", r.x + r.w - 228.0, by - 10.0, 13, BAD, false);
@@ -321,9 +331,12 @@ impl Menu {
         g.text("Компьютеров", lx + 18.0, y + 22.0, 15, TEXT, false);
         g.choice(Rect::new(fx, y, 200.0, 34.0), &mut self.host_ai, &ai_refs);
         y += 46.0;
-        let maps: Vec<&str> = MapSize::ALL.iter().map(|m| m.name()).collect();
-        g.text("Карта", lx + 18.0, y + 22.0, 15, TEXT, false);
-        g.choice(Rect::new(fx, y, 200.0, 34.0), &mut self.host_map, &maps);
+        g.text("Мир", lx + 18.0, y + 22.0, 15, TEXT, false);
+        if g.button(Rect::new(fx, y, 200.0, 34.0), "Настроить…", true) {
+            self.world_back = Page::Multi;
+            self.page = Page::World;
+        }
+        g.text(&self.world_summary(), lx + 18.0, y + 40.0, 11, TEXT_DIM, false);
         y += 46.0;
         g.text("Порт TCP", lx + 18.0, y + 22.0, 15, TEXT, false);
         g.text_field(Rect::new(fx, y, 200.0, 34.0), &mut self.port, 2, &mut self.focus, 5, digit_char);
@@ -342,13 +355,15 @@ impl Menu {
                         port: p,
                         max_humans: self.host_humans + 2,
                         ai: self.host_ai,
-                        seed: random_seed(),
-                        map: MapSize::ALL[self.host_map],
+                        seed: self.seed.parse().unwrap_or_else(|_| random_seed()),
+                        map: MapSize::ALL[self.map_idx],
                         fog: self.host_fog,
                         auto_start: false,
                         log: false,
                         load: None,
                         password: self.host_pw.trim().to_string(),
+                        gen: self.gen,
+                        autosave: None,
                     }));
                 }
                 _ => self.error("Неверный порт"),
@@ -397,7 +412,88 @@ impl Menu {
         if g.button(Rect::new(r.x + 28.0, r.y + r.h - 54.0, 160.0, 36.0), "Назад", true) || (is_key_pressed(KeyCode::Escape) && self.focus.is_none()) {
             self.page = Page::Main;
         }
+        if g.button(Rect::new(r.x + r.w - 328.0, r.y + r.h - 54.0, 300.0, 36.0), "Продолжить сохранённую по сети…", true) {
+            self.refresh();
+            self.scroll = 0.0;
+            self.page = Page::Load;
+        }
         out
+    }
+
+    fn world_summary(&self) -> String {
+        format!("{} · {} · зерно {}", self.gen.world.name(), MapSize::ALL[self.map_idx].name(), self.seed)
+    }
+
+    fn world_page(&mut self, g: &Gfx) -> Option<MenuOut> {
+        use buildastrat_core::map::{MapGen, WorldType};
+        let (w, h) = (980.0_f32.min(uw() - 20.0), 600.0);
+        let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
+        panel(r);
+        g.text("НАСТРОЙКА МИРА", r.x + 28.0, r.y + 42.0, 22, GILT, true);
+        let lx = r.x + 28.0;
+        let cx = r.x + 230.0;
+        let mut y = r.y + 70.0;
+        g.text("Тип мира", lx, y + 22.0, 15, TEXT, false);
+        let names: Vec<&str> = WorldType::ALL.iter().map(|t| t.name()).collect();
+        let mut wi = WorldType::ALL.iter().position(|t| *t == self.gen.world).unwrap_or(0);
+        if g.choice(Rect::new(cx, y, 260.0, 34.0), &mut wi, &names) {
+            self.gen.world = WorldType::ALL[wi];
+        }
+        y += 40.0;
+        g.text(self.gen.world.desc(), lx, y + 12.0, 12, TEXT_DIM, false);
+        y += 26.0;
+        g.text("Размер", lx, y + 22.0, 15, TEXT, false);
+        let sizes: Vec<&str> = MapSize::ALL.iter().map(|m| m.name()).collect();
+        g.choice(Rect::new(cx, y, 260.0, 34.0), &mut self.map_idx, &sizes);
+        y += 46.0;
+        g.text("Зерно", lx, y + 22.0, 15, TEXT, false);
+        g.text_field(Rect::new(cx, y, 150.0, 34.0), &mut self.seed, 10, &mut self.focus, 9, digit_char);
+        if g.button(Rect::new(cx + 160.0, y, 100.0, 34.0), "Случайно", true) {
+            self.seed = random_seed().to_string();
+        }
+        y += 50.0;
+        let gen = &mut self.gen;
+        for (label, v) in [("Вода", &mut gen.water), ("Рельеф (холмы, горы)", &mut gen.relief), ("Леса", &mut gen.forest), ("Пустыни", &mut gen.desert), ("Нефть", &mut gen.oil)] {
+            g.text(label, lx, y + 22.0, 15, TEXT, false);
+            let mut i = *v as usize;
+            if g.choice(Rect::new(cx, y, 260.0, 34.0), &mut i, &MapGen::LEVELS) {
+                *v = i as u8;
+            }
+            y += 44.0;
+        }
+        if g.button(Rect::new(lx, y + 4.0, 200.0, 32.0), "Сбросить", true) {
+            self.gen = MapGen::default();
+        }
+
+        // предпросмотр
+        let pr = Rect::new(r.x + 530.0, r.y + 70.0, w - 560.0, h - 150.0);
+        draw_rectangle(pr.x, pr.y, pr.w, pr.h, OCEAN);
+        draw_rectangle_lines(pr.x, pr.y, pr.w, pr.h, 1.5, GILT_DIM);
+        let seed: u64 = self.seed.parse().unwrap_or(0);
+        let key = format!("{:?}|{}|{}", self.gen, self.map_idx, seed);
+        if self.preview.as_ref().is_none_or(|p| p.0 != key) {
+            let (mw, mh) = MapSize::ALL[self.map_idx].dims();
+            let (map, _) = Map::generate_with(mw, mh, seed, 2, &self.gen);
+            self.preview = Some((key, map));
+        }
+        let map = &self.preview.as_ref().unwrap().1;
+        let (mn, mx) = map.hexes().map(hex_center).fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(a, b), c| (a.min(c), b.max(c)));
+        let span = mx - mn + Vec2::splat(crate::view::HEX * 2.0);
+        let sc = ((pr.w - 16.0) / span.x).min((pr.h - 16.0) / span.y);
+        let off = vec2(pr.x + 8.0, pr.y + 8.0) + (vec2(pr.w - 16.0, pr.h - 16.0) - span * sc) * 0.5;
+        for (i, t) in map.tiles.iter().enumerate() {
+            let c = off + (hex_center(map.hex_at(i)) - mn + Vec2::splat(crate::view::HEX)) * sc;
+            draw_poly(c.x, c.y, 6, crate::view::HEX * sc * 1.06, 30.0, terrain_color(t.terrain));
+            if t.oil && sc > 0.18 {
+                draw_circle(c.x, c.y, (crate::view::HEX * sc * 0.25).max(1.2), CRUDE);
+            }
+        }
+        g.text("Предпросмотр (столицы ставятся при старте)", pr.x, pr.y + pr.h + 22.0, 12, TEXT_DIM, false);
+
+        if g.button(Rect::new(r.x + w - 228.0, r.y + h - 54.0, 200.0, 36.0), "Готово", true) || (is_key_pressed(KeyCode::Escape) && self.focus.is_none()) {
+            self.page = self.world_back;
+        }
+        None
     }
 }
 
@@ -494,6 +590,9 @@ impl Menu {
         if g.button(Rect::new(r.x + 28.0, r.y + h - 52.0, 160.0, 36.0), "Назад", true) || is_key_pressed(KeyCode::Escape) {
             self.page = Page::Main;
         }
+        if g.button(Rect::new(r.x + w - 228.0, r.y + h - 52.0, 200.0, 36.0), "Открыть папку", true) {
+            saves::open_folder();
+        }
         out
     }
 }
@@ -542,6 +641,7 @@ impl Lobby {
         g.text(sec, sx, r.y + 39.0, 13, if self.password { GOOD } else { GILT }, true);
         let net = self.backend.net();
         let lost = net.is_some_and(|n| n.lost);
+        let has_lobby = net.is_some_and(|n| n.lobby.is_some());
         let mut y = r.y + 70.0;
 
         if let Some(srv) = &self.server {
@@ -576,6 +676,7 @@ impl Lobby {
         g.text("Игроки", r.x + 28.0, y + 18.0, 17, GILT, true);
         y += 30.0;
         let lobby = net.and_then(|n| n.lobby.clone()).unwrap_or_default();
+        let _ = net;
         let mut i = 0;
         for name in &lobby.players {
             draw_rectangle(r.x + 28.0, y + 6.0, 16.0, 16.0, rgb(PLAYER_COLORS[i % 4]));
@@ -614,6 +715,17 @@ impl Lobby {
         if g.button(Rect::new(r.x + 28.0, by, 160.0, 36.0), "Выйти", true) || is_key_pressed(KeyCode::Escape) {
             out = Some(LobbyOut::Leave);
         }
+        if lobby.host && !lost && lobby.seats.is_empty() {
+            let bx = r.x + 300.0;
+            g.text(&format!("Боты: {}", lobby.ai), bx, by + 24.0, 15, TEXT, true);
+            let free = 4usize.saturating_sub(lobby.players.len());
+            if g.button(Rect::new(bx + 90.0, by, 70.0, 36.0), "− бот", lobby.ai > 0) {
+                self.backend.set_bots(lobby.ai - 1);
+            }
+            if g.button(Rect::new(bx + 168.0, by, 70.0, 36.0), "+ бот", lobby.ai < free) {
+                self.backend.set_bots(lobby.ai + 1);
+            }
+        }
         if lobby.host && !lost {
             // в загруженной партии отсутствующими державами временно управляет ИИ
             let ok = !lobby.seats.is_empty() || lobby.players.len() + lobby.ai >= 2;
@@ -623,7 +735,7 @@ impl Lobby {
             if !ok {
                 g.text("Нужно хотя бы 2 участника", r.x + w - 238.0, by - 10.0, 13, TEXT_DIM, false);
             }
-        } else if !lost && net.is_some_and(|n| n.lobby.is_some()) {
+        } else if !lost && has_lobby {
             g.text("Ожидаем, пока хост начнёт игру…", r.x + w - 300.0, by + 24.0, 14, TEXT_DIM, false);
         }
         (out, errors)

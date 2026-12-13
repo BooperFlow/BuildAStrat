@@ -6,7 +6,7 @@ use crate::command::{Command, GameEvent};
 use crate::state::GameState;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 pub const DEFAULT_PORT: u16 = 7777;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -20,6 +20,8 @@ pub enum ClientMsg {
     },
     /// Хост (первый подключившийся) начинает игру с теми, кто уже в лобби.
     Start,
+    /// Хост меняет число ботов в лобби (до начала новой игры).
+    SetBots(usize),
     Command(Command),
 }
 

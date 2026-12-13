@@ -24,13 +24,68 @@ fn exec(st: &mut GameState, p: PlayerId, cmd: Command, ev: &mut Vec<GameEvent>) 
 
 pub fn take_turn(st: &mut GameState, p: PlayerId) -> Vec<GameEvent> {
     let mut ev = Vec::new();
+    research(st, p, &mut ev);
     military(st, p, &mut ev);
+    settle(st, p, &mut ev);
     economy(st, p, &mut ev);
     exec(st, p, Command::EndTurn, &mut ev);
     ev
 }
 
 const NETS: [Infra; 3] = [Infra::Road, Infra::PowerLine, Infra::WaterPipe];
+
+/// Выбрать исследование: сначала экономика и армия, ядерное оружие — не трогаем.
+fn research(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
+    use crate::tech::Tech::*;
+    if st.players[p as usize].research.is_some() {
+        return;
+    }
+    let order = [WaterSupply, MilitaryScience, OilDrilling, Urbanization, Refining, Services, Motorization, Armor, AtomicPhysics, NuclearPower, Electronics, Photovoltaics];
+    if let Some(t) = order.into_iter().find(|t| st.can_research(p, *t)) {
+        exec(st, p, Command::SetResearch { tech: t }, ev);
+    }
+}
+
+/// Колонисты: купить (если можно) и основать город в хорошем месте.
+fn settle(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
+    let towns = st.buildings.values().filter(|b| b.owner == p && b.kind == BuildingKind::Town).count();
+    let settlers: Vec<u32> = st.units.values().filter(|u| u.owner == p && u.kind == UnitKind::Settlers).map(|u| u.id).collect();
+    for id in &settlers {
+        if st.check_found_city(p, *id).is_ok() {
+            exec(st, p, Command::FoundCity { unit: *id }, ev);
+            continue;
+        }
+        // идти к ближайшему подходящему месту
+        let Some(u) = st.units.get(id).cloned() else { continue };
+        let home = st.players[p as usize].city_hall;
+        let mut best: Option<(i32, Hex, usize)> = None;
+        for (&h, _) in st.reachable(*id).iter() {
+            let ok_place = st.map.get(h).is_some_and(|t| t.terrain.buildable() && t.fallout == 0 && t.owner.is_none_or(|o| o == p) && t.slots.iter().all(|s| *s == Slot::Empty))
+                && !st.buildings.values().any(|b| b.kind.is_city() && b.hex.distance(h) < crate::state::CITY_SPACING);
+            if let Some(k) = (0..6).find(|&k| st.slot(h, k) == Some(Slot::Empty)) {
+                let score = if ok_place { 0 } else { 100 } + (h.distance(home) - 5).abs();
+                if best.is_none_or(|b| (score, h) < (b.0, b.1)) {
+                    best = Some((score, h, k));
+                }
+            }
+        }
+        if let Some((_, h, k)) = best {
+            if h != u.hex {
+                exec(st, p, Command::MoveUnit { unit: *id, hex: h, slot: k as u8 }, ev);
+            }
+            if st.check_found_city(p, *id).is_ok() {
+                exec(st, p, Command::FoundCity { unit: *id }, ev);
+            }
+        }
+    }
+    if settlers.is_empty() && towns < 2 && st.players[p as usize].money > 220 && st.turn > 8 {
+        let cities: Vec<Hex> = st.buildings.values().filter(|b| b.owner == p && b.kind.is_city()).map(|b| b.hex).collect();
+        let spot = cities.iter().flat_map(|h| h.range(1)).flat_map(|h| (0..6).map(move |k| (h, k))).find(|&(h, k)| st.check_buy_unit(p, UnitKind::Settlers, h, k).is_ok());
+        if let Some((h, k)) = spot {
+            exec(st, p, Command::BuyUnit { kind: UnitKind::Settlers, hex: h, slot: k as u8 }, ev);
+        }
+    }
+}
 
 fn count(st: &GameState, p: PlayerId, k: BuildingKind) -> usize {
     st.buildings.values().filter(|b| b.owner == p && b.kind == k).count()
@@ -135,8 +190,19 @@ fn economy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
         let water_free = rep.water_prod - rep.water_used;
         let lacks = |r: &str| rep.status.values().any(|s| s.reason == Some(r));
         let houses = count(st, p, BuildingKind::Housing);
+        let labs = count(st, p, BuildingKind::ResearchLab);
         let kind = if lacks("Нет энергии") || power_free < 2 {
-            BuildingKind::SolarPlant
+            if st.players[p as usize].knows(crate::tech::Tech::Photovoltaics) {
+                BuildingKind::SolarPlant
+            } else if count(st, p, BuildingKind::HydroPlant) < 3 {
+                BuildingKind::HydroPlant
+            } else {
+                BuildingKind::PowerPlant
+            }
+        } else if labs < 1 + st.turn as usize / 15 && power_free >= 2 {
+            BuildingKind::ResearchLab
+        } else if count(st, p, BuildingKind::MilitaryBase) > 0 && count(st, p, BuildingKind::SupplyDepot) == 0 {
+            BuildingKind::SupplyDepot
         } else if houses > 0 && (lacks("Нет воды") || water_free < 1) && count(st, p, BuildingKind::WaterPump) <= houses / 6 {
             BuildingKind::WaterPump
         } else if count(st, p, BuildingKind::MilitaryBase) == 0 && st.turn >= 4 {
@@ -147,7 +213,10 @@ fn economy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
             BuildingKind::Housing
         };
         if !try_build(st, p, kind, money - reserve, ev) {
-            // насос мог не встать (нет воды рядом) — тогда хотя бы жильё
+            // ГЭС/насос могли не встать (нет воды рядом) — тогда ТЭС или жильё
+            if kind == BuildingKind::HydroPlant && try_build(st, p, BuildingKind::PowerPlant, money - reserve, ev) {
+                continue;
+            }
             if kind == BuildingKind::WaterPump || !try_build(st, p, BuildingKind::Housing, money - reserve, ev) {
                 break;
             }
@@ -156,7 +225,7 @@ fn economy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
 }
 
 fn enemy_near(st: &GameState, p: PlayerId, at: Hex, radius: i32) -> Option<Hex> {
-    st.units.values().filter(|u| u.owner != p && u.hex.distance(at) <= radius).map(|u| (u.hex.distance(at), u.hex)).min().map(|x| x.1)
+    st.units.values().filter(|u| u.owner != p && !st.is_ally(u.owner, p) && u.hex.distance(at) <= radius).map(|u| (u.hex.distance(at), u.hex)).min().map(|x| x.1)
 }
 
 /// Расстояние (в очках хода) от каждой клетки до `goal` по проходимой местности.
@@ -212,6 +281,11 @@ fn military(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
         if st.players[p as usize].money < kind.def().cost + 30 {
             break;
         }
+        // не призывать тех, кто нужен на заводах
+        let rep = st.economy(p);
+        if st.players[p as usize].population < rep.workers_needed + 2 && !threatened {
+            break;
+        }
         exec(st, p, Command::BuyUnit { kind, hex: h, slot: k as u8 }, ev);
         have += 1;
     }
@@ -228,12 +302,25 @@ fn military(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
             continue;
         }
         let u = st.units[&id].clone();
-        let goal = if let Some(t) = enemy_near(st, p, home, 5) {
+        if u.kind == UnitKind::Settlers {
+            continue;
+        }
+        let supply = st
+            .buildings
+            .values()
+            .filter(|b| b.owner == p && matches!(b.kind, BuildingKind::SupplyDepot | BuildingKind::MilitaryBase))
+            .map(|b| (b.hex.distance(u.hex), b.hex))
+            .min()
+            .map(|x| x.1);
+        let hurt = u.hp * 10 < u.kind.def().hp * 4;
+        let goal = if let (true, Some(s)) = (hurt, supply) {
+            s
+        } else if let Some(t) = enemy_near(st, p, home, 5) {
             t
         } else if n < defenders {
             home
         } else {
-            match st.players.iter().filter(|e| e.id != p && !e.defeated).map(|e| (e.city_hall.distance(u.hex), e.city_hall)).min() {
+            match st.players.iter().filter(|e| e.id != p && !e.defeated && !st.is_ally(e.id, p)).map(|e| (e.city_hall.distance(u.hex), e.city_hall)).min() {
                 Some((_, h)) => h,
                 None => continue,
             }

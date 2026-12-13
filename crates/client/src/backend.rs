@@ -50,7 +50,8 @@ pub struct NetClient {
 }
 
 pub enum Backend {
-    Local { state: Box<GameState>, inbox: Vec<Feedback> },
+    /// `view` — то, что видит текущий игрок: мир + его приказы в очереди.
+    Local { state: Box<GameState>, view: Box<GameState>, inbox: Vec<Feedback> },
     Net(Box<NetClient>),
 }
 
@@ -68,7 +69,23 @@ impl Backend {
     pub fn local(cfg: &GameConfig) -> Self {
         let mut state = Box::new(GameState::new(cfg));
         let ev = state.run_ai();
-        Backend::Local { state, inbox: vec![Feedback::Events(ev)] }
+        let view = Box::new(state.projected(state.current));
+        Backend::Local { state, view, inbox: vec![Feedback::Events(ev)] }
+    }
+
+    /// Пересчитать то, что видит игрок (после прямых правок состояния).
+    pub fn refresh_view(&mut self) {
+        if let Backend::Local { state, view, .. } = self {
+            **view = state.projected(state.current);
+        }
+    }
+
+    /// Полное состояние локальной партии (для сохранения).
+    pub fn real_state(&self) -> Option<&GameState> {
+        match self {
+            Backend::Local { state, .. } => Some(state),
+            Backend::Net(_) => None,
+        }
     }
 
     /// Локальная игра из сохранения: все люди играют за этим ПК.
@@ -77,7 +94,8 @@ impl Backend {
             p.away = false;
         }
         let ev = state.run_ai();
-        Backend::Local { state: Box::new(state), inbox: vec![Feedback::Events(ev)] }
+        let view = Box::new(state.projected(state.current));
+        Backend::Local { state: Box::new(state), view, inbox: vec![Feedback::Events(ev)] }
     }
 
     /// Подключение идёт в фоне — интерфейс не зависает.
@@ -106,7 +124,7 @@ impl Backend {
 
     pub fn state(&self) -> Option<&GameState> {
         match self {
-            Backend::Local { state, .. } => Some(state),
+            Backend::Local { view, .. } => Some(view),
             Backend::Net(n) => n.state.as_ref(),
         }
     }
@@ -139,7 +157,7 @@ impl Backend {
 
     pub fn send(&mut self, cmd: Command) {
         match self {
-            Backend::Local { state, inbox } => {
+            Backend::Local { state, view, inbox } => {
                 let p = state.current;
                 inbox.push(match state.apply(p, &cmd) {
                     Ok(mut ev) => {
@@ -148,8 +166,16 @@ impl Backend {
                     }
                     Err(e) => Feedback::Error(e),
                 });
+                **view = state.projected(state.current);
             }
             Backend::Net(n) => n.send(ClientMsg::Command(cmd)),
+        }
+    }
+
+    /// Хост меняет число ботов в лобби.
+    pub fn set_bots(&mut self, n: usize) {
+        if let Backend::Net(nc) = self {
+            nc.send(ClientMsg::SetBots(n));
         }
     }
 

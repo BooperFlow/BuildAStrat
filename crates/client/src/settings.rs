@@ -160,6 +160,10 @@ pub struct Settings {
     pub confirm_end_turn: bool,
     pub confirm_friendly_fire: bool,
     pub autosave: bool,
+    /// Автосохранение каждые N ходов.
+    pub autosave_every: u32,
+    /// Сколько автосохранений хранить.
+    pub autosave_keep: u32,
     pub map_size: MapSize,
     // сеть и обновления
     pub port: u16,
@@ -191,6 +195,8 @@ impl Default for Settings {
             confirm_end_turn: true,
             confirm_friendly_fire: true,
             autosave: true,
+            autosave_every: 1,
+            autosave_keep: 5,
             map_size: MapSize::Medium,
             port: buildastrat_core::protocol::DEFAULT_PORT,
             last_address: String::new(),
@@ -378,8 +384,23 @@ impl SettingsUi {
                 g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.confirm_end_turn);
                 let (x, yy) = row(g, "Предупреждать об атаке своих", "Окно подтверждения перед огнём по своим юнитам и зданиям");
                 g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.confirm_friendly_fire);
-                let (x, yy) = row(g, "Автосохранение", "В начале каждого вашего хода (слот «Автосохранение»)");
+                let (x, yy) = row(g, "Автосохранение", "В начале хода; хранятся последние N файлов");
                 g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.autosave);
+                if d.autosave {
+                    let (x, yy) = row(g, "Сохранять каждые", "");
+                    let every = [1u32, 2, 3, 5, 10];
+                    let labels = ["1 ход", "2 хода", "3 хода", "5 ходов", "10 ходов"];
+                    let mut i = every.iter().position(|e| *e == d.autosave_every).unwrap_or(0);
+                    if g.choice(Rect::new(x + 80.0, yy, 200.0, 32.0), &mut i, &labels) {
+                        d.autosave_every = every[i];
+                    }
+                    let (x, yy) = row(g, "Хранить автосохранений", "");
+                    let mut keep = d.autosave_keep as f32;
+                    if g.slider(Rect::new(x + 60.0, yy + 2.0, 150.0, 30.0), &mut keep, 1.0, 20.0, 1.0) {
+                        d.autosave_keep = keep as u32;
+                    }
+                    g.text(&d.autosave_keep.to_string(), x + 225.0, yy + 22.0, 15, TEXT, true);
+                }
             }
             _ => {
                 let (x, yy) = row(g, "Порт сервера", "TCP-порт для «Создать сервер»");

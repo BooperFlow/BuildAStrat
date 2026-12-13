@@ -4,6 +4,7 @@
 use crate::defs::{BuildingKind, Infra, UnitKind};
 use crate::hex::Hex;
 use crate::state::GameState;
+use crate::tech::Tech;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -23,7 +24,45 @@ pub enum Command {
         #[serde(default)]
         force: bool,
     },
+    /// Человек: «Готово» (ждём остальных). Компьютер: конец своего хода.
     EndTurn,
+    /// Колонисты основывают город там, где стоят.
+    FoundCity { unit: u32 },
+    /// Юнит уничтожает чужие коммуникации в своей клетке.
+    Sabotage { unit: u32 },
+    SetResearch { tech: Tech },
+    ProposeAlliance { to: u8 },
+    AnswerAlliance { from: u8, accept: bool },
+    BreakAlliance { with: u8 },
+    /// Собрать ядерную ракету в своей ракетной шахте.
+    BuyNuke,
+    /// `force` — подтверждён удар, задевающий своих или союзников.
+    LaunchNuke { target: Hex, force: bool },
+    /// Отменить свой последний приказ в очереди хода.
+    UndoOrder,
+}
+
+impl Command {
+    /// Короткое описание приказа для уведомлений.
+    pub fn label(&self) -> String {
+        match self {
+            Command::PlaceBuilding { kind, .. } => format!("постройка «{}»", kind.def().name),
+            Command::PlaceInfra { kind, .. } => format!("прокладка «{}»", kind.name()),
+            Command::ClearInfra { .. } => "снос сетей".into(),
+            Command::Demolish { .. } => "снос здания".into(),
+            Command::BuyUnit { kind, .. } => format!("покупка «{}»", kind.def().name),
+            Command::MoveUnit { .. } => "передвижение юнита".into(),
+            Command::Attack { .. } => "атака".into(),
+            Command::EndTurn => "конец хода".into(),
+            Command::FoundCity { .. } => "основание города".into(),
+            Command::Sabotage { .. } => "уничтожение сетей".into(),
+            Command::SetResearch { .. } => "выбор исследования".into(),
+            Command::ProposeAlliance { .. } | Command::AnswerAlliance { .. } | Command::BreakAlliance { .. } => "дипломатия".into(),
+            Command::BuyNuke => "сборка ракеты".into(),
+            Command::LaunchNuke { .. } => "ядерный удар".into(),
+            Command::UndoOrder => "отмена приказа".into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -50,6 +89,18 @@ pub enum GameEvent {
     TurnStarted { player: u8, turn: u32 },
     PlayerLeft { player: u8 },
     PlayerReturned { player: u8 },
+    PlayerReady { player: u8 },
+    CityFounded { player: u8, hex: Hex },
+    InfraDestroyed { by: u8, owner: u8, hex: Hex },
+    TechLearned { player: u8, tech: Tech },
+    AllianceProposed { from: u8, to: u8 },
+    AllianceFormed { a: u8, b: u8 },
+    AllianceDeclined { from: u8, to: u8 },
+    AllianceBroken { by: u8, with: u8 },
+    NukeBuilt { player: u8 },
+    NukeLaunched { player: u8, target: Hex },
+    /// Приказ не выполнен: конфликт с более ранним приказом другого игрока.
+    OrderCancelled { player: u8, what: String, reason: String },
 }
 
 impl GameEvent {
@@ -78,6 +129,17 @@ impl GameEvent {
             GameEvent::TurnStarted { player, turn } => format!("Ход {}: {}", turn, name(player)),
             GameEvent::PlayerLeft { player } => format!("{} отключился — пока им управляет компьютер", name(player)),
             GameEvent::PlayerReturned { player } => format!("{} вернулся в игру", name(player)),
+            GameEvent::PlayerReady { player } => format!("{} завершил ход", name(player)),
+            GameEvent::CityFounded { player, .. } => format!("{} основал новый город", name(player)),
+            GameEvent::InfraDestroyed { by, owner, .. } => format!("{} уничтожил коммуникации игрока {}", name(by), name(owner)),
+            GameEvent::TechLearned { player, tech } => format!("{}: изучено «{}»", name(player), tech.def().name),
+            GameEvent::AllianceProposed { from, to } => format!("{} предлагает союз игроку {}", name(from), name(to)),
+            GameEvent::AllianceFormed { a, b } => format!("Союз: {} и {}", name(a), name(b)),
+            GameEvent::AllianceDeclined { from, to } => format!("{} отклонил союз с {}", name(to), name(from)),
+            GameEvent::AllianceBroken { by, with } => format!("{} разорвал союз с {}", name(by), name(with)),
+            GameEvent::NukeBuilt { player } => format!("{} собрал ядерную ракету", name(player)),
+            GameEvent::NukeLaunched { player, .. } => format!("☢ {} нанёс ядерный удар!", name(player)),
+            GameEvent::OrderCancelled { what, reason, .. } => format!("Приказ отменён ({what}): {reason}"),
         }
     }
 }

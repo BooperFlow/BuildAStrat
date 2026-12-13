@@ -5,7 +5,7 @@
 //! клетки делят ресурсы и без труб). Снабжение итеративное: здание, которому
 //! не хватило ресурса, выключается, и расчёт повторяется до стабилизации.
 
-use crate::defs::{BuildingKind, Infra};
+use crate::defs::Infra;
 use crate::state::{GameState, PlayerId};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -28,6 +28,18 @@ pub struct EconomyReport {
     pub fuel_used: i64,
     pub income: i64,
     pub upkeep: i64,
+    /// Очки исследований за ход.
+    pub science: i64,
+    pub population: i64,
+    /// Сколько жителей вмещают дома и города.
+    pub pop_capacity: i64,
+    /// Рабочих нужно всем зданиям / занято в работающих.
+    pub workers_needed: i64,
+    pub workers_used: i64,
+    /// Налоги с жителей (входят в income).
+    pub taxes: i64,
+    /// Изменение населения в конце хода.
+    pub pop_growth: i64,
 }
 
 impl EconomyReport {
@@ -41,8 +53,10 @@ impl EconomyReport {
 }
 
 impl GameState {
-    /// Номер компоненты сети для каждой клетки карты.
-    pub fn network_components(&self, kind: Infra) -> Vec<u32> {
+    /// Номер компоненты сети игрока для каждой клетки (учитываются только
+    /// его коммуникации; клетка без них — отдельная компонента).
+    pub fn network_components(&self, kind: Infra, player: PlayerId) -> Vec<u32> {
+        let mine = |i: usize| self.map.tiles[i].has(kind) && self.map.tiles[i].infra_by() == Some(player);
         let n = self.map.tiles.len();
         let mut comp = vec![u32::MAX; n];
         let mut next = 0u32;
@@ -51,12 +65,12 @@ impl GameState {
                 continue;
             }
             comp[start] = next;
-            if self.map.tiles[start].has(kind) {
+            if mine(start) {
                 let mut q = VecDeque::from([start]);
                 while let Some(i) = q.pop_front() {
                     for nh in self.map.hex_at(i).neighbors() {
                         if let Some(j) = self.map.index(nh) {
-                            if comp[j] == u32::MAX && self.map.tiles[j].has(kind) {
+                            if comp[j] == u32::MAX && mine(j) {
                                 comp[j] = next;
                                 q.push_back(j);
                             }
@@ -69,20 +83,23 @@ impl GameState {
         comp
     }
 
-    /// Какие клетки связаны дорогой с мэрией игрока.
+    /// Какие клетки связаны своей дорогой с каким-либо своим городом.
     pub fn road_connected(&self, player: PlayerId) -> Vec<bool> {
         let mut seen = vec![false; self.map.tiles.len()];
-        let p = &self.players[player as usize];
-        if p.defeated {
+        if self.players[player as usize].defeated {
             return seen;
         }
-        let Some(start) = self.map.index(p.city_hall) else { return seen };
-        seen[start] = true;
-        let mut q = VecDeque::from([start]);
+        let mut q = VecDeque::new();
+        for b in self.buildings.values().filter(|b| b.owner == player && b.kind.is_city()) {
+            if let Some(i) = self.map.index(b.hex) {
+                seen[i] = true;
+                q.push_back(i);
+            }
+        }
         while let Some(i) = q.pop_front() {
             for nh in self.map.hex_at(i).neighbors() {
                 if let Some(j) = self.map.index(nh) {
-                    if !seen[j] && self.map.tiles[j].has(Infra::Road) {
+                    if !seen[j] && self.map.tiles[j].has(Infra::Road) && self.map.tiles[j].infra_by() == Some(player) {
                         seen[j] = true;
                         q.push_back(j);
                     }
@@ -95,14 +112,14 @@ impl GameState {
     pub fn economy(&self, player: PlayerId) -> EconomyReport {
         let mut rep = EconomyReport::default();
         let road = self.road_connected(player);
-        let pc = self.network_components(Infra::PowerLine);
-        let wc = self.network_components(Infra::WaterPipe);
-        let oc = self.network_components(Infra::OilPipe);
+        let pc = self.network_components(Infra::PowerLine, player);
+        let wc = self.network_components(Infra::WaterPipe, player);
+        let oc = self.network_components(Infra::OilPipe, player);
 
         let mut bs: Vec<_> = self.buildings.values().filter(|b| b.owner == player).collect();
         bs.sort_by_key(|b| (b.kind.def().priority, b.id));
         let idx: Vec<usize> = bs.iter().map(|b| self.map.index(b.hex).unwrap_or(0)).collect();
-        let connected: Vec<bool> = bs.iter().zip(&idx).map(|(b, &i)| b.kind == BuildingKind::CityHall || road[i]).collect();
+        let connected: Vec<bool> = bs.iter().zip(&idx).map(|(b, &i)| b.kind.is_city() || road[i]).collect();
         let mut active = connected.clone();
         let mut reason: Vec<Option<&'static str>> = connected.iter().map(|&c| (!c).then_some("Нет дороги к мэрии")).collect();
 
@@ -118,6 +135,7 @@ impl GameState {
                 *crude.entry(oc[i]).or_default() += d.crude_out;
             }
             let mut fuel = self.players[player as usize].fuel;
+            let mut workers = self.players[player as usize].population.max(0);
             let mut changed = false;
             for (k, b) in bs.iter().enumerate() {
                 if !active[k] {
@@ -134,6 +152,8 @@ impl GameState {
                     Some("Нет нефти")
                 } else if fuel < d.fuel_in {
                     Some("Нет топлива")
+                } else if workers < d.workers {
+                    Some("Нет рабочих")
                 } else {
                     None
                 };
@@ -143,6 +163,7 @@ impl GameState {
                         *w -= d.water_in;
                         *c -= d.crude_in;
                         fuel -= d.fuel_in;
+                        workers -= d.workers;
                     }
                     Some(r) => {
                         active[k] = false;
@@ -158,7 +179,11 @@ impl GameState {
 
         for (k, b) in bs.iter().enumerate() {
             let d = b.kind.def();
+            rep.workers_needed += d.workers;
+            // вместимость: дом без энергии/воды — 40%
+            rep.pop_capacity += if active[k] { d.housing } else if connected[k] { d.housing * 2 / 5 } else { 0 };
             if active[k] {
+                rep.workers_used += d.workers;
                 rep.power_prod += d.power_out;
                 rep.power_used += d.power_in;
                 rep.water_prod += d.water_out;
@@ -168,10 +193,25 @@ impl GameState {
                 rep.fuel_prod += d.fuel_out;
                 rep.fuel_used += d.fuel_in;
                 rep.income += d.money;
+                rep.science += d.science;
             } else if connected[k] {
                 rep.income += d.money_idle;
             }
             rep.status.insert(b.id, BuildingStatus { active: active[k], reason: reason[k] });
+        }
+        let pop = self.players[player as usize].population.max(0);
+        rep.population = pop;
+        rep.taxes = pop;
+        rep.income += rep.taxes;
+        rep.pop_growth = if pop < rep.pop_capacity {
+            ((rep.pop_capacity - pop + 3) / 4).max(1)
+        } else if pop > rep.pop_capacity {
+            -((pop - rep.pop_capacity) / 2).max(1)
+        } else {
+            0
+        };
+        if self.players[player as usize].knows(crate::tech::Tech::Electronics) {
+            rep.science = rep.science * 3 / 2;
         }
         rep.upkeep = self.units.values().filter(|u| u.owner == player).map(|u| u.kind.def().upkeep).sum();
         rep
@@ -186,6 +226,7 @@ mod tests {
     fn oil_chain_produces_fuel() {
         let mut st = GameState::new(&GameConfig { players: vec![PlayerSetup::human("a"), PlayerSetup::human("b")], ..GameConfig::default() });
         st.players[0].money = 10_000;
+        st.players[0].techs = crate::tech::Tech::ALL.into_iter().collect();
         let ch = st.players[0].city_hall;
         let oil = ch.neighbor(5).neighbor(5);
         let mid = ch.neighbor(5);
@@ -193,10 +234,10 @@ mod tests {
         // дороги + ЛЭП + трубы
         for h in [ch, mid, oil, pump_hex] {
             for k in Infra::ALL {
-                let _ = st.apply(0, &Command::PlaceInfra { kind: k, hex: h });
+                let _ = st.exec(0, &Command::PlaceInfra { kind: k, hex: h });
             }
         }
-        let b = |st: &mut GameState, kind, hex, slot| st.apply(0, &Command::PlaceBuilding { kind, hex, slot }).unwrap();
+        let b = |st: &mut GameState, kind, hex, slot| st.exec(0, &Command::PlaceBuilding { kind, hex, slot }).unwrap();
         b(&mut st, BuildingKind::SolarPlant, mid, 0);
         b(&mut st, BuildingKind::SolarPlant, mid, 1);
         b(&mut st, BuildingKind::SolarPlant, mid, 2);
@@ -208,7 +249,7 @@ mod tests {
         assert_eq!(rep.fuel_prod, 4);
 
         // без дороги НПЗ не работает
-        st.apply(0, &Command::ClearInfra { hex: mid }).unwrap();
+        st.exec(0, &Command::ClearInfra { hex: mid }).unwrap();
         let rep = st.economy(0);
         assert!(rep.status.values().filter(|s| !s.active).count() >= 1);
     }

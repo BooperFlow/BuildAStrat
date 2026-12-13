@@ -9,12 +9,14 @@ pub mod hex;
 pub mod map;
 pub mod protocol;
 pub mod rng;
+pub mod rules;
 pub mod save;
 pub mod state;
+pub mod tech;
 
 pub use command::{Command, GameEvent};
 pub use defs::{BuildingKind, Infra, Terrain, UnitKind};
 pub use economy::EconomyReport;
 pub use hex::Hex;
-pub use map::{Map, Slot, Tile};
+pub use map::{Map, MapGen, Slot, Tile, WorldType};
 pub use state::{AttackPreview, Building, GameConfig, GameState, MapSize, Player, PlayerSetup, Unit, NEED_CONFIRM};

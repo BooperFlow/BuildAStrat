@@ -28,8 +28,79 @@ fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// Папка сохранений — рядом с игрой (`<папка установки>/saves`), чтобы миры
+/// было легко найти и скопировать. Если игра лежит в общей папке программ
+/// (`…/bin`), сохранения — в `~/.local/share/buildastrat/saves`.
 pub fn saves_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("BUILDASTRAT_SAVES") {
+        return Some(PathBuf::from(dir));
+    }
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    if exe_dir.file_name().is_some_and(|n| n == "bin") && !cfg!(windows) {
+        let home = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
+        return Some(home.join("buildastrat").join("saves"));
+    }
+    Some(exe_dir.join("saves"))
+}
+
+/// Старое место сохранений (до 0.6.0) — в папке настроек.
+fn legacy_saves_dir() -> Option<PathBuf> {
     config_dir().map(|d| d.join("saves"))
+}
+
+/// Скопировать сохранения из старой папки в новую (оригиналы остаются).
+pub fn migrate_location() -> usize {
+    let (Some(old), Some(new)) = (legacy_saves_dir(), saves_dir()) else { return 0 };
+    if old == new || !old.is_dir() {
+        return 0;
+    }
+    let Ok(rd) = std::fs::read_dir(&old) else { return 0 };
+    if std::fs::create_dir_all(&new).is_err() {
+        return 0;
+    }
+    let mut n = 0;
+    for p in rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")) {
+        let target = new.join(p.file_name().unwrap());
+        if !target.exists() && std::fs::copy(&p, &target).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Открыть папку сохранений в файловом менеджере.
+pub fn open_folder() {
+    let Some(dir) = saves_dir() else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(windows)]
+    let prog = "explorer";
+    #[cfg(not(windows))]
+    let prog = "xdg-open";
+    let _ = std::process::Command::new(prog).arg(&dir).spawn();
+}
+
+/// Автосохранение с ротацией: хранится не больше `keep` последних.
+pub fn autosave(state: &GameState, network: bool, keep: usize) -> Result<PathBuf, String> {
+    let name = format!("{AUTOSAVE}-{}", now());
+    let path = save(state, network, Some(&name))?;
+    if let Some(dir) = saves_dir() {
+        let mut autos: Vec<(u64, PathBuf)> = std::fs::read_dir(&dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "json") && p.file_stem().is_some_and(|s| s.to_string_lossy().starts_with(AUTOSAVE)))
+                    .map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64), p))
+                    .collect()
+            })
+            .unwrap_or_default();
+        autos.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, old) in autos.into_iter().skip(keep.max(1)) {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    Ok(path)
 }
 
 /// Записать сохранение. `slot` — имя файла (например, «autosave»), иначе новое.
@@ -39,7 +110,8 @@ pub fn save(state: &GameState, network: bool, slot: Option<&str>) -> Result<Path
     let ts = now();
     let name = slot.map(|s| s.to_string()).unwrap_or_else(|| format!("save-{ts}"));
     let names: Vec<&str> = state.players.iter().map(|p| p.name.as_str()).collect();
-    let label = format!("{}Ход {} — {}", if slot == Some(AUTOSAVE) { "Автосохранение: " } else { "" }, state.turn, names.join(", "));
+    let auto = slot.is_some_and(|s| s.starts_with(AUTOSAVE));
+    let label = format!("{}Ход {} — {}", if auto { "Автосохранение: " } else { "" }, state.turn, names.join(", "));
     let json = SaveFile::new(state.clone(), crate::updater::VERSION, ts, label, network).to_json();
     let path = dir.join(format!("{name}.json"));
     let tmp = path.with_extension("tmp");
@@ -179,7 +251,7 @@ mod tests {
     #[test]
     fn save_list_load_delete() {
         let dir = std::env::temp_dir().join(format!("bas-test-{}", std::process::id()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        std::env::set_var("BUILDASTRAT_SAVES", dir.join("saves"));
         let mut st = GameState::new(&GameConfig::default());
         st.apply(0, &Command::EndTurn).unwrap();
         st.run_ai();

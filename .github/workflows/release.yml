@@ -15,7 +15,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
-      - run: sudo apt-get update && sudo apt-get install -y libx11-dev libxi-dev libgl1-mesa-dev libasound2-dev gcc-mingw-w64-x86-64
+      - run: sudo apt-get update && sudo apt-get install -y libx11-dev libxi-dev libgl1-mesa-dev libasound2-dev gcc-mingw-w64-x86-64 nsis
       - name: Тег совпадает с версией
         run: |
           V=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
@@ -35,6 +35,8 @@ jobs:
           cp target/x86_64-pc-windows-gnu/release/buildastrat-server.exe dist/buildastrat-server-windows-x86_64.exe
           x86_64-w64-mingw32-strip dist/*.exe
           cp install.sh install.ps1 dist/
+          V=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          (cd installer && makensis -V2 -DVERSION="$V" -DSRC=../dist windows.nsi)
           cp assets/icon/icon_256.png dist/buildastrat.png
           (cd dist && sha256sum * > SHA256SUMS)
       - name: Публикация релиза

@@ -17,6 +17,8 @@ pub enum Tool {
     Infra(Infra),
     Bulldozer,
     Unit(UnitKind),
+    /// Выбор цели ядерного удара.
+    Nuke,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -52,6 +54,8 @@ pub enum Action {
     Help,
     Pause(bool),
     Save,
+    Tech(bool),
+    Diplomacy(bool),
     /// Ответ на предупреждение об атаке своих.
     FriendlyFire(bool),
     Request(Request),
@@ -108,6 +112,10 @@ pub struct App {
     /// Атака своих, ожидающая подтверждения.
     pub friendly_confirm: Option<Command>,
     pub floaters: Vec<Floater>,
+    pub show_tech: bool,
+    pub show_diplo: bool,
+    /// Вспышки ядерных взрывов: (центр, время).
+    pub blasts: Vec<(Vec2, f32)>,
     autosave_pending: bool,
     ui_rects: Vec<Rect>,
     pub time: f32,
@@ -143,6 +151,9 @@ impl App {
             confirm_end: None,
             friendly_confirm: None,
             floaters: Vec::new(),
+            show_tech: false,
+            show_diplo: false,
+            blasts: Vec::new(),
             autosave_pending: false,
             ui_rects: Vec::new(),
             time: 0.0,
@@ -174,6 +185,7 @@ impl App {
         self.time += get_frame_time();
         let now = self.time;
         self.floaters.retain(|f| now - f.born < 1.6);
+        self.blasts.retain(|b| now - b.1 < 2.5);
         clear_background(OCEAN);
 
         for fb in self.backend.poll() {
@@ -200,7 +212,7 @@ impl App {
 
         let mouse = umouse();
         let reconnecting = self.backend.net().is_some_and(|n| n.reconnecting);
-        let modal = blocked || reconnecting || self.friendly_confirm.is_some() || self.paused || self.handover.is_some() || self.show_help || self.backend.state().is_some_and(|s| s.winner.is_some());
+        let modal = blocked || reconnecting || self.friendly_confirm.is_some() || self.show_tech || self.show_diplo || self.paused || self.handover.is_some() || self.show_help || self.backend.state().is_some_and(|s| s.winner.is_some());
         let over_ui = modal || self.ui_rects.iter().any(|r| r.contains(mouse));
         self.update_camera(over_ui, modal);
         let cmds = if modal { Vec::new() } else { self.map_input(over_ui) };
@@ -234,6 +246,10 @@ impl App {
         let Some(st) = self.backend.state() else { return };
         let viewer = self.backend.viewer();
         for e in &ev {
+            if let GameEvent::NukeLaunched { target, .. } = e {
+                self.blasts.push((hex_center(*target), self.time));
+                play(Sfx::Explosion);
+            }
             if let GameEvent::Attack { hex, from, damage, retaliation, friendly, .. } = e {
                 let seen = |h: &Hex| !st.fog || viewer.is_some_and(|v| st.map.index(*h).is_some_and(|i| st.visible_set(v)[i]));
                 let col = if *friendly { Color::new(1.0, 0.6, 0.15, 1.0) } else { Color::new(1.0, 0.3, 0.25, 1.0) };
@@ -250,6 +266,11 @@ impl App {
                 GameEvent::UnitDestroyed { .. } | GameEvent::BuildingDestroyed { .. } | GameEvent::PlayerDefeated { .. } => Some(Sfx::Explosion),
                 GameEvent::Victory { .. } => Some(Sfx::Victory),
                 GameEvent::PlayerLeft { .. } | GameEvent::PlayerReturned { .. } => Some(Sfx::Notify),
+                GameEvent::TechLearned { player, .. } | GameEvent::CityFounded { player, .. } if Some(*player) == viewer => Some(Sfx::Victory),
+                GameEvent::AllianceProposed { to, .. } if Some(*to) == viewer => Some(Sfx::Notify),
+                GameEvent::AllianceFormed { .. } | GameEvent::AllianceBroken { .. } => Some(Sfx::Notify),
+                GameEvent::InfraDestroyed { .. } => Some(Sfx::Shot),
+                GameEvent::OrderCancelled { player, .. } if Some(*player) == viewer => Some(Sfx::Error),
                 _ => None,
             };
             if let Some(x) = sfx {
@@ -261,7 +282,10 @@ impl App {
             .filter(|e| match e {
                 GameEvent::TurnStarted { .. } => false,
                 // чужую стройку и итоги чужих ходов не показываем
-                GameEvent::Built { player, .. } | GameEvent::UnitBought { player, .. } | GameEvent::TurnEnded { player, .. } => Some(*player) == viewer,
+                GameEvent::Built { player, .. } | GameEvent::UnitBought { player, .. } | GameEvent::TurnEnded { player, .. } | GameEvent::NukeBuilt { player } => Some(*player) == viewer,
+                GameEvent::TechLearned { player, .. } => Some(*player) == viewer,
+                GameEvent::PlayerReady { player } => Some(*player) != viewer && !st.players[*player as usize].ai,
+                GameEvent::OrderCancelled { player, .. } => Some(*player) == viewer,
                 // в тумане не рассказываем о чужих стычках вдали
                 GameEvent::Attack { attacker, hex, .. } => Some(*attacker) == viewer || !st.fog || viewer.is_some_and(|v| st.map.index(*hex).is_some_and(|i| st.visible_set(v)[i])),
                 _ => true,
@@ -270,7 +294,11 @@ impl App {
                 let col = match e {
                     GameEvent::UnitDestroyed { owner, .. } | GameEvent::BuildingDestroyed { owner, .. } if Some(*owner) == viewer => BAD,
                     GameEvent::Attack { attacker, .. } if Some(*attacker) != viewer => BAD,
-                    GameEvent::PlayerDefeated { .. } | GameEvent::Victory { .. } | GameEvent::PlayerLeft { .. } => GILT,
+                    GameEvent::PlayerDefeated { .. } | GameEvent::Victory { .. } | GameEvent::PlayerLeft { .. } | GameEvent::NukeLaunched { .. } => GILT,
+                    GameEvent::TechLearned { .. } => SCIENCE,
+                    GameEvent::OrderCancelled { .. } => BAD,
+                    GameEvent::AllianceFormed { .. } => ALLY,
+                    GameEvent::AllianceProposed { to, .. } if Some(*to) == viewer => ALLY,
                     _ => TEXT,
                 };
                 (e.describe(st), col)
@@ -292,13 +320,16 @@ impl App {
         let key = (st.current, st.turn);
         if self.last_turn != Some(key) {
             let first = self.last_turn.is_none();
+            let new_round = self.last_turn.is_some_and(|(_, t)| t != st.turn);
             self.last_turn = Some(key);
             let cur = st.current;
             let viewer = self.backend.viewer().unwrap_or(cur);
             let look = hex_center(st.players[viewer as usize].city_hall);
             let my_human_turn = !st.players[cur as usize].ai && (self.backend.is_local() || cur == viewer) && st.winner.is_none();
-            let autosave = my_human_turn && !first && self.settings.autosave && (self.backend.is_local() || self.server.is_some());
-            if my_human_turn && !first {
+            // автосохранение — в начале каждого общего хода
+            let every = self.settings.autosave_every.max(1);
+            let autosave = new_round && self.settings.autosave && st.turn % every == 0 && (self.backend.is_local() || self.server.is_some());
+            if (my_human_turn && !first && self.backend.is_local()) || (new_round && !self.backend.is_local()) {
                 play(Sfx::YourTurn);
             }
             if self.backend.is_local() {
@@ -316,14 +347,14 @@ impl App {
                 if first {
                     self.view.pos = look;
                 }
-                if cur == viewer && !first {
-                    self.notes.push(Note { text: "Ваш ход!".into(), color: GILT, born: self.time });
+                if new_round {
+                    self.notes.push(Note { text: format!("Ход {} — все игроки ходят одновременно", st.turn), color: GILT, born: self.time });
                 }
             }
             self.autosave_pending = autosave;
         }
         if autosave_due(self) {
-            self.save_game(Some(crate::saves::AUTOSAVE), true);
+            self.autosave();
         }
         let st = self.backend.state().unwrap();
         match self.selection {
@@ -473,6 +504,14 @@ impl App {
                     Ok(()) => out.push(Command::PlaceBuilding { kind, hex, slot: s8 }),
                     Err(e) => notes.push(e),
                 },
+                Tool::Nuke if is_mouse_button_pressed(MouseButton::Left) => match st.check_launch(v, hex, false) {
+                    Ok(_) => {
+                        // удар — всегда через подтверждение
+                        self.friendly_confirm = Some(Command::LaunchNuke { target: hex, force: false });
+                    }
+                    Err(e) if e == buildastrat_core::NEED_CONFIRM => self.friendly_confirm = Some(Command::LaunchNuke { target: hex, force: true }),
+                    Err(e) => notes.push(e),
+                },
                 Tool::Unit(kind) if is_mouse_button_pressed(MouseButton::Left) => match st.check_buy_unit(v, kind, hex, slot) {
                     Ok(()) => out.push(Command::BuyUnit { kind, hex, slot: s8 }),
                     Err(e) => notes.push(e),
@@ -538,6 +577,9 @@ impl App {
         if is_key_pressed(KeyCode::Escape) {
             if self.friendly_confirm.is_some() {
                 self.friendly_confirm = None;
+            } else if self.show_tech || self.show_diplo {
+                self.show_tech = false;
+                self.show_diplo = false;
             } else if self.show_help {
                 self.show_help = false;
             } else if self.handover.is_some() {
@@ -611,9 +653,14 @@ impl App {
             Action::Help => self.show_help = !self.show_help,
             Action::Pause(p) => self.paused = p,
             Action::Save => self.save_game(None, false),
+            Action::Tech(v) => self.show_tech = v,
+            Action::Diplomacy(v) => self.show_diplo = v,
             Action::FriendlyFire(yes) => {
                 if let Some(cmd) = self.friendly_confirm.take() {
                     if yes {
+                        if matches!(cmd, Command::LaunchNuke { .. }) {
+                            self.tool = None;
+                        }
                         self.backend.send(cmd);
                     }
                 }
@@ -633,8 +680,17 @@ impl App {
         self.backend.is_local() || self.server.is_some()
     }
 
+    fn autosave(&mut self) {
+        let state = if self.backend.is_local() { self.backend.real_state().cloned() } else { self.server.as_ref().and_then(|s| s.snapshot()) };
+        if let Some(st) = state {
+            if let Err(e) = crate::saves::autosave(&st, !self.backend.is_local(), self.settings.autosave_keep as usize) {
+                self.note(format!("Автосохранение не удалось: {e}"), BAD);
+            }
+        }
+    }
+
     pub fn save_game(&mut self, slot: Option<&str>, quiet: bool) {
-        let state = if self.backend.is_local() { self.backend.state().cloned() } else { self.server.as_ref().and_then(|s| s.snapshot()) };
+        let state = if self.backend.is_local() { self.backend.real_state().cloned() } else { self.server.as_ref().and_then(|s| s.snapshot()) };
         let Some(state) = state else {
             if !quiet {
                 play(Sfx::Error);

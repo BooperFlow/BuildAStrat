@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Текущий формат сохранений.
-pub const SAVE_FORMAT: u32 = 1;
+pub const SAVE_FORMAT: u32 = 2;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SaveFile {
@@ -67,7 +67,7 @@ type Migration = fn(Value) -> Result<Value, String>;
 
 /// `MIGRATIONS[n]` переводит формат n в n+1.
 /// При повышении [`SAVE_FORMAT`] сюда добавляется ровно одна функция.
-pub const MIGRATIONS: &[Migration] = &[v0_to_v1];
+pub const MIGRATIONS: &[Migration] = &[v0_to_v1, v1_to_v2];
 
 /// Формат 0: «голое» состояние игры без обёртки (`buildastrat-server --load`
 /// в ранних версиях и ручные экспорты).
@@ -80,6 +80,21 @@ fn v0_to_v1(state: Value) -> Result<Value, String> {
         "network": false,
         "state": state,
     }))
+}
+
+/// Формат 2 (0.6.0): дерево исследований. В старых мирах всё уже было
+/// доступно — даём игрокам все технологии, кроме ядерного оружия, чтобы
+/// партия продолжилась по прежним правилам.
+fn v1_to_v2(mut v: Value) -> Result<Value, String> {
+    use crate::tech::Tech;
+    let techs: Vec<Value> = Tech::ALL.iter().filter(|t| **t != Tech::NuclearWeapons).map(|t| serde_json::to_value(t).unwrap()).collect();
+    let players = v.pointer_mut("/state/players").and_then(Value::as_array_mut).ok_or("нет списка игроков")?;
+    for p in players {
+        let o = p.as_object_mut().ok_or("игрок — не объект")?;
+        o.entry("techs").or_insert_with(|| Value::Array(techs.clone()));
+    }
+    v["format"] = Value::from(2);
+    Ok(v)
 }
 
 fn detect_format(v: &Value) -> Option<u32> {

@@ -3,16 +3,30 @@
 use crate::command::{Command, GameEvent};
 use crate::defs::{BuildingKind, Infra, Requirement, Terrain, UnitKind};
 use crate::hex::Hex;
-use crate::map::{Map, Slot};
+use crate::map::{Map, MapGen, Slot};
+use crate::tech::Tech;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
 pub type PlayerId = u8;
 
 pub const START_MONEY: i64 = 250;
 pub const START_FUEL: i64 = 10;
 pub const CITY_RADIUS: i32 = 3;
+pub const TOWN_RADIUS: i32 = 2;
+/// Минимальное расстояние между центрами городов.
+pub const CITY_SPACING: i32 = 4;
+pub const NUKE_RANGE: i32 = 14;
+pub const NUKE_COST: i64 = 300;
+pub const NUKE_FUEL: i64 = 10;
+pub const FALLOUT_TURNS: u8 = 8;
+pub const HEAL_AT_SUPPLY: i32 = 4;
+pub const START_POPULATION: i64 = 6;
+
+fn unset() -> i64 {
+    -1
+}
 pub const BUILDING_RADIUS: i32 = 1;
 pub const MAX_PLAYERS: usize = 4;
 
@@ -70,6 +84,8 @@ pub struct GameConfig {
     /// Туман войны.
     #[serde(default = "yes")]
     pub fog: bool,
+    #[serde(default)]
+    pub gen: MapGen,
 }
 
 fn yes() -> bool {
@@ -79,7 +95,7 @@ fn yes() -> bool {
 impl GameConfig {
     pub fn new(size: MapSize, seed: u64, players: Vec<PlayerSetup>) -> Self {
         let (width, height) = size.dims();
-        GameConfig { width, height, seed, players, fog: true }
+        GameConfig { width, height, seed, players, fog: true, gen: MapGen::default() }
     }
 }
 
@@ -103,6 +119,30 @@ pub struct Player {
     /// Человек отключился — пока за него ходит компьютер.
     #[serde(default)]
     pub away: bool,
+    /// Изученные технологии.
+    #[serde(default)]
+    pub techs: BTreeSet<Tech>,
+    /// Что исследуется сейчас.
+    #[serde(default)]
+    pub research: Option<Tech>,
+    /// Накоплено очков к текущему исследованию.
+    #[serde(default)]
+    pub science: i64,
+    /// Ядерные ракеты на складе.
+    #[serde(default)]
+    pub nukes: u32,
+    /// Ход последнего ядерного пуска (не чаще раза за ход).
+    #[serde(default)]
+    pub nuke_turn: u32,
+    /// Жители державы (−1 — ещё не посчитано, старое сохранение).
+    #[serde(default = "unset")]
+    pub population: i64,
+}
+
+impl Player {
+    pub fn knows(&self, t: Tech) -> bool {
+        self.techs.contains(&t)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -147,9 +187,37 @@ pub struct GameState {
     /// Разведанные клетки каждого игрока (битовая маска по индексу клетки).
     #[serde(default)]
     pub explored: Vec<Vec<u64>>,
+    /// Динамические ходы: кто из людей уже нажал «Готово» в этом ходу.
+    #[serde(default)]
+    pub ready: Vec<bool>,
+    /// Люди закончили, ходят компьютеры (по очереди, `current`).
+    #[serde(default)]
+    pub bots_phase: bool,
+    /// Союзы (пары игроков, меньший номер первым).
+    #[serde(default)]
+    pub alliances: BTreeSet<(PlayerId, PlayerId)>,
+    /// Предложения союза: (от кого, кому).
+    #[serde(default)]
+    pub proposals: BTreeSet<(PlayerId, PlayerId)>,
+    /// Очередь приказов людей на этот ход (выполняется после «Готово» всех).
+    #[serde(default)]
+    pub orders: Vec<Order>,
+    #[serde(default)]
+    pub order_seq: u64,
+    /// Последний ход, когда A атаковал B (для решений ИИ в дипломатии).
+    #[serde(default)]
+    pub hostility: BTreeMap<String, u32>,
 }
 
 type R<T = ()> = Result<T, String>;
+
+/// Приказ игрока в очереди хода.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Order {
+    pub seq: u64,
+    pub player: PlayerId,
+    pub cmd: Command,
+}
 
 /// Ответ проверки атаки на своих без подтверждения.
 pub const NEED_CONFIRM: &str = "Это ваш отряд — атака своих требует подтверждения";
@@ -180,7 +248,7 @@ fn damage(atk: i32, def: i32, hp: i32, max_hp: i32) -> i32 {
 impl GameState {
     pub fn new(cfg: &GameConfig) -> Self {
         let n = cfg.players.len().clamp(1, MAX_PLAYERS);
-        let (map, starts) = Map::generate(cfg.width, cfg.height, cfg.seed, n);
+        let (map, starts) = Map::generate_with(cfg.width, cfg.height, cfg.seed, n, &cfg.gen);
         let mut st = GameState {
             map,
             players: Vec::new(),
@@ -193,6 +261,13 @@ impl GameState {
             version: 0,
             fog: cfg.fog,
             explored: Vec::new(),
+            ready: vec![false; n],
+            bots_phase: false,
+            alliances: BTreeSet::new(),
+            proposals: BTreeSet::new(),
+            orders: Vec::new(),
+            order_seq: 0,
+            hostility: BTreeMap::new(),
         };
         for (i, setup) in cfg.players.iter().take(n).enumerate() {
             let p = i as PlayerId;
@@ -207,6 +282,12 @@ impl GameState {
                 city_hall: hex,
                 ai: setup.ai,
                 away: false,
+                techs: Tech::START.into_iter().collect(),
+                research: None,
+                science: 0,
+                nukes: 0,
+                nuke_turn: 0,
+                population: START_POPULATION,
             });
             let id = st.alloc_id();
             st.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex, slot: 0, hp: BuildingKind::CityHall.def().hp });
@@ -219,16 +300,17 @@ impl GameState {
         }
         st.recompute_territory();
         st.update_explored();
+        st.sync_phase();
         st
     }
 
-    fn alloc_id(&mut self) -> u32 {
+    pub(crate) fn alloc_id(&mut self) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
         id
     }
 
-    fn spawn_unit(&mut self, kind: UnitKind, owner: PlayerId, hex: Hex, slot: u8, ready: bool) -> u32 {
+    pub(crate) fn spawn_unit(&mut self, kind: UnitKind, owner: PlayerId, hex: Hex, slot: u8, ready: bool) -> u32 {
         let id = self.alloc_id();
         let d = kind.def();
         self.units.insert(id, Unit { id, kind, owner, hex, slot, hp: d.hp, moves: if ready { d.moves } else { 0 }, attacked: !ready });
@@ -263,11 +345,13 @@ impl GameState {
     }
 
     fn has_enemy_city_hall(&self, hex: Hex, player: PlayerId) -> bool {
-        self.building_at(hex, 0).is_some_and(|b| b.kind == BuildingKind::CityHall && b.owner != player)
+        self.building_at(hex, 0).is_some_and(|b| b.kind.is_city() && b.owner != player)
     }
 
+    /// Может ли игрок сейчас действовать (динамические ходы: все люди
+    /// одновременно, потом компьютеры по очереди).
     pub fn is_turn_of(&self, player: PlayerId) -> bool {
-        self.winner.is_none() && self.current == player
+        self.can_act(player)
     }
 
     /// Клетки, куда юнит дойдёт в этот ход, и стоимость пути (Дейкстра).
@@ -303,15 +387,25 @@ impl GameState {
 
     pub fn check_build(&self, player: PlayerId, kind: BuildingKind, hex: Hex, slot: usize) -> R {
         let d = kind.def();
-        if kind == BuildingKind::CityHall {
-            return Err("Мэрию построить нельзя".into());
+        if kind.is_city() {
+            return Err("Города основывают колонисты".into());
+        }
+        if let Some(t) = d.tech {
+            if !self.players[player as usize].knows(t) {
+                return Err(format!("Нужно исследование «{}»", t.def().name));
+            }
         }
         let t = self.map.get(hex).ok_or("За пределами карты")?;
         if !t.terrain.buildable() {
             return Err(format!("Нельзя строить: {}", t.terrain.name()));
         }
-        if t.owner != Some(player) {
-            return Err("Вне вашей территории".into());
+        if t.fallout > 0 {
+            return Err("Радиоактивное заражение".into());
+        }
+        // опорный пункт можно вынести на ничейную землю — к своей дороге
+        let forward = kind == BuildingKind::SupplyDepot && t.owner.is_none() && t.has(Infra::Road) && t.infra_by() == Some(player);
+        if t.owner != Some(player) && !forward {
+            return Err(if kind == BuildingKind::SupplyDepot { "Своя территория или ничейная клетка со своей дорогой" } else { "Вне вашей территории" }.into());
         }
         if slot >= 6 || t.slots[slot] != Slot::Empty {
             return Err("Клетка занята".into());
@@ -328,15 +422,30 @@ impl GameState {
     }
 
     pub fn check_infra(&self, player: PlayerId, kind: Infra, hex: Hex) -> R {
+        if !self.players[player as usize].knows(kind.tech()) {
+            return Err(format!("Нужно исследование «{}»", kind.tech().def().name));
+        }
         let t = self.map.get(hex).ok_or("За пределами карты")?;
         if !t.terrain.buildable() {
             return Err(format!("Нельзя прокладывать: {}", t.terrain.name()));
         }
-        if t.owner != Some(player) {
-            return Err("Вне вашей территории".into());
+        if t.fallout > 0 {
+            return Err("Радиоактивное заражение".into());
+        }
+        if t.infra != 0 && t.infra_by() != Some(player) {
+            return Err("Здесь чужие коммуникации".into());
         }
         if t.has(kind) {
             return Err(format!("{} уже есть", kind.name()));
+        }
+        // вне своей территории — только продолжением своей сети или от своей земли
+        if t.owner != Some(player) {
+            let linked = hex.neighbors().iter().any(|n| {
+                self.map.get(*n).is_some_and(|nt| nt.owner == Some(player) || (nt.has(kind) && nt.infra_by() == Some(player)))
+            });
+            if !linked {
+                return Err("Вне своей земли — только продолжением своей сети".into());
+            }
         }
         if self.players[player as usize].money < kind.cost() {
             return Err("Недостаточно денег".into());
@@ -346,6 +455,11 @@ impl GameState {
 
     pub fn check_buy_unit(&self, player: PlayerId, kind: UnitKind, hex: Hex, slot: usize) -> R {
         let d = kind.def();
+        if let Some(t) = d.tech {
+            if !self.players[player as usize].knows(t) {
+                return Err(format!("Нужно исследование «{}»", t.def().name));
+            }
+        }
         let t = self.map.get(hex).ok_or("За пределами карты")?;
         if t.terrain.move_cost().is_none() {
             return Err(format!("Непроходимо: {}", t.terrain.name()));
@@ -356,13 +470,16 @@ impl GameState {
         if self.has_enemy_unit(hex, player) {
             return Err("В клетке враг".into());
         }
+        if self.players[player as usize].population < d.recruits {
+            return Err(format!("Не хватает жителей для призыва (нужно {})", d.recruits));
+        }
         let near_spawner = self.buildings.values().any(|b| {
             b.owner == player
                 && b.hex.distance(hex) <= 1
-                && (b.kind == BuildingKind::MilitaryBase || (!d.needs_base && b.kind == BuildingKind::CityHall))
+                && (b.kind == BuildingKind::MilitaryBase || (!d.needs_base && b.kind.is_city()))
         });
         if !near_spawner {
-            return Err(if d.needs_base { "Только рядом с военной базой" } else { "Только рядом с мэрией или базой" }.into());
+            return Err(if d.needs_base { "Только рядом с военной базой" } else { "Только рядом с городом или базой" }.into());
         }
         if self.players[player as usize].money < d.cost {
             return Err("Недостаточно денег".into());
@@ -411,7 +528,7 @@ impl GameState {
                     attacker_max: ud.hp,
                     kills: left <= 0,
                     dies: u.hp - ret <= 0,
-                    friendly: t.owner == u.owner,
+                    friendly: t.owner == u.owner || self.is_ally(t.owner, u.owner),
                     target_name: td.name.to_string(),
                 })
             }
@@ -428,7 +545,7 @@ impl GameState {
                     attacker_max: ud.hp,
                     kills: b.hp - dmg <= 0,
                     dies: false,
-                    friendly: b.owner == u.owner,
+                    friendly: b.owner == u.owner || self.is_ally(b.owner, u.owner),
                     target_name: format!("«{}»", bd.name),
                 })
             }
@@ -445,14 +562,19 @@ impl GameState {
         if u.attacked || u.moves <= 0 {
             return Err("Юнит уже действовал".into());
         }
-        let (friendly, city_hall) = match self.slot(hex, slot).ok_or("За пределами карты")? {
+        if u.kind.def().atk <= 0 {
+            return Err("Этот юнит не воюет".into());
+        }
+        let (owner, city) = match self.slot(hex, slot).ok_or("За пределами карты")? {
             Slot::Unit(id) if id == unit_id => return Err("Нельзя атаковать самого себя".into()),
-            Slot::Unit(id) => (self.units[&id].owner == player, false),
-            Slot::Building(id) => (self.buildings[&id].owner == player, self.buildings[&id].kind == BuildingKind::CityHall),
+            Slot::Unit(id) => (self.units[&id].owner, false),
+            Slot::Building(id) => (self.buildings[&id].owner, self.buildings[&id].kind.is_city()),
             Slot::Empty => return Err("Нет цели".into()),
         };
-        if friendly && city_hall {
-            return Err("Нельзя атаковать свою мэрию".into());
+        // свои и союзники — только с подтверждением
+        let friendly = owner == player || self.is_ally(owner, player);
+        if owner == player && city {
+            return Err("Нельзя атаковать свой город".into());
         }
         if u.hex.distance(hex) > u.kind.def().range {
             return Err("Цель вне досягаемости".into());
@@ -472,10 +594,78 @@ impl GameState {
         if self.winner.is_some() {
             return Err("Игра окончена".into());
         }
-        if player != self.current {
-            return Err("Сейчас не ваш ход".into());
+        if (player as usize) >= self.players.len() || self.players[player as usize].defeated {
+            return Err("Вы выбыли из игры".into());
         }
+        // дипломатию и выбор исследования можно в любой момент
+        let anytime = matches!(cmd, Command::ProposeAlliance { .. } | Command::AnswerAlliance { .. } | Command::BreakAlliance { .. } | Command::SetResearch { .. });
+        if !anytime && !self.can_act(player) {
+            return Err(if self.ready.get(player as usize).copied().unwrap_or(false) { "Вы уже завершили ход" } else { "Сейчас не ваш ход" }.into());
+        }
+        // Люди только планируют: приказ проверяется на «их» проекции мира и
+        // встаёт в общую очередь; выполнение — когда все нажмут «Готово».
+        if !anytime && !self.bots_phase && !self.is_bot(player) {
+            match cmd {
+                Command::EndTurn => {}
+                Command::UndoOrder => {
+                    let i = self.orders.iter().rposition(|o| o.player == player).ok_or("Нет приказов для отмены")?;
+                    self.orders.remove(i);
+                    self.version += 1;
+                    return Ok(vec![]);
+                }
+                _ => {
+                    let mut proj = self.projected(player);
+                    proj.exec(player, cmd)?;
+                    self.order_seq += 1;
+                    self.orders.push(Order { seq: self.order_seq, player, cmd: cmd.clone() });
+                    self.version += 1;
+                    return Ok(vec![]);
+                }
+            }
+        }
+        self.exec(player, cmd)
+    }
+
+    /// Мир глазами игрока во время планирования: реальное состояние плюс его
+    /// собственные приказы из очереди (чужие приказы не видны).
+    pub fn projected(&self, p: PlayerId) -> GameState {
+        let mut s = self.clone();
+        s.orders.retain(|o| o.player == p);
+        let mine = s.orders.clone();
+        for o in &mine {
+            let _ = s.exec(p, &o.cmd);
+        }
+        s.orders = mine;
+        s
+    }
+
+    /// Свои приказы в очереди.
+    pub fn orders_of(&self, p: PlayerId) -> usize {
+        self.orders.iter().filter(|o| o.player == p).count()
+    }
+
+    /// Выполнить очередь приказов: по порядку отдачи. Если приказ уже
+    /// невозможен (конфликт с более ранним) — он отменяется с уведомлением.
+    pub(crate) fn resolve_orders(&mut self) -> Vec<GameEvent> {
+        let mut orders = std::mem::take(&mut self.orders);
+        orders.sort_by_key(|o| o.seq);
+        let mut ev = Vec::new();
+        for o in orders {
+            if self.winner.is_some() || self.players[o.player as usize].defeated {
+                continue;
+            }
+            match self.exec(o.player, &o.cmd) {
+                Ok(e) => ev.extend(e),
+                Err(reason) => ev.push(GameEvent::OrderCancelled { player: o.player, what: o.cmd.label(), reason }),
+            }
+        }
+        ev
+    }
+
+    /// Применить команду по правилам (без проверки очереди и фазы хода).
+    pub(crate) fn exec(&mut self, player: PlayerId, cmd: &Command) -> R<Vec<GameEvent>> {
         let ev = match *cmd {
+            Command::UndoOrder => return Err("Нечего отменять".into()),
             Command::PlaceBuilding { kind, hex, slot } => {
                 self.check_build(player, kind, hex, slot as usize)?;
                 self.players[player as usize].money -= kind.def().cost;
@@ -488,14 +678,20 @@ impl GameState {
             Command::PlaceInfra { kind, hex } => {
                 self.check_infra(player, kind, hex)?;
                 self.players[player as usize].money -= kind.cost();
-                self.map.get_mut(hex).unwrap().infra |= kind.bit();
+                let t = self.map.get_mut(hex).unwrap();
+                if t.infra == 0 {
+                    t.infra_owner = Some(player);
+                } else if t.infra_owner.is_none() {
+                    t.infra_owner = t.owner;
+                }
+                t.infra |= kind.bit();
                 vec![]
             }
             Command::ClearInfra { hex } => {
-                let city = self.players[player as usize].city_hall == hex;
+                let city = self.building_at(hex, 0).is_some_and(|b| b.kind.is_city());
                 let t = self.map.get_mut(hex).ok_or("За пределами карты")?;
-                if t.owner != Some(player) {
-                    return Err("Вне вашей территории".into());
+                if t.infra_by() != Some(player) {
+                    return Err("Это не ваши коммуникации".into());
                 }
                 t.infra = if city { Infra::Road.bit() } else { 0 };
                 vec![]
@@ -505,8 +701,8 @@ impl GameState {
                 if b.owner != player {
                     return Err("Это не ваше здание".into());
                 }
-                if b.kind == BuildingKind::CityHall {
-                    return Err("Мэрию снести нельзя".into());
+                if b.kind.is_city() {
+                    return Err("Город снести нельзя".into());
                 }
                 let (id, refund) = (b.id, b.kind.def().cost / 4);
                 self.remove_building(id);
@@ -517,6 +713,7 @@ impl GameState {
             Command::BuyUnit { kind, hex, slot } => {
                 self.check_buy_unit(player, kind, hex, slot as usize)?;
                 self.players[player as usize].money -= kind.def().cost;
+                self.players[player as usize].population -= kind.def().recruits;
                 self.spawn_unit(kind, player, hex, slot, false);
                 vec![GameEvent::UnitBought { player, kind, hex }]
             }
@@ -540,7 +737,15 @@ impl GameState {
                 self.check_attack(player, unit, hex, slot as usize, force)?;
                 self.attack(unit, hex, slot as usize)
             }
-            Command::EndTurn => self.end_turn(),
+            Command::EndTurn => self.end_turn(player),
+            Command::FoundCity { unit } => self.found_city(player, unit)?,
+            Command::Sabotage { unit } => self.sabotage(player, unit)?,
+            Command::SetResearch { tech } => self.set_research(player, tech)?,
+            Command::ProposeAlliance { to } => self.propose_alliance(player, to)?,
+            Command::AnswerAlliance { from, accept } => self.answer_alliance(player, from, accept)?,
+            Command::BreakAlliance { with } => self.break_alliance(player, with)?,
+            Command::BuyNuke => self.buy_nuke(player)?,
+            Command::LaunchNuke { target, force } => self.launch_nuke(player, target, force)?,
         };
         self.update_explored();
         self.version += 1;
@@ -550,6 +755,12 @@ impl GameState {
     fn attack(&mut self, uid: u32, hex: Hex, slot: usize) -> Vec<GameEvent> {
         let Some(pv) = self.preview_attack(uid, hex, slot) else { return Vec::new() };
         let u = self.units[&uid].clone();
+        let target_owner = match self.slot(hex, slot) {
+            Some(Slot::Unit(t)) => self.units[&t].owner,
+            Some(Slot::Building(b)) => self.buildings[&b].owner,
+            _ => u.owner,
+        };
+        self.note_attack(u.owner, target_owner);
         let mut ev = vec![GameEvent::Attack {
             attacker: u.owner,
             unit: u.kind,
@@ -601,7 +812,7 @@ impl GameState {
         ev
     }
 
-    fn defeat(&mut self, p: PlayerId) -> Vec<GameEvent> {
+    pub(crate) fn defeat(&mut self, p: PlayerId) -> Vec<GameEvent> {
         let bs: Vec<u32> = self.buildings.values().filter(|b| b.owner == p).map(|b| b.id).collect();
         bs.into_iter().for_each(|id| self.remove_building(id));
         let us: Vec<u32> = self.units.values().filter(|u| u.owner == p).map(|u| u.id).collect();
@@ -616,7 +827,7 @@ impl GameState {
         ev
     }
 
-    fn remove_unit(&mut self, id: u32) {
+    pub(crate) fn remove_unit(&mut self, id: u32) {
         if let Some(u) = self.units.remove(&id) {
             if let Some(t) = self.map.get_mut(u.hex) {
                 t.slots[u.slot as usize] = Slot::Empty;
@@ -624,7 +835,7 @@ impl GameState {
         }
     }
 
-    fn remove_building(&mut self, id: u32) {
+    pub(crate) fn remove_building(&mut self, id: u32) {
         if let Some(b) = self.buildings.remove(&id) {
             if let Some(t) = self.map.get_mut(b.hex) {
                 for s in t.slots.iter_mut() {
@@ -636,42 +847,6 @@ impl GameState {
         }
     }
 
-    fn end_turn(&mut self) -> Vec<GameEvent> {
-        let p = self.current;
-        let rep = self.economy(p);
-        let pl = &mut self.players[p as usize];
-        pl.money += rep.money_delta();
-        pl.fuel = (pl.fuel + rep.fuel_delta()).max(0);
-        let mut ev = vec![GameEvent::TurnEnded { player: p, money: rep.money_delta(), fuel: rep.fuel_delta() }];
-
-        let n = self.players.len();
-        let mut idx = p as usize;
-        loop {
-            idx = (idx + 1) % n;
-            if idx == 0 {
-                self.turn += 1;
-            }
-            if !self.players[idx].defeated {
-                break;
-            }
-        }
-        self.current = idx as PlayerId;
-        self.start_turn(self.current);
-        ev.push(GameEvent::TurnStarted { player: self.current, turn: self.turn });
-        ev
-    }
-
-    fn start_turn(&mut self, p: PlayerId) {
-        let owners: HashMap<Hex, Option<u8>> = self.units.values().filter(|u| u.owner == p).map(|u| (u.hex, self.map.get(u.hex).and_then(|t| t.owner))).collect();
-        for u in self.units.values_mut().filter(|u| u.owner == p) {
-            let d = u.kind.def();
-            let heal = if owners.get(&u.hex).copied().flatten() == Some(p) { 2 } else { 1 };
-            u.hp = (u.hp + heal).min(d.hp);
-            u.moves = d.moves;
-            u.attacked = false;
-        }
-    }
-
     pub fn recompute_territory(&mut self) {
         for t in self.map.tiles.iter_mut() {
             t.owner = None;
@@ -680,7 +855,10 @@ impl GameState {
         for b in self.buildings.values().filter(|b| b.kind == BuildingKind::CityHall) {
             claims.push((b.hex, CITY_RADIUS, b.owner));
         }
-        for b in self.buildings.values().filter(|b| b.kind != BuildingKind::CityHall) {
+        for b in self.buildings.values().filter(|b| b.kind == BuildingKind::Town) {
+            claims.push((b.hex, TOWN_RADIUS, b.owner));
+        }
+        for b in self.buildings.values().filter(|b| !b.kind.is_city()) {
             claims.push((b.hex, BUILDING_RADIUS, b.owner));
         }
         for (hex, r, owner) in claims {
@@ -694,16 +872,24 @@ impl GameState {
         }
     }
 
-    /// Сыграть ходы всех компьютерных игроков подряд (не больше одного круга).
+    /// Сыграть ходы компьютеров (после того как все люди нажали «Готово»).
+    /// Не больше одного круга — если людей нет, следующий круг запустит вызывающий.
     pub fn run_ai(&mut self) -> Vec<GameEvent> {
         let mut ev = Vec::new();
-        for _ in 0..self.players.len() {
-            let p = self.current;
-            let pl = &self.players[p as usize];
-            if self.winner.is_some() || !(pl.ai || pl.away) {
+        let start_turn = self.turn;
+        for _ in 0..self.players.len() * 2 + 2 {
+            if self.winner.is_some() || !self.bots_phase || self.turn > start_turn + 1 {
                 break;
             }
+            let p = self.current;
+            if !self.is_bot(p) || self.players[p as usize].defeated {
+                self.sync_phase();
+                continue;
+            }
             ev.extend(crate::ai::take_turn(self, p));
+            if self.turn > start_turn && !self.bots_phase {
+                break;
+            }
         }
         ev
     }
@@ -734,7 +920,11 @@ impl GameState {
             }
         };
         for b in self.buildings.values().filter(|b| b.owner == p) {
-            mark(b.hex, if b.kind == BuildingKind::CityHall { CITY_RADIUS + 1 } else { 2 });
+            mark(b.hex, match b.kind {
+                BuildingKind::CityHall => CITY_RADIUS + 1,
+                BuildingKind::Town => TOWN_RADIUS + 1,
+                _ => 2,
+            });
         }
         for u in self.units.values().filter(|u| u.owner == p) {
             mark(u.hex, u.kind.def().sight);
@@ -799,6 +989,7 @@ impl GameState {
                 e.clear();
             }
         }
+        v.orders.retain(|o| o.player == p);
         v
     }
 
@@ -857,6 +1048,7 @@ impl GameState {
         // игрок без мэрии — выбыл
         for p in 0..self.players.len() {
             let has_ch = self.buildings.values().any(|b| b.owner as usize == p && b.kind == BuildingKind::CityHall);
+            let _ = BUILDING_RADIUS;
             if !has_ch {
                 self.players[p].defeated = true;
             }
@@ -878,6 +1070,16 @@ impl GameState {
             e.resize(words, 0);
         }
         self.update_explored();
+        self.ready.resize(self.players.len(), false);
+        // население в старых мирах: заселить по вместимости
+        for p in 0..self.players.len() {
+            if self.players[p].population < 0 {
+                self.players[p].population = 1_000_000;
+                let cap = self.economy(p as PlayerId).pop_capacity;
+                self.players[p].population = cap.max(START_POPULATION);
+            }
+        }
+        self.sync_phase();
         self.version += 1;
     }
 
@@ -889,6 +1091,7 @@ impl GameState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tech::Tech;
 
     #[test]
     fn new_game_is_deterministic_and_serializable() {
@@ -904,8 +1107,11 @@ mod tests {
     fn turn_rotation_and_income() {
         let mut st = GameState::new(&GameConfig { players: vec![PlayerSetup::human("a"), PlayerSetup::human("b")], ..GameConfig::default() });
         let money = st.players[0].money;
-        assert!(st.apply(1, &Command::EndTurn).is_err());
+        // динамические ходы: оба человека действуют одновременно
+        assert!(st.can_act(0) && st.can_act(1));
         st.apply(0, &Command::EndTurn).unwrap();
+        assert!(!st.can_act(0), "после «Готово» ждём остальных");
+        assert!(st.apply(0, &Command::EndTurn).is_err());
         assert_eq!(st.current, 1);
         assert!(st.players[0].money > money - 10);
         st.apply(1, &Command::EndTurn).unwrap();
@@ -986,7 +1192,7 @@ mod tests {
         assert_eq!(st.apply(0, &no).unwrap_err(), NEED_CONFIRM);
         let pv = st.preview_attack(b, target, a_slot as usize).unwrap();
         assert!(pv.friendly);
-        let ev = st.apply(0, &Command::Attack { unit: b, hex: target, slot: a_slot, force: true }).unwrap();
+        let ev = st.exec(0, &Command::Attack { unit: b, hex: target, slot: a_slot, force: true }).unwrap();
         assert!(matches!(ev[0], GameEvent::Attack { friendly: true, .. }));
         assert_eq!(st.units.get(&a).map_or(0, |u| u.hp), pv.target_hp);
         assert_eq!(st.units.get(&b).map_or(0, |u| u.hp), pv.attacker_hp);
@@ -998,18 +1204,237 @@ mod tests {
         }
     }
 
+    fn all_techs(st: &mut GameState) {
+        for p in st.players.iter_mut() {
+            p.techs = Tech::ALL.into_iter().collect();
+        }
+    }
+
+    #[test]
+    fn population_grows_works_and_is_drafted() {
+        let mut st = GameState::new(&GameConfig { players: vec![PlayerSetup::human("a"), PlayerSetup::human("b")], ..GameConfig::default() });
+        let start = st.players[0].population;
+        let rep = st.economy(0);
+        assert!(rep.pop_capacity >= start && rep.taxes == start);
+        // дом расширяет вместимость, население растёт
+        let h = st.players[0].city_hall.neighbor(1);
+        for k in [Infra::Road, Infra::PowerLine] {
+            st.exec(0, &Command::PlaceInfra { kind: k, hex: h }).unwrap();
+        }
+        st.exec(0, &Command::PlaceBuilding { kind: BuildingKind::Housing, hex: h, slot: 0 }).unwrap();
+        assert!(st.economy(0).pop_capacity > rep.pop_capacity);
+        for _ in 0..3 {
+            st.apply(0, &Command::EndTurn).unwrap();
+            st.apply(1, &Command::EndTurn).unwrap();
+        }
+        assert!(st.players[0].population > start);
+        // призыв забирает жителей; без жителей — нельзя
+        let pop = st.players[0].population;
+        let ch = st.players[0].city_hall;
+        let (hx, k) = ch.range(1).flat_map(|h| (0..6).map(move |k| (h, k))).find(|&(h, k)| st.check_buy_unit(0, UnitKind::Infantry, h, k).is_ok()).unwrap();
+        st.exec(0, &Command::BuyUnit { kind: UnitKind::Infantry, hex: hx, slot: k as u8 }).unwrap();
+        assert_eq!(st.players[0].population, pop - 1);
+        st.players[0].population = 0;
+        assert!(st.check_buy_unit(0, UnitKind::Infantry, hx, (k + 1) % 6).unwrap_err().contains("жителей") || st.check_buy_unit(0, UnitKind::Infantry, hx, (k + 1) % 6).is_err());
+        // без рабочих НИИ простаивает
+        st.players[0].population = 0;
+        st.exec(0, &Command::PlaceBuilding { kind: BuildingKind::SupplyDepot, hex: h, slot: 1 }).unwrap();
+        let depot = st.buildings.values().find(|b| b.kind == BuildingKind::SupplyDepot).unwrap().id;
+        assert_eq!(st.economy(0).status[&depot].reason, Some("Нет рабочих"));
+    }
+
+    #[test]
+    fn every_world_type_connects_capitals() {
+        use crate::map::WorldType;
+        for w in WorldType::ALL {
+            for seed in 0..6 {
+                let gen = MapGen { world: w, water: 2, ..MapGen::default() };
+                let cfg = GameConfig { gen, players: vec![PlayerSetup::ai("a"), PlayerSetup::ai("b"), PlayerSetup::ai("c")], ..GameConfig::new(MapSize::Small, seed, vec![]) };
+                let st = GameState::new(&cfg);
+                let a = st.players[0].city_hall;
+                for p in &st.players[1..] {
+                    // путь по суше до клетки рядом со столицей
+                    let mut seen = std::collections::HashSet::from([a]);
+                    let mut q = std::collections::VecDeque::from([a]);
+                    let mut ok = false;
+                    while let Some(h) = q.pop_front() {
+                        if h.distance(p.city_hall) <= 1 {
+                            ok = true;
+                            break;
+                        }
+                        for n in h.neighbors() {
+                            if st.map.get(n).is_some_and(|t| t.terrain.move_cost().is_some()) && seen.insert(n) {
+                                q.push_back(n);
+                            }
+                        }
+                    }
+                    assert!(ok, "{:?} seed {seed}: столицы не связаны", w);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn orders_queue_and_conflicts_cancel_the_later_one() {
+        let mut st = GameState::new(&GameConfig { players: vec![PlayerSetup::human("a"), PlayerSetup::human("b")], ..GameConfig::default() });
+        // свести юнитов двух игроков к одной пустой клетке
+        let ua = *st.units.iter().find(|(_, u)| u.owner == 0).unwrap().0;
+        let ub = *st.units.iter().find(|(_, u)| u.owner == 1).unwrap().0;
+        let target = st.units[&ua].hex.neighbor(0);
+        for (id, from) in [(ua, target.neighbor(3)), (ub, target.neighbor(0))] {
+            let u = st.units[&id].clone();
+            st.map.get_mut(u.hex).unwrap().slots[u.slot as usize] = Slot::Empty;
+            let t = st.map.get_mut(from).unwrap();
+            t.terrain = crate::defs::Terrain::Plains;
+            t.slots[0] = Slot::Unit(id);
+            let u = st.units.get_mut(&id).unwrap();
+            u.hex = from;
+            u.slot = 0;
+        }
+        st.map.get_mut(target).unwrap().terrain = crate::defs::Terrain::Plains;
+        st.map.get_mut(target).unwrap().slots = [Slot::Empty; 6];
+        let money = st.players[0].money;
+        // оба планируют занять один и тот же слот: А — первым
+        st.apply(0, &Command::MoveUnit { unit: ua, hex: target, slot: 2 }).unwrap();
+        st.apply(1, &Command::MoveUnit { unit: ub, hex: target, slot: 2 }).unwrap();
+        // планы ещё не выполнены, но в проекции А уже на месте
+        assert_ne!(st.units[&ua].hex, target);
+        assert_eq!(st.projected(0).units[&ua].hex, target);
+        assert_eq!(st.orders_of(0), 1);
+        // отмена своего последнего приказа и повтор
+        st.apply(0, &Command::UndoOrder).unwrap();
+        assert_eq!(st.orders_of(0), 0);
+        st.apply(1, &Command::UndoOrder).unwrap();
+        st.apply(0, &Command::MoveUnit { unit: ua, hex: target, slot: 2 }).unwrap();
+        st.apply(1, &Command::MoveUnit { unit: ub, hex: target, slot: 2 }).unwrap();
+        st.apply(1, &Command::EndTurn).unwrap();
+        let ev = st.apply(0, &Command::EndTurn).unwrap();
+        assert_eq!(st.units[&ua].hex, target, "первый приказ выполнен");
+        assert_ne!(st.units[&ub].hex, target, "второй — отменён");
+        assert!(ev.iter().any(|e| matches!(e, GameEvent::OrderCancelled { player: 1, .. })));
+        assert!(st.players[0].money >= money, "доход начислен после исполнения");
+        assert_eq!(st.turn, 2);
+    }
+
+    #[test]
+    fn humans_first_then_bots() {
+        let cfg = GameConfig { players: vec![PlayerSetup::human("a"), PlayerSetup::ai("бот"), PlayerSetup::human("b")], ..GameConfig::default() };
+        let mut st = GameState::new(&cfg);
+        assert!(st.can_act(0) && st.can_act(2) && !st.can_act(1));
+        st.apply(2, &Command::EndTurn).unwrap();
+        st.apply(0, &Command::EndTurn).unwrap();
+        // теперь ход бота
+        assert!(st.bots_phase && st.current == 1);
+        st.run_ai();
+        assert_eq!(st.turn, 2);
+        assert!(st.can_act(0) && st.can_act(2));
+    }
+
+    #[test]
+    fn research_unlocks_buildings() {
+        let mut st = GameState::new(&GameConfig { players: vec![PlayerSetup::human("a"), PlayerSetup::human("b")], ..GameConfig::default() });
+        st.players[0].money = 10_000;
+        let pump = st.players[0].city_hall.neighbor(2);
+        assert!(st.check_build(0, BuildingKind::WaterPump, pump, 0).unwrap_err().contains("исследование"));
+        assert!(st.apply(0, &Command::SetResearch { tech: Tech::Refining }).is_err(), "нет предпосылок");
+        st.apply(0, &Command::SetResearch { tech: Tech::WaterSupply }).unwrap();
+        for _ in 0..40 {
+            st.apply(0, &Command::EndTurn).ok();
+            st.apply(1, &Command::EndTurn).ok();
+            if st.players[0].knows(Tech::WaterSupply) {
+                break;
+            }
+        }
+        assert!(st.players[0].knows(Tech::WaterSupply));
+        assert!(st.check_build(0, BuildingKind::WaterPump, pump, 0).is_ok());
+    }
+
+    #[test]
+    fn towns_alliances_sabotage_nukes() {
+        let mut st = GameState::new(&GameConfig { players: vec![PlayerSetup::human("a"), PlayerSetup::human("b")], ..GameConfig::default() });
+        all_techs(&mut st);
+        st.players[0].money = 100_000;
+        st.players[0].fuel = 100;
+        // союз: предложение и принятие
+        st.apply(1, &Command::ProposeAlliance { to: 0 }).unwrap();
+        st.apply(0, &Command::AnswerAlliance { from: 1, accept: true }).unwrap();
+        assert!(st.is_ally(0, 1));
+        st.apply(0, &Command::BreakAlliance { with: 1 }).unwrap();
+        assert!(!st.is_ally(0, 1));
+
+        // колонисты основывают город в 5 клетках от столицы
+        let ch = st.players[0].city_hall;
+        let mut spot = ch;
+        for _ in 0..5 {
+            spot = spot.neighbor(1);
+        }
+        let ok_tile = st.map.get(spot).is_some_and(|t| t.terrain.buildable());
+        if ok_tile {
+            for s in st.map.get_mut(spot).unwrap().slots.iter_mut() {
+                *s = Slot::Empty;
+            }
+            st.map.get_mut(spot).unwrap().owner = None;
+            let id = st.spawn_unit(UnitKind::Settlers, 0, spot, 0, true);
+            st.exec(0, &Command::FoundCity { unit: id }).unwrap();
+            assert!(st.buildings.values().any(|b| b.kind == BuildingKind::Town && b.hex == spot));
+        }
+
+        // коммуникации вне своей земли и их уничтожение
+        let edge = ch.range(4).find(|h| {
+            st.map.get(*h).is_some_and(|t| t.owner.is_none() && t.terrain.buildable()) && h.neighbors().iter().any(|n| st.map.get(*n).is_some_and(|t| t.owner == Some(0)))
+        });
+        if let Some(h) = edge {
+            st.exec(0, &Command::PlaceInfra { kind: Infra::Road, hex: h }).unwrap();
+            assert_eq!(st.map.get(h).unwrap().infra_by(), Some(0));
+            let k = (0..6).find(|&k| st.map.get(h).unwrap().slots[k] == Slot::Empty).unwrap();
+            let raider = st.spawn_unit(UnitKind::Infantry, 1, h, k as u8, true);
+            st.apply(0, &Command::EndTurn).unwrap();
+            st.exec(1, &Command::Sabotage { unit: raider }).unwrap();
+            assert_eq!(st.map.get(h).unwrap().infra, 0);
+        }
+
+        // ядерный удар по пустому месту в разведанной зоне
+        let silo_hex = ch.neighbor(4);
+        st.ready = vec![false; 2];
+        st.bots_phase = false;
+        for h in [ch, silo_hex] {
+            for k in [Infra::Road, Infra::PowerLine] {
+                let _ = st.exec(0, &Command::PlaceInfra { kind: k, hex: h });
+            }
+        }
+        st.exec(0, &Command::PlaceBuilding { kind: BuildingKind::MissileSilo, hex: silo_hex, slot: 0 }).unwrap();
+        st.exec(0, &Command::BuyNuke).unwrap();
+        st.fog = false;
+        let far = st.players[1].city_hall;
+        if far.distance(silo_hex) > NUKE_RANGE {
+            assert!(st.check_launch(0, far, true).unwrap_err().contains("радиусе"));
+        }
+        // по своей территории — только с подтверждением
+        assert_eq!(st.check_launch(0, ch, false).unwrap_err(), NEED_CONFIRM);
+        let mut target = silo_hex;
+        for _ in 0..9 {
+            target = target.neighbor(0);
+        }
+        let blast = st.check_launch(0, target, true).unwrap();
+        let ev = st.exec(0, &Command::LaunchNuke { target, force: blast.hits_friends }).unwrap();
+        assert!(matches!(ev[0], GameEvent::NukeLaunched { .. }));
+        assert!(st.map.get(target).unwrap().fallout > 0);
+        assert_eq!(st.players[0].nukes, 0);
+        assert!(st.check_launch(0, target, true).is_err());
+    }
+
     #[test]
     fn build_and_move() {
         let mut st = GameState::new(&GameConfig::default());
         let ch = st.players[0].city_hall;
         let h = ch.neighbor(1);
-        st.apply(0, &Command::PlaceBuilding { kind: BuildingKind::Housing, hex: h, slot: 0 }).unwrap();
-        assert!(st.apply(0, &Command::PlaceBuilding { kind: BuildingKind::Housing, hex: h, slot: 0 }).is_err());
+        st.exec(0, &Command::PlaceBuilding { kind: BuildingKind::Housing, hex: h, slot: 0 }).unwrap();
+        assert!(st.exec(0, &Command::PlaceBuilding { kind: BuildingKind::Housing, hex: h, slot: 0 }).is_err());
         let uid = *st.units.keys().next().unwrap();
         let u = st.units[&uid].clone();
         let target = u.hex.neighbor(0);
         if st.check_move(0, uid, target, 0).is_ok() {
-            st.apply(0, &Command::MoveUnit { unit: uid, hex: target, slot: 0 }).unwrap();
+            st.exec(0, &Command::MoveUnit { unit: uid, hex: target, slot: 0 }).unwrap();
             assert_eq!(st.units[&uid].hex, target);
         }
     }

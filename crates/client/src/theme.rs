@@ -17,6 +17,9 @@ pub const WATER: Color = Color::new(0.32, 0.62, 1.0, 1.0);
 pub const CRUDE: Color = Color::new(0.18, 0.16, 0.15, 1.0);
 pub const FUEL: Color = Color::new(1.0, 0.56, 0.16, 1.0);
 pub const COIN: Color = Color::new(1.0, 0.80, 0.26, 1.0);
+/// Подсветка союзников.
+pub const ALLY: Color = Color::new(0.45, 0.95, 0.55, 1.0);
+pub const SCIENCE: Color = Color::new(0.45, 0.8, 1.0, 1.0);
 pub const OCEAN: Color = Color::new(0.06, 0.13, 0.21, 1.0);
 
 pub fn rgb(c: [u8; 3]) -> Color {

@@ -14,6 +14,7 @@ mod gfx;
 mod icons;
 mod menu;
 mod netinfo;
+mod panels;
 mod render;
 mod saves;
 mod settings;
@@ -68,9 +69,12 @@ impl Shell {
         }
         let gfx = Gfx::load();
         // сохранения прошлых версий переписываются в текущий формат (копии — в saves/backup)
+        let moved = saves::migrate_location();
         let upgraded = saves::upgrade_all();
         let mut menu = Menu::new(&settings);
-        if upgraded > 0 {
+        if moved > 0 {
+            menu.info(format!("Сохранения перенесены в папку игры: {moved}"));
+        } else if upgraded > 0 {
             menu.info(format!("Сохранения обновлены до версии {}: {upgraded} (старые копии — в saves/backup)", updater::VERSION));
         }
         let mut shell = Shell { audio: None, gfx, settings, updater, menu, screen: Screen::Menu, settings_ui: None };
@@ -360,12 +364,45 @@ fn debug_screen(shell: &mut Shell) {
                 u.slot = free as u8;
                 cmd = Some((u2, buildastrat_core::Command::Attack { unit: u2, hex: target, slot: state.units[&a].slot, force: true }, target));
             }
+            b.refresh_view();
             let mut app = App::new(b, shell.gfx.clone(), shell.settings.clone(), None);
             if let Some((u2, c, target)) = cmd {
                 app.selection = game::Selection::Unit(u2);
                 app.friendly_confirm = Some(c);
                 app.floaters.push(game::Floater { pos: view::hex_center(target.neighbor(0)), text: "−5".into(), color: Color::new(1.0, 0.3, 0.25, 1.0), born: 0.0 });
             }
+            shell.screen = Screen::Game(Box::new(app));
+        }
+        Ok("tech") | Ok("diplo") | Ok("orders") => {
+            let which = std::env::var("BUILDASTRAT_SCREEN").unwrap_or_default();
+            let cfg = buildastrat_core::GameConfig {
+                players: vec![
+                    buildastrat_core::PlayerSetup::human("Синие"),
+                    buildastrat_core::PlayerSetup::ai("Красные"),
+                    buildastrat_core::PlayerSetup::human("Зелёные"),
+                ],
+                ..Default::default()
+            };
+            let mut b = Backend::local(&cfg);
+            if let Backend::Local { state, .. } = &mut b {
+                let me = &mut state.players[0];
+                me.techs.extend([buildastrat_core::tech::Tech::WaterSupply, buildastrat_core::tech::Tech::OilDrilling, buildastrat_core::tech::Tech::MilitaryScience]);
+                me.research = Some(buildastrat_core::tech::Tech::Refining);
+                me.science = 30;
+                state.alliances.insert((0, 1));
+                state.proposals.insert((2, 0));
+            }
+            if which == "orders" {
+                // запланировать постройку и движение
+                let st = b.state().unwrap().clone();
+                let ch = st.players[0].city_hall;
+                b.send(buildastrat_core::Command::PlaceInfra { kind: buildastrat_core::Infra::Road, hex: ch.neighbor(1) });
+                b.send(buildastrat_core::Command::PlaceBuilding { kind: buildastrat_core::BuildingKind::ResearchLab, hex: ch.neighbor(1), slot: 0 });
+            }
+            b.refresh_view();
+            let mut app = App::new(b, shell.gfx.clone(), shell.settings.clone(), None);
+            app.show_tech = which == "tech";
+            app.show_diplo = which == "diplo";
             shell.screen = Screen::Game(Box::new(app));
         }
         Ok("loadonly") => {

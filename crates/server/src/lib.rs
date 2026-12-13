@@ -38,6 +38,10 @@ pub struct ServerConfig {
     pub load: Option<Box<GameState>>,
     /// Пароль комнаты (пусто — без пароля, но канал всё равно зашифрован).
     pub password: String,
+    /// Настройки генерации карты.
+    pub gen: buildastrat_core::map::MapGen,
+    /// Куда сохранять партию после каждого хода (выделенный сервер).
+    pub autosave: Option<std::path::PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -53,6 +57,8 @@ impl Default for ServerConfig {
             log: true,
             load: None,
             password: String::new(),
+            gen: Default::default(),
+            autosave: None,
         }
     }
 }
@@ -188,6 +194,7 @@ impl Server {
             send(&mut self.conns[idx].writer, &ServerMsg::Welcome { you: pid8, token });
             let st = self.state.as_mut().unwrap();
             st.players[pid].away = false;
+            st.sync_phase();
             self.publish(vec![GameEvent::PlayerReturned { player: pid8 }]);
             return;
         }
@@ -258,7 +265,7 @@ impl Server {
                 }
                 setups.push(PlayerSetup::ai(format!("Компьютер {}", i + 1)));
             }
-            GameState::new(&GameConfig { fog: self.cfg.fog, ..GameConfig::new(self.cfg.map, self.cfg.seed, setups) })
+            GameState::new(&GameConfig { fog: self.cfg.fog, gen: self.cfg.gen, ..GameConfig::new(self.cfg.map, self.cfg.seed, setups) })
         };
         self.tokens = (0..st.players.len()).map(|_| new_token()).collect();
         let events = st.run_ai();
@@ -277,10 +284,22 @@ impl Server {
         if let Ok(mut s) = self.shared.lock() {
             *s = Some(st.clone());
         }
-        let ev = ServerMsg::Events(events);
+        // выделенный сервер: сохранять партию в начале каждого хода
+        if let Some(path) = &self.cfg.autosave {
+            if events.iter().any(|e| matches!(e, GameEvent::TurnStarted { .. })) {
+                let f = buildastrat_core::save::SaveFile::new(st.clone(), env!("CARGO_PKG_VERSION"), 0, format!("Сервер: ход {}", st.turn), true);
+                let tmp = path.with_extension("tmp");
+                if std::fs::write(&tmp, f.to_json()).is_ok() {
+                    let _ = std::fs::rename(&tmp, path);
+                }
+            }
+        }
         for c in self.conns.iter_mut().filter(|c| c.alive) {
             let Some(p) = c.pid else { continue };
-            send(&mut c.writer, &ServerMsg::Snapshot(Box::new(st.view_for(p))));
+            let mine: Vec<GameEvent> = events.iter().filter(|e| !matches!(e, GameEvent::OrderCancelled { player, .. } if *player != p)).cloned().collect();
+            let ev = ServerMsg::Events(mine);
+            // проекция: мир + свои приказы в очереди, с туманом войны
+            send(&mut c.writer, &ServerMsg::Snapshot(Box::new(st.projected(p).view_for(p))));
             send(&mut c.writer, &ev);
         }
     }
@@ -334,6 +353,14 @@ pub fn start(cfg: ServerConfig) -> std::io::Result<ServerHandle> {
                         Err(e) => send(&mut srv.conns[idx].writer, &ServerMsg::Rejected(e)),
                     }
                 }
+                Ev::Msg(idx, ClientMsg::SetBots(n)) => {
+                    let host = srv.conns.iter().position(|c| c.alive);
+                    if srv.state.is_none() && srv.cfg.load.is_none() && host == Some(idx) {
+                        // людей и ботов вместе — не больше 4
+                        srv.cfg.ai = n.min(buildastrat_core::state::MAX_PLAYERS - srv.alive());
+                        srv.broadcast_lobby();
+                    }
+                }
                 Ev::Msg(_, ClientMsg::Hello { .. }) => {}
                 Ev::Gone(idx) => {
                     if !srv.conns[idx].alive {
@@ -345,6 +372,7 @@ pub fn start(cfg: ServerConfig) -> std::io::Result<ServerHandle> {
                     match (srv.state.as_mut(), pid) {
                         (Some(st), Some(p)) => {
                             st.players[p as usize].away = true;
+                            st.sync_phase();
                             let mut events = vec![GameEvent::PlayerLeft { player: p }];
                             events.extend(st.run_ai());
                             srv.publish(events);
