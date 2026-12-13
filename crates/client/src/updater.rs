@@ -37,6 +37,7 @@ impl UpdateStatus {
             UpdateStatus::Checking => "Проверка обновлений…".into(),
             UpdateStatus::UpToDate => "Установлена последняя версия".into(),
             UpdateStatus::Downloading(v) => format!("Загрузка {v}…"),
+            UpdateStatus::Ready(v) if cfg!(target_os = "android") => format!("Версия {v} загружена — нажмите «Установить»"),
             UpdateStatus::Ready(v) => format!("Версия {v} загружена — перезапустите игру"),
             UpdateStatus::Failed(e) => format!("Ошибка обновления: {e}"),
         }
@@ -100,14 +101,17 @@ fn install(tmp: &Path, exe: &Path) -> Result<(), String> {
     std::fs::rename(tmp, exe).map_err(|e| format!("нет прав на запись: {e}"))
 }
 
-/// Android: проверить версию; APK скачает браузер, установка — системным окном.
+/// Android: проверить версию и сразу скачать APK в фоне; установка — по кнопке
+/// «Установить» через системное окно подтверждения.
 #[cfg(target_os = "android")]
-fn run_android(apk: &Arc<Mutex<Option<String>>>) -> Result<UpdateStatus, String> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+fn run_android(st: &Arc<Mutex<UpdateStatus>>, apk: &Arc<Mutex<Option<String>>>) -> Result<UpdateStatus, String> {
+    // для проверки обновления на тестовой сборке адрес и версию можно подменить при компиляции
+    let url = option_env!("BUILDASTRAT_UPDATE_API").map(String::from).unwrap_or_else(|| format!("https://api.github.com/repos/{REPO}/releases/latest"));
+    let current = option_env!("BUILDASTRAT_FAKE_VERSION").unwrap_or(VERSION);
     let body = crate::android::http_get(&url)?;
     let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
     let tag = json["tag_name"].as_str().ok_or("нет tag_name")?.to_string();
-    if parse_ver(&tag) <= parse_ver(VERSION) {
+    if parse_ver(&tag) <= parse_ver(current) {
         return Ok(UpdateStatus::UpToDate);
     }
     let asset_url = json["assets"]
@@ -116,8 +120,20 @@ fn run_android(apk: &Arc<Mutex<Option<String>>>) -> Result<UpdateStatus, String>
         .and_then(|x| x["browser_download_url"].as_str())
         .ok_or("в релизе нет APK")?
         .to_string();
-    *apk.lock().unwrap() = Some(asset_url);
-    Ok(UpdateStatus::Ready(tag))
+    *apk.lock().unwrap() = Some(asset_url.clone());
+    crate::android::update_download(&asset_url)?;
+    loop {
+        let state = crate::android::update_state();
+        if state == "ready" {
+            return Ok(UpdateStatus::Ready(tag));
+        }
+        if let Some(e) = state.strip_prefix("fail: ") {
+            return Err(e.to_string());
+        }
+        let pct = (crate::android::update_progress() * 100.0).round();
+        *st.lock().unwrap() = UpdateStatus::Downloading(format!("{tag} — {pct}%"));
+        thread::sleep(std::time::Duration::from_millis(300));
+    }
 }
 
 #[allow(dead_code)]
@@ -174,8 +190,9 @@ impl Updater {
             let apk = self.apk_url.clone();
             let _ = exe;
             thread::spawn(move || {
-                let res = run_android(&apk).unwrap_or_else(UpdateStatus::Failed);
+                let res = run_android(&st, &apk).unwrap_or_else(UpdateStatus::Failed);
                 *st.lock().unwrap() = res;
+                crate::android::detach_thread();
             });
         }
         #[cfg(not(target_os = "android"))]
@@ -193,11 +210,9 @@ impl Updater {
     pub fn restart(&self) -> String {
         #[cfg(target_os = "android")]
         {
-            // скачать APK браузером; затем Android предложит установить
-            return match self.apk_url.lock().unwrap().clone() {
-                Some(u) => crate::android::open_url(&u).err().unwrap_or_else(|| "Скачивается обновление — установите его из уведомления".into()),
-                None => "Ссылка на обновление не найдена".into(),
-            };
+            // APK уже скачан: системное окно «Установить обновление?»
+            let e = crate::android::update_install();
+            return if e.is_empty() { "Подтвердите установку обновления в окне Android".into() } else { e };
         }
         #[allow(unreachable_code)]
         let Some(exe) = &self.exe else { return "неизвестен путь к игре".into() };

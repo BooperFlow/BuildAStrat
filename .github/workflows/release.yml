@@ -44,7 +44,8 @@ jobs:
           KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
         run: |
-          [ -n "$KS_B64" ] || { echo "Нет секрета ANDROID_KEYSTORE_B64"; exit 1; }
+          # без секретов APK не подписать: релиз выйдет без него (APK можно дозалить: gh release upload)
+          if [ -z "$KS_B64" ]; then echo "::warning::Нет секрета ANDROID_KEYSTORE_B64 — APK не войдёт в релиз"; exit 0; fi
           echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
           printf '%s' "$KS_PASS" > "$RUNNER_TEMP/ks.pass"
           mkdir -p dist
@@ -57,6 +58,7 @@ jobs:
         with:
           name: apk
           path: dist/buildastrat-android.apk
+          if-no-files-found: ignore
 
   build:
     needs: android
@@ -77,6 +79,7 @@ jobs:
       - name: Windows (кросс-компиляция)
         run: cargo build --release --target x86_64-pc-windows-gnu -p buildastrat -p buildastrat-server
       - uses: actions/download-artifact@v4
+        continue-on-error: true   # APK нет, если не заданы секреты подписи
         with:
           name: apk
           path: dist

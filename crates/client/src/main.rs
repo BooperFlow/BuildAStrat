@@ -250,11 +250,13 @@ impl Shell {
 
     fn update_banner(&mut self, upd: &UpdateStatus) {
         let UpdateStatus::Ready(v) = upd else { return };
-        let w = 460.0;
-        let r = Rect::new((uw() - w) / 2.0, 46.0, w, 46.0);
+        let w = 460.0_f32.min(uw() - 12.0);
+        let y = if compact() { 78.0 } else { 46.0 };
+        let r = Rect::new((uw() - w) / 2.0, y, w, 46.0);
         panel(r);
-        self.gfx.text(&format!("Загружена новая версия {v}"), r.x + 16.0, r.y + 29.0, 15, GILT, true);
-        if self.gfx.button(Rect::new(r.x + w - 160.0, r.y + 8.0, 148.0, 30.0), "Перезапустить", true) {
+        self.gfx.text(&format!("Загружена версия {v}"), r.x + 16.0, r.y + 29.0, 15, GILT, true);
+        let label = if cfg!(target_os = "android") { "Установить" } else { "Перезапустить" };
+        if self.gfx.button(Rect::new(r.x + w - 160.0, r.y + 8.0, 148.0, 30.0), label, true) {
             let e = self.updater.restart();
             self.menu.error(e);
         }

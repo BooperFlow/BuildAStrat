@@ -53,7 +53,8 @@ pub fn files_dir() -> Option<std::path::PathBuf> {
     }
 }
 
-/// Открыть ссылку (браузер скачает APK обновления).
+/// Открыть ссылку в браузере.
+#[allow(dead_code)]
 pub fn open_url(url: &str) -> Result<(), String> {
     unsafe {
         let env = attach_jni_env();
@@ -98,12 +99,6 @@ pub fn http_get(url: &str) -> Result<String, String> {
             let text = call_obj(env, sc, "next", "()Ljava/lang/String;")?;
             Ok(to_string(env, text))
         })();
-        // отцепить поток от JVM, иначе при выходе из потока Android упадёт
-        let mut vm: *mut ndk_sys::JavaVM = std::ptr::null_mut();
-        (**env).GetJavaVM.unwrap()(env, &mut vm);
-        if !vm.is_null() {
-            (**vm).DetachCurrentThread.unwrap()(vm);
-        }
         res
     }
 }
@@ -133,5 +128,66 @@ pub fn safe_insets() -> Option<[f32; 4]> {
         (**env).GetIntArrayRegion.unwrap()(env, arr as _, 0, 4, v.as_mut_ptr());
         check(env).ok()?;
         Some(v.map(|x| x as f32))
+    }
+}
+
+/// Отцепить фоновый поток от JVM (вызвать перед его завершением, иначе Android упадёт).
+pub fn detach_thread() {
+    unsafe {
+        let env = attach_jni_env();
+        let mut vm: *mut ndk_sys::JavaVM = std::ptr::null_mut();
+        (**env).GetJavaVM.unwrap()(env, &mut vm);
+        if !vm.is_null() {
+            (**vm).DetachCurrentThread.unwrap()(vm);
+        }
+    }
+}
+
+unsafe fn method(env: *mut JNIEnv, name: &str, sig: &str) -> ndk_sys::jmethodID {
+    let cls = (**env).GetObjectClass.unwrap()(env, ACTIVITY);
+    (**env).GetMethodID.unwrap()(env, cls, cstr(name).as_ptr(), cstr(sig).as_ptr())
+}
+
+/// Начать фоновую загрузку APK обновления.
+pub fn update_download(url: &str) -> Result<(), String> {
+    unsafe {
+        let env = attach_jni_env();
+        let m = method(env, "basUpdateDownload", "(Ljava/lang/String;)V");
+        check(env)?;
+        (**env).CallVoidMethod.unwrap()(env, ACTIVITY, m, jstr(env, url));
+        check(env)
+    }
+}
+
+/// Состояние загрузки: idle / downloading / ready / installing / installed / fail: …
+pub fn update_state() -> String {
+    unsafe {
+        let env = attach_jni_env();
+        call_obj(env, ACTIVITY, "basUpdateState", "()Ljava/lang/String;").map(|s| to_string(env, s)).unwrap_or_else(|e| format!("fail: {e}"))
+    }
+}
+
+/// Доля скачанного, 0..1.
+pub fn update_progress() -> f32 {
+    unsafe {
+        let env = attach_jni_env();
+        let m = method(env, "basUpdateProgress", "()F");
+        if check(env).is_err() {
+            return 0.0;
+        }
+        let v = (**env).CallFloatMethod.unwrap()(env, ACTIVITY, m);
+        if check(env).is_err() {
+            return 0.0;
+        }
+        v
+    }
+}
+
+/// Запустить установку скачанного APK (Android покажет окно подтверждения).
+/// Пустая строка — установка пошла, иначе текст для игрока.
+pub fn update_install() -> String {
+    unsafe {
+        let env = attach_jni_env();
+        call_obj(env, ACTIVITY, "basUpdateInstall", "()Ljava/lang/String;").map(|s| to_string(env, s)).unwrap_or_else(|e| e)
     }
 }
