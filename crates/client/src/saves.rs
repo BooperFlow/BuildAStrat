@@ -94,6 +94,47 @@ pub fn list() -> Vec<SaveInfo> {
     out
 }
 
+/// Переписать старые сохранения на диске в формат текущей версии.
+/// Оригинал каждого файла сначала копируется в `saves/backup/`. Файлы из более
+/// новых версий и нечитаемые файлы не трогаются. Возвращает число обновлённых.
+pub fn upgrade_all() -> usize {
+    saves_dir().map_or(0, |d| upgrade_all_in(&d))
+}
+
+pub fn upgrade_all_in(dir: &std::path::Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    let mut n = 0;
+    for path in rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")) {
+        let Ok(raw) = std::fs::read_to_string(&path) else { continue };
+        // быстрая проверка: уже текущая версия — пропустить
+        let head: Option<(u64, String)> = serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|v| Some((v.get("format")?.as_u64()?, v.get("game_version").and_then(|g| g.as_str()).unwrap_or("").to_string())));
+        if let Some((fmt, ver)) = &head {
+            if *fmt == buildastrat_core::save::SAVE_FORMAT as u64 && ver == crate::updater::VERSION {
+                continue;
+            }
+        }
+        let Ok(mut f) = parse_save(&raw) else { continue }; // новее или испорчен — не трогаем
+        let old_ver = head.map(|h| h.1).filter(|v| !v.is_empty()).unwrap_or_else(|| "old".into());
+        let backup_dir = dir.join("backup");
+        if std::fs::create_dir_all(&backup_dir).is_err() {
+            continue;
+        }
+        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let backup = backup_dir.join(format!("{stem}.v{old_ver}.json"));
+        if !backup.exists() && std::fs::write(&backup, &raw).is_err() {
+            continue; // без резервной копии не переписываем
+        }
+        f.game_version = crate::updater::VERSION.into();
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, f.to_json()).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// «5 мин назад» — без часовых поясов.
 pub fn ago(ts: u64) -> String {
     let d = now().saturating_sub(ts);
@@ -109,6 +150,31 @@ pub fn ago(ts: u64) -> String {
 mod tests {
     use super::*;
     use buildastrat_core::{Command, GameConfig};
+
+    #[test]
+    fn old_saves_are_upgraded_in_place_with_backup() {
+        let dir = std::env::temp_dir().join(format!("bas-upg-{}", std::process::id()));
+        let saves = dir.join("buildastrat/saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/saves");
+        std::fs::copy(fixtures.join("v1_game-0.3.0_turn2.json"), saves.join("old.json")).unwrap();
+        std::fs::copy(fixtures.join("v0_bare-state_pre-0.3.json"), saves.join("bare.json")).unwrap();
+        std::fs::write(saves.join("future.json"), r#"{"format": 99, "game_version": "9.9.9", "state": {}}"#).unwrap();
+        std::fs::write(saves.join("broken.json"), "мусор").unwrap();
+        upgrade_all_in(&saves);
+        for name in ["old.json", "bare.json"] {
+            let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(saves.join(name)).unwrap()).unwrap();
+            assert_eq!(v["game_version"], crate::updater::VERSION, "{name}");
+            assert_eq!(v["format"], buildastrat_core::save::SAVE_FORMAT);
+        }
+        assert!(saves.join("backup/old.v0.3.0.json").exists());
+        assert!(saves.join("backup/bare.vold.json").exists());
+        assert!(std::fs::read_to_string(saves.join("future.json")).unwrap().contains("9.9.9"));
+        assert_eq!(std::fs::read_to_string(saves.join("broken.json")).unwrap(), "мусор");
+        // повторный запуск ничего не трогает
+        assert_eq!(upgrade_all_in(&saves), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn save_list_load_delete() {

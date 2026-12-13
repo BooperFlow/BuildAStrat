@@ -67,7 +67,12 @@ impl Shell {
             updater.check();
         }
         let gfx = Gfx::load();
-        let menu = Menu::new(&settings);
+        // сохранения прошлых версий переписываются в текущий формат (копии — в saves/backup)
+        let upgraded = saves::upgrade_all();
+        let mut menu = Menu::new(&settings);
+        if upgraded > 0 {
+            menu.info(format!("Сохранения обновлены до версии {}: {upgraded} (старые копии — в saves/backup)", updater::VERSION));
+        }
         let mut shell = Shell { audio: None, gfx, settings, updater, menu, screen: Screen::Menu, settings_ui: None };
         if let Some(addr) = arg("--connect") {
             let name = arg("--name").unwrap_or_else(|| shell.settings.name.clone());

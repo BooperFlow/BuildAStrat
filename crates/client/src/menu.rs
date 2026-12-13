@@ -54,7 +54,7 @@ pub struct Menu {
     saves: Vec<SaveInfo>,
     scroll: f32,
     confirm_delete: Option<PathBuf>,
-    pub error: Option<(String, f64)>,
+    pub error: Option<(String, f64, Color)>,
 }
 
 pub fn random_seed() -> u64 {
@@ -122,7 +122,11 @@ impl Menu {
     }
 
     pub fn error(&mut self, e: impl Into<String>) {
-        self.error = Some((e.into(), get_time()));
+        self.error = Some((e.into(), get_time(), BAD));
+    }
+
+    pub fn info(&mut self, m: impl Into<String>) {
+        self.error = Some((m.into(), get_time(), GOOD));
     }
 
     /// Только для отладочных скриншотов.
@@ -150,12 +154,12 @@ impl Menu {
         g.text(&format!("Версия {VERSION}"), 16.0, uh() - 16.0, 13, TEXT_DIM, false);
         let us = upd.describe();
         g.text(&us, uw() - g.text_w(&us, 13, false) - 16.0, uh() - 16.0, 13, TEXT_DIM, false);
-        if let Some((e, t)) = &self.error {
+        if let Some((e, t, col)) = &self.error {
             if get_time() - t < 8.0 {
                 let w = g.text_w(e, 15, false) + 40.0;
                 let r = Rect::new((uw() - w) / 2.0, uh() - 80.0, w, 40.0);
                 panel(r);
-                g.text_c(e, r.x + r.w / 2.0, r.y + r.h / 2.0, 15, BAD, false);
+                g.text_c(e, r.x + r.w / 2.0, r.y + r.h / 2.0, 15, *col, false);
             }
         }
         out
