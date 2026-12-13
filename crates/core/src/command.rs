@@ -15,7 +15,14 @@ pub enum Command {
     Demolish { hex: Hex, slot: u8 },
     BuyUnit { kind: UnitKind, hex: Hex, slot: u8 },
     MoveUnit { unit: u32, hex: Hex, slot: u8 },
-    Attack { unit: u32, hex: Hex, slot: u8 },
+    /// `force` — подтверждённая атака своих (огонь по своим).
+    Attack {
+        unit: u32,
+        hex: Hex,
+        slot: u8,
+        #[serde(default)]
+        force: bool,
+    },
     EndTurn,
 }
 
@@ -23,7 +30,18 @@ pub enum Command {
 pub enum GameEvent {
     Built { player: u8, kind: BuildingKind, hex: Hex },
     UnitBought { player: u8, kind: UnitKind, hex: Hex },
-    Attack { attacker: u8, unit: UnitKind, target: String, damage: i32, retaliation: i32, hex: Hex },
+    Attack {
+        attacker: u8,
+        unit: UnitKind,
+        target: String,
+        damage: i32,
+        retaliation: i32,
+        hex: Hex,
+        #[serde(default)]
+        from: Hex,
+        #[serde(default)]
+        friendly: bool,
+    },
     UnitDestroyed { owner: u8, kind: UnitKind, hex: Hex },
     BuildingDestroyed { owner: u8, kind: BuildingKind, hex: Hex },
     PlayerDefeated { player: u8 },
@@ -42,11 +60,12 @@ impl GameEvent {
         match self {
             GameEvent::Built { player, kind, .. } => format!("{}: построено «{}»", name(player), kind.def().name),
             GameEvent::UnitBought { player, kind, .. } => format!("{}: куплен юнит «{}»", name(player), kind.def().name),
-            GameEvent::Attack { unit, target, damage, retaliation, .. } => {
+            GameEvent::Attack { unit, target, damage, retaliation, friendly, .. } => {
+                let pre = if *friendly { "Огонь по своим! " } else { "" };
                 if *retaliation > 0 {
-                    format!("{} атакует {}: −{} (ответ −{})", unit.def().name, target, damage, retaliation)
+                    format!("{pre}{} атакует {}: −{} (ответ −{})", unit.def().name, target, damage, retaliation)
                 } else {
-                    format!("{} атакует {}: −{}", unit.def().name, target, damage)
+                    format!("{pre}{} атакует {}: −{}", unit.def().name, target, damage)
                 }
             }
             GameEvent::UnitDestroyed { owner, kind, .. } => format!("Уничтожен юнит «{}» ({})", kind.def().name, name(owner)),

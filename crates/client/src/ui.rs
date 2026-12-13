@@ -102,6 +102,10 @@ impl App {
             }
             return;
         }
+        if let Some(cmd) = &self.friendly_confirm {
+            self.draw_friendly_confirm(st, cmd, fr);
+            return;
+        }
         if self.paused {
             self.draw_pause(fr);
         } else if let Some(p) = self.handover {
@@ -446,7 +450,7 @@ impl App {
                 } else if u.attacked {
                     "Юнит уже действовал в этом ходу"
                 } else {
-                    "ПКМ: идти в клетку / атаковать врага"
+                    "ПКМ: идти / атаковать (своих — с подтверждением)"
                 };
                 self.gfx.text(hint, tx, r.y + 114.0, 13, TEXT_DIM, false);
                 if d.uses_fuel {
@@ -567,6 +571,15 @@ impl App {
             }];
             return;
         }
+        // прогноз боя — сразу, без задержки
+        if let Selection::Unit(uid) = self.selection {
+            if st.units.get(&uid).is_some_and(|u| Some(u.owner) == self.backend.viewer()) && st.check_attack(v, uid, h, k, true).is_ok() {
+                if let Some(pv) = st.preview_attack(uid, h, k) {
+                    fr.tooltip = self.preview_lines(&pv, true);
+                    return;
+                }
+            }
+        }
         if self.time - self.hover_since < self.settings.tooltip_delay || self.drag.is_some() {
             return;
         }
@@ -658,7 +671,8 @@ impl App {
         let lines: Vec<(String, Color)> = vec![
             ("Управление", GILT),
             ("ЛКМ — выбрать юнит/здание/клетку; перетаскивание — сдвиг карты", TEXT),
-            ("ПКМ — приказ выбранному юниту: идти в слот или атаковать", TEXT),
+            ("ПКМ — приказ выбранному юниту: идти в слот или атаковать (наведите — прогноз боя)", TEXT),
+            ("Атаковать можно и своих — после предупреждения (огонь по своим)", TEXT),
             (&*format!("Колесо — масштаб · {}{}{}{}/стрелки — камера · {} — к мэрии", k(Bind::Up), k(Bind::Left), k(Bind::Down), k(Bind::Right), k(Bind::Home)), TEXT),
             (&*format!("{} — следующий ход · Esc — отмена/меню · {} — справка · {} — экран", k(Bind::EndTurn), k(Bind::Help), k(Bind::Fullscreen)), TEXT),
             (&*format!("{} — быстрое сохранение · автосохранение в начале вашего хода", k(Bind::QuickSave)), TEXT),
@@ -678,7 +692,7 @@ impl App {
         .into_iter()
         .map(|(a, c)| (a.to_string(), c))
         .collect();
-        let r = self.modal(600.0, lines.len() as f32 * 22.0 + 80.0);
+        let r = self.modal(680.0, lines.len() as f32 * 22.0 + 80.0);
         for (i, (l, c)) in lines.iter().enumerate() {
             self.gfx.text(l, r.x + 24.0, r.y + 36.0 + i as f32 * 22.0, if *c == GILT { 17 } else { 14 }, *c, *c == GILT);
         }
@@ -714,6 +728,54 @@ impl App {
                 fr.actions.push(act);
             }
             y += 54.0;
+        }
+    }
+
+    fn preview_lines(&self, pv: &buildastrat_core::AttackPreview, hint: bool) -> Vec<(String, Color)> {
+        let mut t = vec![(
+            if pv.friendly { format!("Огонь по своим: {}", pv.target_name) } else { format!("Атака: {}", pv.target_name) },
+            if pv.friendly { FUEL } else { BAD },
+        )];
+        t.push((format!("Урон цели: −{}  →  {}/{}", pv.damage, pv.target_hp, pv.target_max), TEXT));
+        if pv.kills {
+            t.push(("Цель будет уничтожена".into(), GOOD));
+        }
+        if pv.retaliation > 0 {
+            t.push((format!("Ответный огонь: −{}  →  {}/{}", pv.retaliation, pv.attacker_hp, pv.attacker_max), if pv.dies { BAD } else { TEXT_DIM }));
+        } else if !pv.kills {
+            t.push(("Без ответного огня".into(), TEXT_DIM));
+        }
+        if pv.dies {
+            t.push(("Ваш юнит погибнет!".into(), BAD));
+        }
+        if hint {
+            t.push((if pv.friendly { "ПКМ — атаковать (с подтверждением)" } else { "ПКМ — атаковать" }.into(), TEXT_DIM));
+        }
+        t
+    }
+
+    fn draw_friendly_confirm(&self, st: &GameState, cmd: &Command, fr: &mut Frame) {
+        let Command::Attack { unit, hex, slot, .. } = *cmd else { return };
+        let pv = st.preview_attack(unit, hex, slot as usize);
+        let r = self.modal(520.0, 300.0);
+        self.gfx.text_c("ОГОНЬ ПО СВОИМ", r.x + r.w / 2.0, r.y + 36.0, 20, FUEL, true);
+        let attacker = st.units.get(&unit).map_or("Юнит", |u| u.kind.def().name);
+        let mut y = r.y + 70.0;
+        if let Some(pv) = &pv {
+            let what = if pv.target_name.starts_with('«') { format!("ваше здание {}", pv.target_name) } else { format!("ваш отряд «{}»", pv.target_name) };
+            self.gfx.text_c(&format!("«{attacker}» откроет огонь по своим: {what}."), r.x + r.w / 2.0, y, 15, TEXT, false);
+            y += 30.0;
+            for (l, c) in self.preview_lines(pv, false).into_iter().skip(1) {
+                self.gfx.text_c(&l, r.x + r.w / 2.0, y, 14, c, false);
+                y += 22.0;
+            }
+        }
+        self.gfx.text_c("Это нельзя отменить.", r.x + r.w / 2.0, r.y + r.h - 76.0, 13, TEXT_DIM, false);
+        if self.gfx.button(Rect::new(r.x + 40.0, r.y + r.h - 54.0, 200.0, 36.0), "Отмена", true) {
+            fr.actions.push(Action::FriendlyFire(false));
+        }
+        if self.gfx.button(Rect::new(r.x + r.w - 240.0, r.y + r.h - 54.0, 200.0, 36.0), "Атаковать", true) {
+            fr.actions.push(Action::FriendlyFire(true));
         }
     }
 }

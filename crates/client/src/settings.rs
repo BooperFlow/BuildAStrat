@@ -158,6 +158,7 @@ pub struct Settings {
     pub keys: KeyBinds,
     // игра
     pub confirm_end_turn: bool,
+    pub confirm_friendly_fire: bool,
     pub autosave: bool,
     pub map_size: MapSize,
     // сеть и обновления
@@ -188,6 +189,7 @@ impl Default for Settings {
             edge_scroll: false,
             keys: KeyBinds::default(),
             confirm_end_turn: true,
+            confirm_friendly_fire: true,
             autosave: true,
             map_size: MapSize::Medium,
             port: buildastrat_core::protocol::DEFAULT_PORT,
@@ -374,6 +376,8 @@ impl SettingsUi {
                 }
                 let (x, yy) = row(g, "Подтверждать конец хода", "Если у юнитов остались ходы");
                 g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.confirm_end_turn);
+                let (x, yy) = row(g, "Предупреждать об атаке своих", "Окно подтверждения перед огнём по своим юнитам и зданиям");
+                g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.confirm_friendly_fire);
                 let (x, yy) = row(g, "Автосохранение", "В начале каждого вашего хода (слот «Автосохранение»)");
                 g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.autosave);
             }

@@ -151,6 +151,27 @@ pub struct GameState {
 
 type R<T = ()> = Result<T, String>;
 
+/// Ответ проверки атаки на своих без подтверждения.
+pub const NEED_CONFIRM: &str = "Это ваш отряд — атака своих требует подтверждения";
+
+/// Прогноз исхода атаки.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttackPreview {
+    pub damage: i32,
+    pub retaliation: i32,
+    pub target_hp: i32,
+    pub target_max: i32,
+    pub attacker_hp: i32,
+    pub attacker_max: i32,
+    /// Цель будет уничтожена.
+    pub kills: bool,
+    /// Атакующий погибнет от ответного огня.
+    pub dies: bool,
+    /// Огонь по своим.
+    pub friendly: bool,
+    pub target_name: String,
+}
+
 fn damage(atk: i32, def: i32, hp: i32, max_hp: i32) -> i32 {
     let base = (atk * 2 - def).max(1);
     (base * (hp + max_hp) / (2 * max_hp)).max(1)
@@ -368,7 +389,55 @@ impl GameState {
         Ok(cost)
     }
 
-    pub fn check_attack(&self, player: PlayerId, unit_id: u32, hex: Hex, slot: usize) -> R {
+    /// Прогноз боя без изменения состояния (его же использует сама атака).
+    pub fn preview_attack(&self, unit_id: u32, hex: Hex, slot: usize) -> Option<AttackPreview> {
+        let u = self.units.get(&unit_id)?;
+        let ud = u.kind.def();
+        let dist = u.hex.distance(hex);
+        let bonus = |h: Hex| self.map.get(h).map_or(0, |t| t.terrain.defense_bonus());
+        match self.slot(hex, slot)? {
+            Slot::Unit(tid) if tid != unit_id => {
+                let t = &self.units[&tid];
+                let td = t.kind.def();
+                let dmg = damage(ud.atk, td.def + bonus(hex), u.hp, ud.hp);
+                let left = t.hp - dmg;
+                let ret = if left > 0 && td.range >= dist { (damage(td.atk, ud.def + bonus(u.hex), left, td.hp) + 1) / 2 } else { 0 };
+                Some(AttackPreview {
+                    damage: dmg,
+                    retaliation: ret,
+                    target_hp: left.max(0),
+                    target_max: td.hp,
+                    attacker_hp: (u.hp - ret).max(0),
+                    attacker_max: ud.hp,
+                    kills: left <= 0,
+                    dies: u.hp - ret <= 0,
+                    friendly: t.owner == u.owner,
+                    target_name: td.name.to_string(),
+                })
+            }
+            Slot::Building(bid) => {
+                let b = &self.buildings[&bid];
+                let bd = b.kind.def();
+                let dmg = damage(ud.atk, bd.defense, u.hp, ud.hp);
+                Some(AttackPreview {
+                    damage: dmg,
+                    retaliation: 0,
+                    target_hp: (b.hp - dmg).max(0),
+                    target_max: bd.hp,
+                    attacker_hp: u.hp,
+                    attacker_max: ud.hp,
+                    kills: b.hp - dmg <= 0,
+                    dies: false,
+                    friendly: b.owner == u.owner,
+                    target_name: format!("«{}»", bd.name),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// `force` — игрок подтвердил огонь по своим.
+    pub fn check_attack(&self, player: PlayerId, unit_id: u32, hex: Hex, slot: usize, force: bool) -> R {
         let u = self.units.get(&unit_id).ok_or("Нет такого юнита")?;
         if u.owner != player {
             return Err("Это не ваш юнит".into());
@@ -376,19 +445,23 @@ impl GameState {
         if u.attacked || u.moves <= 0 {
             return Err("Юнит уже действовал".into());
         }
-        let enemy = match self.slot(hex, slot).ok_or("За пределами карты")? {
-            Slot::Unit(id) => self.units[&id].owner != player,
-            Slot::Building(id) => self.buildings[&id].owner != player,
-            Slot::Empty => false,
+        let (friendly, city_hall) = match self.slot(hex, slot).ok_or("За пределами карты")? {
+            Slot::Unit(id) if id == unit_id => return Err("Нельзя атаковать самого себя".into()),
+            Slot::Unit(id) => (self.units[&id].owner == player, false),
+            Slot::Building(id) => (self.buildings[&id].owner == player, self.buildings[&id].kind == BuildingKind::CityHall),
+            Slot::Empty => return Err("Нет цели".into()),
         };
-        if !enemy {
-            return Err("Нет цели".into());
+        if friendly && city_hall {
+            return Err("Нельзя атаковать свою мэрию".into());
         }
         if u.hex.distance(hex) > u.kind.def().range {
             return Err("Цель вне досягаемости".into());
         }
         if self.fog && !self.map.index(hex).is_some_and(|i| self.visible_set(player)[i]) {
             return Err("Цель не видна".into());
+        }
+        if friendly && !force {
+            return Err(NEED_CONFIRM.into());
         }
         Ok(())
     }
@@ -463,8 +536,8 @@ impl GameState {
                 self.map.get_mut(hex).unwrap().slots[slot as usize] = Slot::Unit(unit);
                 vec![]
             }
-            Command::Attack { unit, hex, slot } => {
-                self.check_attack(player, unit, hex, slot as usize)?;
+            Command::Attack { unit, hex, slot, force } => {
+                self.check_attack(player, unit, hex, slot as usize, force)?;
                 self.attack(unit, hex, slot as usize)
             }
             Command::EndTurn => self.end_turn(),
@@ -475,11 +548,18 @@ impl GameState {
     }
 
     fn attack(&mut self, uid: u32, hex: Hex, slot: usize) -> Vec<GameEvent> {
+        let Some(pv) = self.preview_attack(uid, hex, slot) else { return Vec::new() };
         let u = self.units[&uid].clone();
-        let ud = u.kind.def();
-        let dist = u.hex.distance(hex);
-        let tile_bonus = |h: Hex| self.map.get(h).map_or(0, |t| t.terrain.defense_bonus());
-        let mut ev = Vec::new();
+        let mut ev = vec![GameEvent::Attack {
+            attacker: u.owner,
+            unit: u.kind,
+            target: pv.target_name.clone(),
+            damage: pv.damage,
+            retaliation: pv.retaliation,
+            hex,
+            from: u.hex,
+            friendly: pv.friendly,
+        }];
         {
             let a = self.units.get_mut(&uid).unwrap();
             a.attacked = true;
@@ -488,32 +568,24 @@ impl GameState {
         match self.slot(hex, slot).unwrap() {
             Slot::Unit(tid) => {
                 let t = self.units[&tid].clone();
-                let td = t.kind.def();
-                let dmg = damage(ud.atk, td.def + tile_bonus(hex), u.hp, ud.hp);
-                let left = t.hp - dmg;
-                let ret = if left > 0 && td.range >= dist { (damage(td.atk, ud.def + tile_bonus(u.hex), left, td.hp) + 1) / 2 } else { 0 };
-                ev.push(GameEvent::Attack { attacker: u.owner, unit: u.kind, target: td.name.to_string(), damage: dmg, retaliation: ret, hex });
-                if left <= 0 {
+                if pv.kills {
                     self.remove_unit(tid);
                     ev.push(GameEvent::UnitDestroyed { owner: t.owner, kind: t.kind, hex });
                 } else {
-                    self.units.get_mut(&tid).unwrap().hp = left;
+                    self.units.get_mut(&tid).unwrap().hp = pv.target_hp;
                 }
-                if ret > 0 {
-                    let a = self.units.get_mut(&uid).unwrap();
-                    a.hp -= ret;
-                    if a.hp <= 0 {
+                if pv.retaliation > 0 {
+                    if pv.dies {
                         self.remove_unit(uid);
                         ev.push(GameEvent::UnitDestroyed { owner: u.owner, kind: u.kind, hex: u.hex });
+                    } else {
+                        self.units.get_mut(&uid).unwrap().hp = pv.attacker_hp;
                     }
                 }
             }
             Slot::Building(bid) => {
                 let b = self.buildings[&bid].clone();
-                let bd = b.kind.def();
-                let dmg = damage(ud.atk, bd.defense, u.hp, ud.hp);
-                ev.push(GameEvent::Attack { attacker: u.owner, unit: u.kind, target: format!("«{}»", bd.name), damage: dmg, retaliation: 0, hex });
-                if b.hp - dmg <= 0 {
+                if pv.kills {
                     self.remove_building(bid);
                     ev.push(GameEvent::BuildingDestroyed { owner: b.owner, kind: b.kind, hex });
                     if b.kind == BuildingKind::CityHall {
@@ -521,7 +593,7 @@ impl GameState {
                     }
                     self.recompute_territory();
                 } else {
-                    self.buildings.get_mut(&bid).unwrap().hp -= dmg;
+                    self.buildings.get_mut(&bid).unwrap().hp = pv.target_hp;
                 }
             }
             Slot::Empty => {}
@@ -892,6 +964,38 @@ mod tests {
         st.apply(0, &Command::EndTurn).unwrap();
         st.run_ai();
         assert_eq!((st.current, st.turn), (0, 2));
+    }
+
+    #[test]
+    fn friendly_fire_needs_confirmation_and_preview_is_exact() {
+        let mut st = GameState::new(&GameConfig { players: vec![PlayerSetup::human("a"), PlayerSetup::human("b")], ..GameConfig::default() });
+        let ids: Vec<u32> = st.units.values().filter(|u| u.owner == 0).map(|u| u.id).collect();
+        let (a, b) = (ids[0], ids[1]);
+        // поставить второго юнита рядом с первым
+        let (bh, bs) = (st.units[&b].hex, st.units[&b].slot as usize);
+        let target = st.units[&a].hex;
+        let free = (0..6).find(|&k| st.map.get(target).unwrap().slots[k] == Slot::Empty).unwrap();
+        st.map.get_mut(bh).unwrap().slots[bs] = Slot::Empty;
+        st.map.get_mut(target).unwrap().slots[free] = Slot::Unit(b);
+        let u = st.units.get_mut(&b).unwrap();
+        u.hex = target;
+        u.slot = free as u8;
+        let a_slot = st.units[&a].slot;
+
+        let no = Command::Attack { unit: b, hex: target, slot: a_slot, force: false };
+        assert_eq!(st.apply(0, &no).unwrap_err(), NEED_CONFIRM);
+        let pv = st.preview_attack(b, target, a_slot as usize).unwrap();
+        assert!(pv.friendly);
+        let ev = st.apply(0, &Command::Attack { unit: b, hex: target, slot: a_slot, force: true }).unwrap();
+        assert!(matches!(ev[0], GameEvent::Attack { friendly: true, .. }));
+        assert_eq!(st.units.get(&a).map_or(0, |u| u.hp), pv.target_hp);
+        assert_eq!(st.units.get(&b).map_or(0, |u| u.hp), pv.attacker_hp);
+
+        // свою мэрию — нельзя даже с подтверждением
+        let ch = st.players[0].city_hall;
+        if let Some(u) = st.units.values().find(|u| u.owner == 0 && u.hex.distance(ch) <= 1 && !u.attacked) {
+            assert!(st.check_attack(0, u.id, ch, 0, true).is_err());
+        }
     }
 
     #[test]

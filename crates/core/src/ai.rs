@@ -270,7 +270,7 @@ fn attack_best(st: &mut GameState, p: PlayerId, id: u32, buildings: bool, ev: &m
     let mut best: Option<(i32, Hex, usize)> = None;
     for h in u.hex.range(u.kind.def().range) {
         for k in 0..6 {
-            if st.check_attack(p, id, h, k).is_err() {
+            if st.check_attack(p, id, h, k, false).is_err() {
                 continue;
             }
             let score = match st.slot(h, k) {
@@ -285,7 +285,7 @@ fn attack_best(st: &mut GameState, p: PlayerId, id: u32, buildings: bool, ev: &m
         }
     }
     match best {
-        Some((_, h, k)) => exec(st, p, Command::Attack { unit: id, hex: h, slot: k as u8 }, ev),
+        Some((_, h, k)) => exec(st, p, Command::Attack { unit: id, hex: h, slot: k as u8, force: false }, ev),
         None => false,
     }
 }

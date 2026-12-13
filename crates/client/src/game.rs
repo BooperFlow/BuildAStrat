@@ -52,7 +52,17 @@ pub enum Action {
     Help,
     Pause(bool),
     Save,
+    /// Ответ на предупреждение об атаке своих.
+    FriendlyFire(bool),
     Request(Request),
+}
+
+/// Всплывающий текст над картой (урон и т.п.).
+pub struct Floater {
+    pub pos: Vec2,
+    pub text: String,
+    pub color: Color,
+    pub born: f32,
 }
 
 /// Запросы к оболочке (меню, настройки, выход).
@@ -95,6 +105,9 @@ pub struct App {
     pub show_help: bool,
     pub paused: bool,
     pub confirm_end: Option<f32>,
+    /// Атака своих, ожидающая подтверждения.
+    pub friendly_confirm: Option<Command>,
+    pub floaters: Vec<Floater>,
     autosave_pending: bool,
     ui_rects: Vec<Rect>,
     pub time: f32,
@@ -128,6 +141,8 @@ impl App {
             show_help: false,
             paused: false,
             confirm_end: None,
+            friendly_confirm: None,
+            floaters: Vec::new(),
             autosave_pending: false,
             ui_rects: Vec::new(),
             time: 0.0,
@@ -157,6 +172,8 @@ impl App {
     /// `blocked` — поверх открыто окно оболочки (настройки).
     pub fn frame(&mut self, blocked: bool) {
         self.time += get_frame_time();
+        let now = self.time;
+        self.floaters.retain(|f| now - f.born < 1.6);
         clear_background(OCEAN);
 
         for fb in self.backend.poll() {
@@ -183,7 +200,7 @@ impl App {
 
         let mouse = umouse();
         let reconnecting = self.backend.net().is_some_and(|n| n.reconnecting);
-        let modal = blocked || reconnecting || self.paused || self.handover.is_some() || self.show_help || self.backend.state().is_some_and(|s| s.winner.is_some());
+        let modal = blocked || reconnecting || self.friendly_confirm.is_some() || self.paused || self.handover.is_some() || self.show_help || self.backend.state().is_some_and(|s| s.winner.is_some());
         let over_ui = modal || self.ui_rects.iter().any(|r| r.contains(mouse));
         self.update_camera(over_ui, modal);
         let cmds = if modal { Vec::new() } else { self.map_input(over_ui) };
@@ -217,6 +234,16 @@ impl App {
         let Some(st) = self.backend.state() else { return };
         let viewer = self.backend.viewer();
         for e in &ev {
+            if let GameEvent::Attack { hex, from, damage, retaliation, friendly, .. } = e {
+                let seen = |h: &Hex| !st.fog || viewer.is_some_and(|v| st.map.index(*h).is_some_and(|i| st.visible_set(v)[i]));
+                let col = if *friendly { Color::new(1.0, 0.6, 0.15, 1.0) } else { Color::new(1.0, 0.3, 0.25, 1.0) };
+                if seen(hex) {
+                    self.floaters.push(Floater { pos: hex_center(*hex), text: format!("−{damage}"), color: col, born: self.time });
+                }
+                if *retaliation > 0 && seen(from) {
+                    self.floaters.push(Floater { pos: hex_center(*from) + vec2(0.0, 10.0), text: format!("−{retaliation}"), color: col, born: self.time });
+                }
+            }
             let sfx = match e {
                 GameEvent::Built { player, .. } | GameEvent::UnitBought { player, .. } if Some(*player) == viewer => Some(Sfx::Build),
                 GameEvent::Attack { .. } => Some(Sfx::Shot),
@@ -468,8 +495,20 @@ impl App {
                                 Ok(_) => out.push(Command::MoveUnit { unit: uid, hex, slot: s8 }),
                                 Err(e) => notes.push(e),
                             },
-                            Some(_) => match st.check_attack(v, uid, hex, slot) {
-                                Ok(()) => out.push(Command::Attack { unit: uid, hex, slot: s8 }),
+                            Some(_) => match st.check_attack(v, uid, hex, slot, false) {
+                                Ok(()) => out.push(Command::Attack { unit: uid, hex, slot: s8, force: false }),
+                                // свои: проверить, возможна ли атака вообще, и спросить
+                                Err(e) if e == buildastrat_core::NEED_CONFIRM => match st.check_attack(v, uid, hex, slot, true) {
+                                    Ok(()) => {
+                                        let cmd = Command::Attack { unit: uid, hex, slot: s8, force: true };
+                                        if self.settings.confirm_friendly_fire {
+                                            self.friendly_confirm = Some(cmd);
+                                        } else {
+                                            out.push(cmd);
+                                        }
+                                    }
+                                    Err(e) => notes.push(e),
+                                },
                                 Err(e) => notes.push(e),
                             },
                             None => {}
@@ -497,7 +536,9 @@ impl App {
             self.show_help = !self.show_help;
         }
         if is_key_pressed(KeyCode::Escape) {
-            if self.show_help {
+            if self.friendly_confirm.is_some() {
+                self.friendly_confirm = None;
+            } else if self.show_help {
                 self.show_help = false;
             } else if self.handover.is_some() {
             } else if self.paused {
@@ -570,6 +611,13 @@ impl App {
             Action::Help => self.show_help = !self.show_help,
             Action::Pause(p) => self.paused = p,
             Action::Save => self.save_game(None, false),
+            Action::FriendlyFire(yes) => {
+                if let Some(cmd) = self.friendly_confirm.take() {
+                    if yes {
+                        self.backend.send(cmd);
+                    }
+                }
+            }
             Action::Request(r) => self.request = Some(r),
         }
     }

@@ -154,7 +154,7 @@ impl App {
                 if mine && !u.attacked && u.moves > 0 {
                     for h in u.hex.range(u.kind.def().range) {
                         for k in 0..6 {
-                            if st.check_attack(u.owner, uid, h, k).is_ok() {
+                            if st.check_attack(u.owner, uid, h, k, false).is_ok() {
                                 let c = self.view.w2s(hex_center(h));
                                 tri(c, s, k, Color::new(1.0, 0.15, 0.1, 0.30));
                                 tri_outline(c, s, k, 2.5, BAD);
@@ -267,6 +267,16 @@ impl App {
                 }
                 None => tri(c, s, k, Color::new(1.0, 1.0, 1.0, 0.16)),
             }
+        }
+        // всплывающие цифры урона
+        for f in &self.floaters {
+            let t = (self.time - f.born) / 1.6;
+            let p = self.view.w2s(f.pos) - vec2(0.0, s * 0.3 + t * 40.0);
+            let a = (1.0 - t).clamp(0.0, 1.0);
+            let size = 22;
+            let w = self.gfx.text_w(&f.text, size, true);
+            self.gfx.text(&f.text, p.x - w / 2.0 + 1.5, p.y + 1.5, size, Color::new(0.0, 0.0, 0.0, a * 0.8), true);
+            self.gfx.text(&f.text, p.x - w / 2.0, p.y, size, alpha(f.color, a), true);
         }
         // 10. Баннеры мэрий (как городские баннеры Civ VI).
         if z > 0.35 && show_banners {

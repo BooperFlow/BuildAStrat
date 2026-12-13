@@ -341,6 +341,31 @@ fn debug_screen(shell: &mut Shell) {
             }
             shell.screen = Screen::Game(Box::new(App::new(b, shell.gfx.clone(), shell.settings.clone(), None)));
         }
+        Ok("friendly") => {
+            let cfg = buildastrat_core::GameConfig::default();
+            let mut b = Backend::local(&cfg);
+            let mut cmd = None;
+            if let Backend::Local { state, .. } = &mut b {
+                let ids: Vec<u32> = state.units.values().filter(|u| u.owner == 0).map(|u| u.id).collect();
+                let (a, u2) = (ids[0], ids[1]);
+                let target = state.units[&a].hex;
+                let (oh, os) = (state.units[&u2].hex, state.units[&u2].slot as usize);
+                let free = (0..6).find(|&k| state.map.get(target).unwrap().slots[k] == buildastrat_core::Slot::Empty).unwrap();
+                state.map.get_mut(oh).unwrap().slots[os] = buildastrat_core::Slot::Empty;
+                state.map.get_mut(target).unwrap().slots[free] = buildastrat_core::Slot::Unit(u2);
+                let u = state.units.get_mut(&u2).unwrap();
+                u.hex = target;
+                u.slot = free as u8;
+                cmd = Some((u2, buildastrat_core::Command::Attack { unit: u2, hex: target, slot: state.units[&a].slot, force: true }, target));
+            }
+            let mut app = App::new(b, shell.gfx.clone(), shell.settings.clone(), None);
+            if let Some((u2, c, target)) = cmd {
+                app.selection = game::Selection::Unit(u2);
+                app.friendly_confirm = Some(c);
+                app.floaters.push(game::Floater { pos: view::hex_center(target.neighbor(0)), text: "−5".into(), color: Color::new(1.0, 0.3, 0.25, 1.0), born: 0.0 });
+            }
+            shell.screen = Screen::Game(Box::new(app));
+        }
         Ok("loadonly") => {
             shell.menu.refresh();
             shell.menu.debug_page("load");
