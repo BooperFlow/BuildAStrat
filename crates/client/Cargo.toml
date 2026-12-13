@@ -1,0 +1,11 @@
+[package]
+name = "buildastrat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Клиент BuildAStrat на macroquad"
+
+[dependencies]
+buildastrat-core.workspace = true
+macroquad = { version = "0.4", default-features = false }
+serde_json.workspace = true

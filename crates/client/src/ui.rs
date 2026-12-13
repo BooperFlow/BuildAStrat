@@ -1,0 +1,720 @@
+//! Интерфейс в духе Civilization VI: верхняя панель ресурсов, магазин слева внизу,
+//! миникарта и круглая кнопка хода справа внизу, панель выбранного объекта.
+
+use crate::icons::*;
+use crate::theme::*;
+use crate::updater::UpdateStatus;
+use crate::view::*;
+use crate::{Action, App, Frame, Selection, Tool};
+use buildastrat_core::defs::{BuildingDef, Requirement};
+use buildastrat_core::{BuildingKind, Command, GameState, Infra, Slot, UnitKind};
+use macroquad::prelude::*;
+
+const TOP: f32 = 38.0;
+
+fn mouse() -> Vec2 {
+    Vec2::from(mouse_position())
+}
+
+fn clicked(r: Rect) -> bool {
+    r.contains(mouse()) && is_mouse_button_pressed(MouseButton::Left)
+}
+
+fn fmt_moves(h: i32) -> String {
+    if h % 2 == 0 {
+        (h / 2).to_string()
+    } else {
+        format!("{},5", h / 2)
+    }
+}
+
+fn signed(v: i64) -> String {
+    if v >= 0 {
+        format!("+{v}")
+    } else {
+        format!("−{}", -v)
+    }
+}
+
+pub fn building_io(d: &BuildingDef) -> Vec<(Res, i64)> {
+    let mut v = Vec::new();
+    let mut push = |r, x: i64| {
+        if x != 0 {
+            v.push((r, x))
+        }
+    };
+    push(Res::Power, d.power_out as i64 - d.power_in as i64);
+    push(Res::Water, d.water_out as i64 - d.water_in as i64);
+    push(Res::Crude, d.crude_out as i64 - d.crude_in as i64);
+    push(Res::Fuel, d.fuel_out - d.fuel_in);
+    push(Res::Money, d.money);
+    v
+}
+
+fn res_name(r: Res) -> &'static str {
+    match r {
+        Res::Money => "деньги",
+        Res::Power => "энергия",
+        Res::Water => "вода",
+        Res::Crude => "нефть",
+        Res::Fuel => "топливо",
+    }
+}
+
+impl App {
+    // ---------- примитивы ----------
+
+    pub fn text(&self, s: &str, x: f32, y: f32, size: u16, color: Color, bold: bool) {
+        let font = if bold { &self.bold } else { &self.font };
+        draw_text_ex(s, x.round(), y.round(), TextParams { font: Some(font), font_size: size, color, ..Default::default() });
+    }
+
+    pub fn text_w(&self, s: &str, size: u16, bold: bool) -> f32 {
+        measure_text(s, Some(if bold { &self.bold } else { &self.font }), size, 1.0).width
+    }
+
+    fn text_c(&self, s: &str, cx: f32, cy: f32, size: u16, color: Color, bold: bool) {
+        let w = self.text_w(s, size, bold);
+        self.text(s, cx - w / 2.0, cy + size as f32 * 0.36, size, color, bold);
+    }
+
+    fn wrap(&self, s: &str, size: u16, max_w: f32) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut cur = String::new();
+        for w in s.split_whitespace() {
+            let cand = if cur.is_empty() { w.to_string() } else { format!("{cur} {w}") };
+            if self.text_w(&cand, size, false) > max_w && !cur.is_empty() {
+                lines.push(std::mem::replace(&mut cur, w.to_string()));
+            } else {
+                cur = cand;
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+        lines
+    }
+
+    fn button(&self, r: Rect, label: &str, enabled: bool) -> bool {
+        let hov = r.contains(mouse()) && enabled;
+        draw_rectangle(r.x, r.y, r.w, r.h, if hov { PANEL_HI } else { Color::new(0.08, 0.15, 0.23, 1.0) });
+        draw_rectangle_lines(r.x, r.y, r.w, r.h, 1.5, if hov { GILT } else { GILT_DIM });
+        self.text_c(label, r.x + r.w / 2.0, r.y + r.h / 2.0, 14, if enabled { TEXT } else { TEXT_DIM }, true);
+        hov && is_mouse_button_pressed(MouseButton::Left)
+    }
+
+    /// Строка «иконка + число» для ресурсов, возвращает ширину.
+    fn stat_row(&self, x: f32, y: f32, items: &[(Res, i64)], size: u16) -> f32 {
+        let mut cx = x;
+        let ic = size as f32 * 0.45;
+        for &(r, v) in items {
+            res_icon(r, vec2(cx + ic, y - size as f32 * 0.33), ic);
+            let t = signed(v);
+            let col = if v >= 0 { GOOD } else { BAD };
+            self.text(&t, cx + ic * 2.0 + 3.0, y, size, col, true);
+            cx += ic * 2.0 + 3.0 + self.text_w(&t, size, true) + 10.0;
+        }
+        cx - x
+    }
+
+    // ---------- главный вход ----------
+
+    pub fn draw_ui(&self, st: &GameState, fr: &mut Frame) {
+        self.draw_top_bar(st, fr);
+        self.draw_shop(st, fr);
+        self.draw_minimap(st, fr);
+        self.draw_end_turn(st, fr);
+        self.draw_selection(st, fr);
+        self.draw_notes();
+        self.draw_update_banner(fr);
+        if fr.tooltip.is_empty() {
+            self.tile_tooltip(st, fr);
+        }
+        self.draw_tooltip(fr);
+        if let Some(p) = self.handover {
+            self.draw_handover(st, p, fr);
+        } else if let Some(w) = st.winner {
+            self.draw_victory(st, w, fr);
+        }
+        if self.show_help {
+            self.draw_help(fr);
+        }
+    }
+
+    // ---------- верхняя панель ----------
+
+    fn draw_top_bar(&self, st: &GameState, fr: &mut Frame) {
+        let sw = screen_width();
+        let r = Rect::new(0.0, 0.0, sw, TOP);
+        fr.rects.push(r);
+        draw_rectangle(0.0, 0.0, sw, TOP, Color::new(0.04, 0.08, 0.13, 0.97));
+        draw_rectangle(0.0, 0.0, sw, TOP * 0.45, Color::new(1.0, 1.0, 1.0, 0.03));
+        draw_line(0.0, TOP, sw, TOP, 2.0, GILT_DIM);
+
+        let Some(v) = self.backend.viewer() else { return };
+        let p = &st.players[v as usize];
+        let e = self.econ.as_ref().map(|e| &e.2);
+        let mut x = 14.0;
+        let y = 25.0;
+        let mut item = |res: Res, main: String, extra: String, extra_col: Color, tip: &str| {
+            let start = x;
+            res_icon(res, vec2(x + 9.0, 19.0), 9.0);
+            x += 24.0;
+            self.text(&main, x, y, 17, TEXT, true);
+            x += self.text_w(&main, 17, true) + 5.0;
+            if !extra.is_empty() {
+                self.text(&extra, x, y, 14, extra_col, false);
+                x += self.text_w(&extra, 14, false);
+            }
+            x += 22.0;
+            if Rect::new(start, 0.0, x - start, TOP).contains(mouse()) {
+                fr.tooltip = tip.lines().map(|l| (l.to_string(), TEXT)).collect();
+            }
+        };
+        let col = |d: i64| if d >= 0 { GOOD } else { BAD };
+        if let Some(e) = e {
+            let md = e.money_delta();
+            item(Res::Money, p.money.to_string(), format!("({})", signed(md)), col(md), &format!("Деньги\nДоход за ход: +{}\nСодержание войск: −{}", e.income, e.upkeep));
+            let fd = e.fuel_delta();
+            item(Res::Fuel, p.fuel.to_string(), format!("({})", signed(fd)), col(fd), &format!("Топливо на складе\nНПЗ: +{}, ТЭС: −{}\nТехника тратит 1 за переход", e.fuel_prod, e.fuel_used));
+            item(Res::Power, format!("{}/{}", e.power_used, e.power_prod), String::new(), TEXT, "Энергия: потребление / выработка\nРаспределяется по ЛЭП");
+            item(Res::Water, format!("{}/{}", e.water_used, e.water_prod), String::new(), TEXT, "Вода: потребление / подача\nРаспределяется по водопроводу");
+            item(Res::Crude, format!("{}/{}", e.crude_used, e.crude_prod), String::new(), TEXT, "Сырая нефть: переработка / добыча\nИдёт по нефтепроводу");
+        }
+
+        // справа: ход и текущий игрок
+        let cur = &st.players[st.current as usize];
+        let help = Rect::new(sw - 40.0, 6.0, 30.0, 26.0);
+        if self.button(help, "?", true) {
+            fr.actions.push(Action::Help);
+        }
+        let t = format!("ХОД {}", st.turn);
+        let mut rx = sw - 52.0;
+        let nw = self.text_w(&cur.name, 16, true);
+        rx -= nw;
+        self.text(&cur.name, rx, y, 16, rgb(cur.color), true);
+        rx -= 20.0;
+        draw_rectangle(rx, 12.0, 12.0, 12.0, rgb(cur.color));
+        draw_rectangle_lines(rx, 12.0, 12.0, 12.0, 1.0, GILT);
+        rx -= 16.0 + self.text_w(&t, 16, true);
+        self.text(&t, rx, y, 16, GILT, true);
+        if !self.backend.is_local() {
+            let me = format!("Вы: {}", p.name);
+            rx -= 20.0 + self.text_w(&me, 14, false);
+            self.text(&me, rx, y, 14, TEXT_DIM, false);
+        }
+        let upd = match self.updater.status() {
+            UpdateStatus::Checking => "проверка обновлений…".to_string(),
+            UpdateStatus::Downloading(v) => format!("загрузка {v}…"),
+            UpdateStatus::Failed(_) => "обновление: ошибка".into(),
+            _ => String::new(),
+        };
+        if !upd.is_empty() {
+            rx -= 20.0 + self.text_w(&upd, 13, false);
+            self.text(&upd, rx, y, 13, TEXT_DIM, false);
+            if let UpdateStatus::Failed(e) = self.updater.status() {
+                if Rect::new(rx, 0.0, 200.0, TOP).contains(mouse()) {
+                    fr.tooltip = vec![("Автообновление не удалось".into(), BAD), (e, TEXT_DIM)];
+                }
+            }
+        }
+    }
+
+    // ---------- магазин (слева снизу) ----------
+
+    fn draw_shop(&self, st: &GameState, fr: &mut Frame) {
+        let Some(v) = self.backend.viewer() else { return };
+        let my_turn = self.my_turn_in(st);
+        let money = st.players[v as usize].money;
+        enum Item {
+            B(BuildingKind),
+            I(Infra),
+            Dozer,
+            U(UnitKind),
+        }
+        let items: Vec<Item> = match self.shop_tab {
+            0 => BuildingKind::SHOP.iter().map(|k| Item::B(*k)).collect(),
+            1 => Infra::ALL.iter().map(|k| Item::I(*k)).chain([Item::Dozer]).collect(),
+            _ => UnitKind::SHOP.iter().map(|k| Item::U(*k)).collect(),
+        };
+        let row_h = 42.0;
+        let w = 330.0;
+        let h = 78.0 + row_h * items.len() as f32 + 8.0;
+        let r = Rect::new(10.0, screen_height() - h - 10.0, w, h);
+        fr.rects.push(r);
+        panel(r);
+        self.text("МАГАЗИН", r.x + 14.0, r.y + 26.0, 18, GILT, true);
+        if !my_turn {
+            self.text("не ваш ход", r.x + w - 14.0 - self.text_w("не ваш ход", 13, false), r.y + 25.0, 13, TEXT_DIM, false);
+        }
+        let tabs = ["Здания", "Сети", "Войска"];
+        let tw = (w - 28.0) / 3.0;
+        for (i, t) in tabs.iter().enumerate() {
+            let tr = Rect::new(r.x + 14.0 + i as f32 * tw, r.y + 38.0, tw - 4.0, 28.0);
+            let act = i == self.shop_tab;
+            let hov = tr.contains(mouse());
+            draw_rectangle(tr.x, tr.y, tr.w, tr.h, if act { Color::new(0.20, 0.30, 0.42, 1.0) } else if hov { PANEL_HI } else { Color::new(0.07, 0.13, 0.2, 1.0) });
+            draw_rectangle_lines(tr.x, tr.y, tr.w, tr.h, 1.5, if act { GILT } else { GILT_DIM });
+            self.text_c(t, tr.x + tr.w / 2.0, tr.y + tr.h / 2.0, 14, if act { GILT } else { TEXT }, true);
+            if clicked(tr) {
+                fr.actions.push(Action::Tab(i));
+            }
+        }
+        for (i, it) in items.iter().enumerate() {
+            let rr = Rect::new(r.x + 10.0, r.y + 74.0 + i as f32 * row_h, w - 20.0, row_h - 4.0);
+            let (tool, name, cost, tip): (Tool, &str, i64, Vec<(String, Color)>) = match it {
+                Item::B(k) => {
+                    let d = k.def();
+                    let mut tip = vec![(d.name.to_string(), GILT)];
+                    tip.extend(self.wrap(d.desc, 14, 300.0).into_iter().map(|l| (l, TEXT)));
+                    for (res, val) in building_io(d) {
+                        tip.push((format!("  {} {}", signed(val), res_name(res)), if val >= 0 { GOOD } else { BAD }));
+                    }
+                    match d.req {
+                        Requirement::NearWater => tip.push(("Требует: водоём рядом".into(), WATER)),
+                        Requirement::OnOil => tip.push(("Требует: месторождение нефти".into(), FUEL)),
+                        Requirement::None => {}
+                    }
+                    tip.push(("Нужна дорога до мэрии".into(), TEXT_DIM));
+                    (Tool::Build(*k), d.name, d.cost, tip)
+                }
+                Item::I(k) => {
+                    let mut tip = vec![(k.name().to_string(), GILT)];
+                    tip.extend(self.wrap(k.desc(), 14, 300.0).into_iter().map(|l| (l, TEXT)));
+                    tip.push(("Зажмите ЛКМ и ведите, чтобы прокладывать".into(), TEXT_DIM));
+                    (Tool::Infra(*k), k.name(), k.cost(), tip)
+                }
+                Item::Dozer => (Tool::Bulldozer, "Бульдозер", 0, vec![("Бульдозер".into(), GILT), ("Убирает все сети в клетке (кроме дороги у мэрии).".into(), TEXT)]),
+                Item::U(k) => {
+                    let d = k.def();
+                    let mut tip = vec![(d.name.to_string(), GILT)];
+                    tip.extend(self.wrap(d.desc, 14, 300.0).into_iter().map(|l| (l, TEXT)));
+                    tip.push((format!("ОЗ {}  Атака {}  Защита {}  Дальность {}", d.hp, d.atk, d.def, d.range), TEXT));
+                    tip.push((format!("Ход {}  Содержание {}$/ход", fmt_moves(d.moves), d.upkeep), TEXT));
+                    tip.push((if d.needs_base { "Ставится рядом с военной базой" } else { "Ставится рядом с мэрией или базой" }.into(), TEXT_DIM));
+                    (Tool::Unit(*k), d.name, d.cost, tip)
+                }
+            };
+            let active = self.tool == Some(tool);
+            let hov = rr.contains(mouse());
+            draw_rectangle(rr.x, rr.y, rr.w, rr.h, if active { Color::new(0.25, 0.22, 0.12, 1.0) } else if hov { PANEL_HI } else { Color::new(0.07, 0.12, 0.19, 1.0) });
+            draw_rectangle_lines(rr.x, rr.y, rr.w, rr.h, if active { 2.0 } else { 1.0 }, if active { GILT } else { alpha(GILT_DIM, 0.6) });
+            // иконка
+            let ic = vec2(rr.x + 20.0, rr.y + rr.h / 2.0);
+            draw_rectangle(ic.x - 16.0, ic.y - 16.0, 32.0, 32.0, Color::from_rgba(225, 220, 204, 255));
+            match it {
+                Item::B(k) => building_icon(*k, ic, 13.0),
+                Item::I(k) => {
+                    let lane = [ic - vec2(14.0, 0.0), ic + vec2(14.0, 0.0)];
+                    let (c1, c2, t) = match k {
+                        Infra::Road => (Color::from_rgba(60, 58, 55, 255), Color::from_rgba(230, 220, 160, 255), 10.0),
+                        Infra::PowerLine => (Color::from_rgba(50, 50, 50, 255), POWER, 3.0),
+                        Infra::WaterPipe => (Color::from_rgba(25, 55, 110, 255), WATER, 7.0),
+                        Infra::OilPipe => (Color::from_rgba(120, 70, 30, 255), CRUDE, 7.0),
+                    };
+                    draw_line(lane[0].x, lane[0].y, lane[1].x, lane[1].y, t, c1);
+                    draw_line(lane[0].x, lane[0].y, lane[1].x, lane[1].y, (t * 0.4).max(1.0), c2);
+                    if *k == Infra::PowerLine {
+                        bolt(ic + vec2(0.0, -7.0), 5.0, POWER);
+                    }
+                }
+                Item::Dozer => {
+                    draw_rectangle(ic.x - 12.0, ic.y - 2.0, 18.0, 10.0, FUEL);
+                    draw_rectangle(ic.x - 6.0, ic.y - 9.0, 8.0, 7.0, FUEL);
+                    draw_rectangle(ic.x + 7.0, ic.y - 4.0, 4.0, 14.0, Color::from_rgba(80, 80, 80, 255));
+                    draw_circle(ic.x - 8.0, ic.y + 10.0, 3.5, CRUDE);
+                    draw_circle(ic.x + 2.0, ic.y + 10.0, 3.5, CRUDE);
+                }
+                Item::U(k) => {
+                    draw_circle(ic.x, ic.y, 14.0, rgb(st.players[v as usize].color));
+                    unit_icon(*k, ic, 10.0, WHITE);
+                }
+            }
+            self.text(name, rr.x + 44.0, rr.y + 17.0, 15, TEXT, true);
+            match it {
+                Item::B(k) => {
+                    self.stat_row(rr.x + 44.0, rr.y + 33.0, &building_io(k.def()), 12);
+                }
+                Item::U(k) => {
+                    let d = k.def();
+                    self.text(&format!("Атк {} · Защ {} · Ход {} · Дал {}", d.atk, d.def, fmt_moves(d.moves), d.range), rr.x + 44.0, rr.y + 32.0, 12, TEXT_DIM, false);
+                }
+                _ => self.text("клетка", rr.x + 44.0, rr.y + 32.0, 12, TEXT_DIM, false),
+            }
+            if cost > 0 {
+                let ct = cost.to_string();
+                let cw = self.text_w(&ct, 16, true);
+                res_icon(Res::Money, vec2(rr.x + rr.w - cw - 22.0, rr.y + rr.h / 2.0), 7.0);
+                self.text(&ct, rr.x + rr.w - cw - 8.0, rr.y + rr.h / 2.0 + 6.0, 16, if money >= cost { COIN } else { BAD }, true);
+            }
+            if hov {
+                fr.tooltip = tip;
+                if is_mouse_button_pressed(MouseButton::Left) {
+                    fr.actions.push(Action::Tool(if active { None } else { Some(tool) }));
+                }
+            }
+        }
+    }
+
+    fn my_turn_in(&self, st: &GameState) -> bool {
+        self.backend.viewer().is_some_and(|v| st.is_turn_of(v)) && self.handover.is_none()
+    }
+
+    // ---------- миникарта + кнопка хода (справа снизу) ----------
+
+    fn minimap_rect() -> Rect {
+        Rect::new(screen_width() - 270.0, screen_height() - 190.0, 260.0, 180.0)
+    }
+
+    fn draw_minimap(&self, st: &GameState, fr: &mut Frame) {
+        let r = Self::minimap_rect();
+        fr.rects.push(r);
+        panel(r);
+        let inner = Rect::new(r.x + 8.0, r.y + 8.0, r.w - 16.0, r.h - 16.0);
+        let span = self.world_max - self.world_min;
+        let scale = (inner.w / span.x).min(inner.h / span.y);
+        let off = vec2(inner.x, inner.y) + (vec2(inner.w, inner.h) - span * scale) * 0.5;
+        let to_mm = |p: Vec2| off + (p - self.world_min) * scale;
+        draw_rectangle(inner.x, inner.y, inner.w, inner.h, OCEAN);
+        for (i, t) in st.map.tiles.iter().enumerate() {
+            let c = to_mm(hex_center(st.map.hex_at(i)));
+            let mut col = terrain_color(t.terrain);
+            if let Some(o) = t.owner {
+                col = mix(col, rgb(st.players[o as usize].color), 0.55);
+            }
+            draw_poly(c.x, c.y, 6, HEX * scale * 1.08, 30.0, col);
+        }
+        for u in st.units.values() {
+            let c = to_mm(hex_center(u.hex));
+            draw_circle(c.x, c.y, 2.2, WHITE);
+            draw_circle(c.x, c.y, 1.5, rgb(st.players[u.owner as usize].color));
+        }
+        for b in st.buildings.values().filter(|b| b.kind == BuildingKind::CityHall) {
+            star(to_mm(hex_center(b.hex)), 6.0, GILT);
+        }
+        let a = to_mm(self.view.s2w(vec2(0.0, 0.0))).max(vec2(inner.x, inner.y));
+        let b = to_mm(self.view.s2w(vec2(screen_width(), screen_height()))).min(vec2(inner.x + inner.w, inner.y + inner.h));
+        if b.x > a.x && b.y > a.y {
+            draw_rectangle_lines(a.x, a.y, b.x - a.x, b.y - a.y, 1.5, WHITE);
+        }
+        if inner.contains(mouse()) && is_mouse_button_down(MouseButton::Left) {
+            fr.actions.push(Action::LookAt(self.world_min + (mouse() - off) / scale));
+        }
+    }
+
+    fn draw_end_turn(&self, st: &GameState, fr: &mut Frame) {
+        let mm = Self::minimap_rect();
+        let rad = 46.0;
+        let c = vec2(screen_width() - 18.0 - rad, mm.y - 14.0 - rad);
+        let my = self.my_turn_in(st);
+        let ready_units = self.backend.viewer().map_or(0, |v| st.units.values().filter(|u| u.owner == v && u.moves > 0 && !u.attacked).count());
+        let (title, sub) = if st.winner.is_some() {
+            ("ИГРА ОКОНЧЕНА".to_string(), String::new())
+        } else if my {
+            let sub = if ready_units > 0 { format!("Готовых юнитов: {ready_units}  ·  Enter") } else { "Enter".into() };
+            ("СЛЕДУЮЩИЙ ХОД".to_string(), sub)
+        } else {
+            (format!("ХОДИТ: {}", st.players[st.current as usize].name.to_uppercase()), "ожидание…".into())
+        };
+        let bw = (self.text_w(&title, 15, true).max(self.text_w(&sub, 12, false)) + 40.0).max(200.0);
+        let banner = Rect::new(c.x - rad - bw + 14.0, c.y - 22.0, bw, 44.0);
+        draw_rectangle(banner.x, banner.y, banner.w, banner.h, PANEL);
+        draw_rectangle_lines(banner.x, banner.y, banner.w, banner.h, 1.5, GILT_DIM);
+        self.text(&title, banner.x + 14.0, banner.y + 20.0, 15, if my { GILT } else { TEXT_DIM }, true);
+        self.text(&sub, banner.x + 14.0, banner.y + 36.0, 12, TEXT_DIM, false);
+        let hov = c.distance(mouse()) < rad || banner.contains(mouse());
+        fr.rects.push(banner);
+        fr.rects.push(Rect::new(c.x - rad, c.y - rad, rad * 2.0, rad * 2.0));
+        draw_circle(c.x, c.y, rad + 4.0, Color::new(0.03, 0.06, 0.1, 1.0));
+        draw_circle(c.x, c.y, rad + 2.0, if my { GILT } else { GILT_DIM });
+        draw_circle(c.x, c.y, rad - 3.0, if my && hov { Color::new(0.20, 0.36, 0.52, 1.0) } else if my { Color::new(0.12, 0.25, 0.38, 1.0) } else { Color::new(0.12, 0.14, 0.17, 1.0) });
+        draw_circle_lines(c.x, c.y, rad - 9.0, 1.0, alpha(GILT, 0.4));
+        let ac = if my { WHITE } else { TEXT_DIM };
+        draw_rectangle(c.x - 20.0, c.y - 7.0, 20.0, 14.0, ac);
+        draw_triangle(c + vec2(0.0, -18.0), c + vec2(0.0, 18.0), c + vec2(22.0, 0.0), ac);
+        if my && hov && is_mouse_button_pressed(MouseButton::Left) {
+            fr.actions.push(Action::Cmd(Command::EndTurn));
+        }
+    }
+
+    // ---------- панель выбора ----------
+
+    fn draw_selection(&self, st: &GameState, fr: &mut Frame) {
+        if self.selection == Selection::None {
+            return;
+        }
+        let viewer = self.backend.viewer();
+        let my_turn = self.my_turn_in(st);
+        let mm = Self::minimap_rect();
+        let w = 380.0;
+        let r = Rect::new((mm.x - w - 10.0).max(350.0), screen_height() - 160.0, w, 150.0);
+        fr.rects.push(r);
+        panel(r);
+        let pc = vec2(r.x + 58.0, r.y + 75.0);
+        draw_circle(pc.x, pc.y, 47.0, GILT_DIM);
+        draw_circle(pc.x, pc.y, 44.0, Color::new(0.08, 0.14, 0.22, 1.0));
+        let tx = r.x + 118.0;
+        let close = Rect::new(r.x + r.w - 30.0, r.y + 8.0, 22.0, 22.0);
+        if self.button(close, "×", true) {
+            fr.actions.push(Action::Select(Selection::None));
+        }
+        match self.selection {
+            Selection::Unit(id) => {
+                let Some(u) = st.units.get(&id) else { return };
+                let d = u.kind.def();
+                let col = rgb(st.players[u.owner as usize].color);
+                draw_circle(pc.x, pc.y, 38.0, col);
+                unit_icon(u.kind, pc, 26.0, WHITE);
+                self.text(d.name, tx, r.y + 30.0, 20, GILT, true);
+                self.text(&st.players[u.owner as usize].name, tx, r.y + 48.0, 13, col, false);
+                self.bar(tx, r.y + 58.0, 150.0, u.hp, d.hp, "ОЗ");
+                self.text(&format!("Ход: {}/{}   Атака {}   Защита {}   Дал. {}", fmt_moves(u.moves), fmt_moves(d.moves), d.atk, d.def, d.range), tx, r.y + 92.0, 13, TEXT, false);
+                let hint = if Some(u.owner) != viewer {
+                    "Чужой юнит"
+                } else if !my_turn {
+                    "Ждите своего хода"
+                } else if u.attacked {
+                    "Юнит уже действовал в этом ходу"
+                } else {
+                    "ПКМ: идти в клетку / атаковать врага"
+                };
+                self.text(hint, tx, r.y + 114.0, 13, TEXT_DIM, false);
+                if d.uses_fuel {
+                    self.text("Тратит 1 топливо за переход", tx, r.y + 132.0, 12, FUEL, false);
+                }
+            }
+            Selection::Building(id) => {
+                let Some(b) = st.buildings.get(&id) else { return };
+                let d = b.kind.def();
+                let col = rgb(st.players[b.owner as usize].color);
+                draw_circle(pc.x, pc.y, 38.0, Color::from_rgba(228, 222, 206, 255));
+                if b.kind == BuildingKind::CityHall {
+                    city_hall(pc + vec2(0.0, 10.0), 28.0, col);
+                } else {
+                    building_icon(b.kind, pc, 26.0);
+                }
+                self.text(d.name, tx, r.y + 30.0, 20, GILT, true);
+                self.text(&st.players[b.owner as usize].name, tx, r.y + 48.0, 13, col, false);
+                self.bar(tx, r.y + 58.0, 150.0, b.hp, d.hp, "Прочн.");
+                if Some(b.owner) == viewer {
+                    if let Some(s) = self.econ.as_ref().and_then(|e| e.2.status.get(&id)) {
+                        let (t, c) = if s.active { ("Работает".to_string(), GOOD) } else { (format!("Простаивает: {}", s.reason.unwrap_or("?")), BAD) };
+                        self.text(&t, tx, r.y + 92.0, 14, c, true);
+                    }
+                }
+                self.stat_row(tx, r.y + 114.0, &building_io(d), 13);
+                if Some(b.owner) == viewer && b.kind != BuildingKind::CityHall {
+                    let br = Rect::new(r.x + r.w - 130.0, r.y + r.h - 38.0, 118.0, 28.0);
+                    if self.button(br, &format!("Снести (+{})", d.cost / 4), my_turn) {
+                        fr.actions.push(Action::Cmd(Command::Demolish { hex: b.hex, slot: b.slot }));
+                    }
+                }
+            }
+            Selection::Tile(h) => {
+                let Some(t) = st.map.get(h) else { return };
+                draw_poly(pc.x, pc.y, 6, 36.0, 30.0, terrain_color(t.terrain));
+                if t.oil {
+                    res_icon(Res::Crude, pc, 12.0);
+                }
+                self.text(t.terrain.name(), tx, r.y + 30.0, 20, GILT, true);
+                let owner = t.owner.map(|o| st.players[o as usize].name.clone()).unwrap_or_else(|| "Ничья земля".into());
+                self.text(&owner, tx, r.y + 50.0, 13, t.owner.map(|o| rgb(st.players[o as usize].color)).unwrap_or(TEXT_DIM), false);
+                let mut y = r.y + 72.0;
+                let mut info = Vec::new();
+                if t.oil {
+                    info.push("Месторождение нефти".to_string());
+                }
+                if st.map.near_water(h) && t.terrain.buildable() {
+                    info.push("Рядом водоём (можно насос)".into());
+                }
+                let nets: Vec<&str> = Infra::ALL.iter().filter(|k| t.has(**k)).map(|k| k.name()).collect();
+                info.push(if nets.is_empty() { "Сетей нет".into() } else { format!("Сети: {}", nets.join(", ")) });
+                info.push(match t.terrain.move_cost() {
+                    Some(c) => format!("Стоимость хода {}, защита +{}", fmt_moves(c), t.terrain.defense_bonus()),
+                    None => "Непроходимо".into(),
+                });
+                for l in info {
+                    self.text(&l, tx, y, 13, TEXT, false);
+                    y += 18.0;
+                }
+            }
+            Selection::None => {}
+        }
+    }
+
+    fn bar(&self, x: f32, y: f32, w: f32, v: i32, max: i32, label: &str) {
+        let f = v as f32 / max as f32;
+        draw_rectangle(x, y, w, 12.0, Color::new(0.0, 0.0, 0.0, 0.6));
+        draw_rectangle(x, y, w * f.clamp(0.0, 1.0), 12.0, if f > 0.6 { GOOD } else if f > 0.3 { COIN } else { BAD });
+        draw_rectangle_lines(x, y, w, 12.0, 1.0, GILT_DIM);
+        self.text(&format!("{label} {v}/{max}"), x + w + 8.0, y + 11.0, 13, TEXT, false);
+    }
+
+    // ---------- уведомления, подсказки ----------
+
+    fn draw_notes(&self) {
+        let x = screen_width() - 370.0;
+        let mut y = TOP + 10.0;
+        for n in self.notes.iter().rev() {
+            let age = self.time - n.born;
+            if age > 9.0 {
+                continue;
+            }
+            let a = if age > 7.0 { 1.0 - (age - 7.0) / 2.0 } else { 1.0 };
+            draw_rectangle(x, y, 360.0, 28.0, alpha(PANEL, 0.9 * a));
+            draw_rectangle(x, y, 4.0, 28.0, alpha(n.color, a));
+            draw_rectangle_lines(x, y, 360.0, 28.0, 1.0, alpha(GILT_DIM, a));
+            let mut t = n.text.clone();
+            while self.text_w(&t, 14, false) > 340.0 && t.chars().count() > 4 {
+                t = t.chars().take(t.chars().count() - 2).collect::<String>();
+            }
+            self.text(&t, x + 12.0, y + 19.0, 14, alpha(n.color, a), false);
+            y += 32.0;
+        }
+    }
+
+    fn draw_update_banner(&self, fr: &mut Frame) {
+        if let UpdateStatus::Ready(v) = self.updater.status() {
+            let w = 430.0;
+            let r = Rect::new((screen_width() - w) / 2.0, TOP + 8.0, w, 44.0);
+            fr.rects.push(r);
+            panel(r);
+            self.text(&format!("Загружена новая версия {v}"), r.x + 14.0, r.y + 28.0, 15, GILT, true);
+            if self.button(Rect::new(r.x + w - 150.0, r.y + 8.0, 140.0, 28.0), "Перезапустить", true) {
+                fr.actions.push(Action::Restart);
+            }
+        }
+    }
+
+    fn tile_tooltip(&self, st: &GameState, fr: &mut Frame) {
+        let Some((h, k)) = self.hover else { return };
+        let Some(t) = st.map.get(h) else { return };
+        let v = self.backend.viewer().unwrap_or(0);
+        let check = match self.tool {
+            Some(Tool::Build(kind)) => Some(st.check_build(v, kind, h, k)),
+            Some(Tool::Unit(kind)) => Some(st.check_buy_unit(v, kind, h, k)),
+            Some(Tool::Infra(kind)) => Some(st.check_infra(v, kind, h)),
+            _ => None,
+        };
+        if let Some(res) = check {
+            fr.tooltip = vec![match res {
+                Ok(()) => ("✓ Можно разместить".into(), GOOD),
+                Err(e) => (e, BAD),
+            }];
+            return;
+        }
+        if self.time - self.hover_since < 0.6 || self.drag.is_some() {
+            return;
+        }
+        let mut tip = vec![(t.terrain.name().to_string(), GILT)];
+        if t.oil {
+            tip.push(("Нефть".into(), FUEL));
+        }
+        match t.slots[k] {
+            Slot::Building(id) => {
+                if let Some(b) = st.buildings.get(&id) {
+                    tip.push((format!("{} ({})", b.kind.def().name, st.players[b.owner as usize].name), TEXT));
+                    if Some(b.owner) == self.backend.viewer() {
+                        if let Some(s) = self.econ.as_ref().and_then(|e| e.2.status.get(&id)) {
+                            tip.push(if s.active { ("Работает".into(), GOOD) } else { (s.reason.unwrap_or("Простаивает").into(), BAD) });
+                        }
+                    }
+                }
+            }
+            Slot::Unit(id) => {
+                if let Some(u) = st.units.get(&id) {
+                    tip.push((format!("{} ({}) ОЗ {}/{}", u.kind.def().name, st.players[u.owner as usize].name, u.hp, u.kind.def().hp), TEXT));
+                }
+            }
+            Slot::Empty => {}
+        }
+        let nets: Vec<&str> = Infra::ALL.iter().filter(|x| t.has(**x)).map(|x| x.name()).collect();
+        if !nets.is_empty() {
+            tip.push((nets.join(", "), TEXT_DIM));
+        }
+        fr.tooltip = tip;
+    }
+
+    fn draw_tooltip(&self, fr: &Frame) {
+        if fr.tooltip.is_empty() {
+            return;
+        }
+        let w = fr.tooltip.iter().map(|(l, _)| self.text_w(l, 14, false)).fold(0.0, f32::max) + 24.0;
+        let h = fr.tooltip.len() as f32 * 19.0 + 14.0;
+        let m = mouse();
+        let x = (m.x + 18.0).min(screen_width() - w - 4.0);
+        let y = (m.y + 18.0).min(screen_height() - h - 4.0);
+        panel(Rect::new(x, y, w, h));
+        for (i, (l, c)) in fr.tooltip.iter().enumerate() {
+            self.text(l, x + 12.0, y + 22.0 + i as f32 * 19.0, 14, *c, i == 0);
+        }
+    }
+
+    // ---------- оверлеи ----------
+
+    fn modal(&self, w: f32, h: f32) -> Rect {
+        draw_rectangle(0.0, 0.0, screen_width(), screen_height(), Color::new(0.0, 0.02, 0.05, 0.72));
+        let r = Rect::new((screen_width() - w) / 2.0, (screen_height() - h) / 2.0, w, h);
+        panel(r);
+        r
+    }
+
+    fn draw_handover(&self, st: &GameState, p: u8, fr: &mut Frame) {
+        let r = self.modal(460.0, 190.0);
+        let pl = &st.players[p as usize];
+        self.text_c("ПЕРЕДАЧА ХОДА", r.x + r.w / 2.0, r.y + 32.0, 16, GILT_DIM, true);
+        self.text_c(&pl.name, r.x + r.w / 2.0, r.y + 72.0, 32, rgb(pl.color), true);
+        self.text_c(&format!("Ход {}", st.turn), r.x + r.w / 2.0, r.y + 106.0, 15, TEXT_DIM, false);
+        if self.button(Rect::new(r.x + r.w / 2.0 - 90.0, r.y + 130.0, 180.0, 36.0), "Начать ход", true) {
+            fr.actions.push(Action::Handover);
+        }
+    }
+
+    fn draw_victory(&self, st: &GameState, w: u8, fr: &mut Frame) {
+        let r = self.modal(460.0, 200.0);
+        let pl = &st.players[w as usize];
+        self.text_c("ПОБЕДА", r.x + r.w / 2.0, r.y + 40.0, 28, GILT, true);
+        self.text_c(&pl.name, r.x + r.w / 2.0, r.y + 84.0, 26, rgb(pl.color), true);
+        self.text_c(&format!("Ходов сыграно: {}", st.turn), r.x + r.w / 2.0, r.y + 116.0, 14, TEXT_DIM, false);
+        if self.button(Rect::new(r.x + r.w / 2.0 - 80.0, r.y + 142.0, 160.0, 36.0), "Выход", true) {
+            fr.actions.push(Action::Quit);
+        }
+    }
+
+    fn draw_help(&self, fr: &mut Frame) {
+        let lines = [
+            ("Управление", GILT),
+            ("ЛКМ — выбрать юнит/здание/клетку; перетаскивание — сдвиг карты", TEXT),
+            ("ПКМ — приказ выбранному юниту: идти в слот или атаковать", TEXT),
+            ("Колесо — масштаб · WASD/стрелки — камера · H — к мэрии", TEXT),
+            ("Enter — следующий ход · Esc — отмена · F1 — справка · F11 — экран", TEXT),
+            ("", TEXT),
+            ("Экономика", GILT),
+            ("Большая клетка = 6 маленьких: в каждой здание или юнит.", TEXT),
+            ("Здание работает, только если его клетка связана ДОРОГОЙ с мэрией.", TEXT),
+            ("ЛЭП, водопровод и нефтепровод объединяют клетки в сети;", TEXT),
+            ("в пределах одной клетки здания делят ресурсы и без сетей.", TEXT),
+            ("Цепочка: нефтевышка → нефтепровод → НПЗ (+вода, +энергия) → топливо", TEXT),
+            ("→ ТЭС даёт много энергии; топливо нужно и технике.", TEXT),
+            ("Доход начисляется в конце вашего хода.", TEXT),
+            ("", TEXT),
+            ("Цель: разрушить мэрию противника.", GOOD),
+        ];
+        let r = self.modal(600.0, lines.len() as f32 * 22.0 + 80.0);
+        for (i, (l, c)) in lines.iter().enumerate() {
+            self.text(l, r.x + 24.0, r.y + 36.0 + i as f32 * 22.0, if *c == GILT { 17 } else { 14 }, *c, *c == GILT);
+        }
+        if self.button(Rect::new(r.x + r.w / 2.0 - 60.0, r.y + r.h - 42.0, 120.0, 30.0), "Закрыть", true) {
+            fr.actions.push(Action::Help);
+        }
+    }
+
+    pub fn draw_waiting(&self) {
+        let r = Rect::new((screen_width() - 480.0) / 2.0, (screen_height() - 130.0) / 2.0, 480.0, 130.0);
+        panel(r);
+        self.text_c("СЕТЕВАЯ ИГРА", r.x + r.w / 2.0, r.y + 34.0, 18, GILT, true);
+        self.text_c(self.backend.status(), r.x + r.w / 2.0, r.y + 72.0, 14, TEXT, false);
+        let dots = ".".repeat((self.time * 2.0) as usize % 4);
+        self.text_c(&format!("ожидание{dots}"), r.x + r.w / 2.0, r.y + 102.0, 13, TEXT_DIM, false);
+    }
+}

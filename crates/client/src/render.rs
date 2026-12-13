@@ -1,0 +1,358 @@
+//! Отрисовка карты. Всё в экранных координатах, только видимые клетки.
+
+use crate::icons::*;
+use crate::theme::*;
+use crate::view::*;
+use crate::{App, Selection, Tool};
+use buildastrat_core::{BuildingKind, GameState, Hex, Infra, Slot, Terrain};
+use macroquad::prelude::*;
+
+fn tri(c: Vec2, s: f32, k: usize, col: Color) {
+    draw_triangle(c, c + corner(k) * s, c + corner(k + 1) * s, col);
+}
+
+fn fill_hex(c: Vec2, s: f32, col: Color) {
+    (0..6).for_each(|k| tri(c, s, k, col));
+}
+
+fn tri_outline(c: Vec2, s: f32, k: usize, t: f32, col: Color) {
+    let (a, b) = (c + corner(k) * s * 0.97, c + corner(k + 1) * s * 0.97);
+    let cc = c + (corner(k) + corner(k + 1)) * s * 0.06;
+    for (p, q) in [(cc, a), (a, b), (b, cc)] {
+        draw_line(p.x, p.y, q.x, q.y, t, col);
+    }
+}
+
+fn line(a: Vec2, b: Vec2, t: f32, col: Color) {
+    draw_line(a.x, a.y, b.x, b.y, t, col);
+}
+
+/// Смещение «полосы» каждой сети от центра клетки, чтобы сети не накладывались.
+fn lane(kind: Infra) -> Vec2 {
+    match kind {
+        Infra::Road => vec2(0.0, 0.0),
+        Infra::PowerLine => vec2(0.0, -0.24),
+        Infra::WaterPipe => vec2(-0.2, 0.13),
+        Infra::OilPipe => vec2(0.2, 0.13),
+    }
+}
+
+impl App {
+    pub fn draw_map(&self, st: &GameState) {
+        let z = self.view.zoom;
+        let s = HEX * z;
+        let (sw, sh) = (screen_width(), screen_height());
+        let visible: Vec<(usize, Hex, Vec2)> = (0..st.map.tiles.len())
+            .filter_map(|i| {
+                let h = st.map.hex_at(i);
+                let c = self.view.w2s(hex_center(h));
+                (c.x > -s * 1.5 && c.y > -s * 1.5 && c.x < sw + s * 1.5 && c.y < sh + s * 1.5).then_some((i, h, c))
+            })
+            .collect();
+        let detail = z > 0.42;
+        let viewer = self.backend.viewer();
+
+        // 1. Местность: 6 треугольников с лёгкой разницей тона.
+        for &(i, _, c) in &visible {
+            let base = terrain_color(st.map.tiles[i].terrain);
+            for k in 0..6 {
+                tri(c, s, k, shade(base, [1.0, 0.95, 0.91, 0.94, 0.97, 1.03][k]));
+            }
+        }
+        // 2. Декор в пустых слотах.
+        if detail {
+            for &(i, _, c) in &visible {
+                let t = &st.map.tiles[i];
+                for k in 0..6 {
+                    if t.slots[k] == Slot::Empty {
+                        decor(t.terrain, c + slot_centroid(k) * s, s * 0.2, k);
+                    }
+                }
+            }
+        }
+        // 3. Сетка: тонкие спицы слотов и контур гекса.
+        let grid = Color::new(0.0, 0.0, 0.0, 0.16);
+        for &(i, _, c) in &visible {
+            if st.map.tiles[i].terrain == Terrain::Water {
+                continue;
+            }
+            if detail {
+                for k in 0..6 {
+                    line(c, c + corner(k) * s, 1.0, Color::new(0.0, 0.0, 0.0, 0.09));
+                }
+            }
+            for k in 0..6 {
+                line(c + corner(k) * s, c + corner(k + 1) * s, 1.0, grid);
+            }
+        }
+        // 4. Территории: тонировка и границы цвета игрока (как в Civ VI).
+        for &(i, h, c) in &visible {
+            let Some(o) = st.map.tiles[i].owner else { continue };
+            let col = rgb(st.players[o as usize].color);
+            fill_hex(c, s, alpha(col, 0.10));
+            for k in 0..6 {
+                let other = st.map.get(h.neighbor(k)).and_then(|t| t.owner);
+                if other != Some(o) {
+                    let (a, b) = (c + corner(k) * s * 0.93, c + corner(k + 1) * s * 0.93);
+                    line(a, b, (4.0 * z).max(2.0), col);
+                    line(c + corner(k) * s * 0.86, c + corner(k + 1) * s * 0.86, (2.0 * z).max(1.0), alpha(col, 0.35));
+                }
+            }
+        }
+        // 5. Сети.
+        for kind in Infra::ALL {
+            for &(i, h, c) in &visible {
+                let t = &st.map.tiles[i];
+                if !t.has(kind) {
+                    continue;
+                }
+                let lc = c + lane(kind) * s;
+                let mut any = false;
+                for k in 0..6 {
+                    if st.map.get(h.neighbor(k)).is_some_and(|n| n.has(kind)) {
+                        any = true;
+                        let nc = self.view.w2s(hex_center(h.neighbor(k))) + lane(kind) * s;
+                        infra_segment(kind, lc, (lc + nc) * 0.5, z);
+                    }
+                }
+                infra_node(kind, lc, z, any);
+            }
+        }
+        // 6. Нефть.
+        for &(i, _, c) in &visible {
+            if st.map.tiles[i].oil {
+                res_icon(Res::Crude, c + vec2(0.0, 0.42) * s, s * 0.11);
+            }
+        }
+        // 7. Подсветка: досягаемость выбранного юнита, цели атаки.
+        if let (Selection::Unit(uid), Some((_, _, reach))) = (self.selection, &self.reach) {
+            if let Some(u) = st.units.get(&uid) {
+                let mine = viewer == Some(u.owner);
+                if mine && u.moves > 0 {
+                    for h in reach.keys() {
+                        let c = self.view.w2s(hex_center(*h));
+                        if *h != u.hex {
+                            fill_hex(c, s, Color::new(0.55, 0.85, 1.0, 0.22));
+                        }
+                        // контур зоны хода
+                        for k in 0..6 {
+                            if !reach.contains_key(&h.neighbor(k)) {
+                                line(c + corner(k) * s * 0.96, c + corner(k + 1) * s * 0.96, (3.0 * z).max(2.0), Color::new(0.75, 0.95, 1.0, 0.9));
+                            }
+                        }
+                    }
+                }
+                if mine && !u.attacked && u.moves > 0 {
+                    for h in u.hex.range(u.kind.def().range) {
+                        for k in 0..6 {
+                            if st.check_attack(u.owner, uid, h, k).is_ok() {
+                                let c = self.view.w2s(hex_center(h));
+                                tri(c, s, k, Color::new(1.0, 0.15, 0.1, 0.30));
+                                tri_outline(c, s, k, 2.5, BAD);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 8. Содержимое слотов.
+        let econ = self.econ.as_ref().map(|e| &e.2);
+        for &(i, h, c) in &visible {
+            let t = &st.map.tiles[i];
+            if let Slot::Building(id) = t.slots[0] {
+                if let Some(b) = st.buildings.get(&id).filter(|b| b.kind == BuildingKind::CityHall) {
+                    let col = rgb(st.players[b.owner as usize].color);
+                    city_hall(c + vec2(0.0, 0.2) * s, s * 0.6, col);
+                    continue;
+                }
+            }
+            for k in 0..6 {
+                let p = c + slot_centroid(k) * s;
+                let r = s * 0.25;
+                match t.slots[k] {
+                    Slot::Building(id) => {
+                        let Some(b) = st.buildings.get(&id) else { continue };
+                        let col = rgb(st.players[b.owner as usize].color);
+                        draw_poly(p.x, p.y, 6, r * 1.22, 30.0, col);
+                        draw_poly(p.x, p.y, 6, r * 1.05, 30.0, Color::from_rgba(232, 226, 210, 255));
+                        building_icon(b.kind, p, r * 0.78);
+                        let inactive = Some(b.owner) == viewer && econ.and_then(|e| e.status.get(&id)).is_some_and(|s| !s.active);
+                        if inactive && detail {
+                            let q = p + vec2(r * 0.85, -r * 0.85);
+                            draw_circle(q.x, q.y, r * 0.38, BAD);
+                            draw_rectangle(q.x - r * 0.06, q.y - r * 0.25, r * 0.12, r * 0.3, WHITE);
+                            draw_rectangle(q.x - r * 0.06, q.y + r * 0.1, r * 0.12, r * 0.12, WHITE);
+                        }
+                        let max = b.kind.def().hp;
+                        if b.hp < max {
+                            hp_bar(p + vec2(0.0, r * 1.25), r * 1.8, b.hp as f32 / max as f32);
+                        }
+                    }
+                    Slot::Unit(id) => {
+                        let Some(u) = st.units.get(&id) else { continue };
+                        let col = rgb(st.players[u.owner as usize].color);
+                        let ready = Some(u.owner) == viewer && st.current == u.owner && (u.moves > 0 && !u.attacked);
+                        if ready {
+                            draw_circle(p.x, p.y, r * 1.22, GILT);
+                        }
+                        draw_circle(p.x, p.y, r * 1.08, Color::new(0.05, 0.07, 0.1, 1.0));
+                        draw_circle(p.x, p.y, r * 0.98, col);
+                        draw_circle_lines(p.x, p.y, r * 0.98, 1.0, shade(col, 1.4));
+                        unit_icon(u.kind, p, r * 0.72, WHITE);
+                        let max = u.kind.def().hp;
+                        if u.hp < max {
+                            hp_bar(p + vec2(0.0, r * 1.3), r * 1.8, u.hp as f32 / max as f32);
+                        }
+                    }
+                    Slot::Empty => {}
+                }
+            }
+            let _ = h;
+        }
+        // 9. Выделение и наведение.
+        let sel_slots: Vec<(Hex, usize)> = match self.selection {
+            Selection::Unit(id) => st.units.get(&id).map(|u| vec![(u.hex, u.slot as usize)]).unwrap_or_default(),
+            Selection::Building(id) => st
+                .buildings
+                .get(&id)
+                .map(|b| if b.kind == BuildingKind::CityHall { (0..6).map(|k| (b.hex, k)).collect() } else { vec![(b.hex, b.slot as usize)] })
+                .unwrap_or_default(),
+            _ => vec![],
+        };
+        for (h, k) in sel_slots {
+            tri_outline(self.view.w2s(hex_center(h)), s, k, 3.0, GILT);
+        }
+        if let Selection::Tile(h) = self.selection {
+            let c = self.view.w2s(hex_center(h));
+            for k in 0..6 {
+                line(c + corner(k) * s, c + corner(k + 1) * s, 3.0, GILT);
+            }
+        }
+        if let Some((h, k)) = self.hover {
+            let c = self.view.w2s(hex_center(h));
+            let v = viewer.unwrap_or(0);
+            match self.tool {
+                Some(Tool::Infra(kind)) => {
+                    let ok = st.check_infra(v, kind, h).is_ok();
+                    fill_hex(c, s, if ok { Color::new(0.3, 1.0, 0.4, 0.25) } else { Color::new(1.0, 0.2, 0.2, 0.25) });
+                }
+                Some(Tool::Bulldozer) => fill_hex(c, s, Color::new(1.0, 0.6, 0.1, 0.25)),
+                Some(Tool::Build(kind)) => {
+                    let ok = st.check_build(v, kind, h, k).is_ok();
+                    tri(c, s, k, if ok { Color::new(0.3, 1.0, 0.4, 0.35) } else { Color::new(1.0, 0.2, 0.2, 0.35) });
+                    let p = c + slot_centroid(k) * s;
+                    building_icon(kind, p, s * 0.2);
+                }
+                Some(Tool::Unit(kind)) => {
+                    let ok = st.check_buy_unit(v, kind, h, k).is_ok();
+                    tri(c, s, k, if ok { Color::new(0.3, 1.0, 0.4, 0.35) } else { Color::new(1.0, 0.2, 0.2, 0.35) });
+                }
+                None => tri(c, s, k, Color::new(1.0, 1.0, 1.0, 0.16)),
+            }
+        }
+        // 10. Баннеры мэрий (как городские баннеры Civ VI).
+        if z > 0.35 {
+            for b in st.buildings.values().filter(|b| b.kind == BuildingKind::CityHall) {
+                let c = self.view.w2s(hex_center(b.hex));
+                let p = &st.players[b.owner as usize];
+                let col = rgb(p.color);
+                let label = format!("★ {}", p.name);
+                let tw = self.text_w(&label, 13, true);
+                let (w, hgt) = (tw + 18.0, 22.0);
+                let (x, y) = (c.x - w / 2.0, c.y - s * 0.97);
+                draw_rectangle(x, y, w, hgt, shade(col, 0.55));
+                draw_rectangle(x, y, w, hgt * 0.5, alpha(col, 0.5));
+                draw_rectangle_lines(x, y, w, hgt, 1.5, GILT);
+                self.text(&label, x + 9.0, y + 15.0, 13, TEXT, true);
+                let f = b.hp as f32 / b.kind.def().hp as f32;
+                draw_rectangle(x + 2.0, y + hgt - 4.0, (w - 4.0) * f.clamp(0.0, 1.0), 3.0, if f > 0.6 { GOOD } else if f > 0.3 { COIN } else { BAD });
+            }
+        }
+    }
+}
+
+fn hp_bar(center: Vec2, w: f32, f: f32) {
+    let h = (w * 0.09).clamp(3.0, 6.0);
+    draw_rectangle(center.x - w / 2.0 - 1.0, center.y - 1.0, w + 2.0, h + 2.0, BLACK);
+    let col = if f > 0.6 { GOOD } else if f > 0.3 { COIN } else { BAD };
+    draw_rectangle(center.x - w / 2.0, center.y, w * f.clamp(0.0, 1.0), h, col);
+}
+
+fn infra_segment(kind: Infra, a: Vec2, b: Vec2, z: f32) {
+    match kind {
+        Infra::Road => {
+            line(a, b, 9.0 * z, Color::from_rgba(60, 58, 55, 255));
+            line(a, b, 7.0 * z, Color::from_rgba(92, 90, 86, 255));
+            line(a, b, 1.0 * z, Color::from_rgba(230, 220, 160, 200));
+        }
+        Infra::PowerLine => {
+            line(a, b, 2.0 * z, Color::from_rgba(40, 40, 40, 230));
+            line(a + vec2(0.0, 2.0 * z), b + vec2(0.0, 2.0 * z), 1.0 * z, alpha(POWER, 0.8));
+        }
+        Infra::WaterPipe => {
+            line(a, b, 5.0 * z, Color::from_rgba(25, 55, 110, 255));
+            line(a, b, 3.0 * z, WATER);
+        }
+        Infra::OilPipe => {
+            line(a, b, 5.0 * z, Color::from_rgba(120, 70, 30, 255));
+            line(a, b, 3.0 * z, Color::from_rgba(35, 30, 28, 255));
+        }
+    }
+}
+
+fn infra_node(kind: Infra, p: Vec2, z: f32, connected: bool) {
+    match kind {
+        Infra::Road => draw_circle(p.x, p.y, 4.5 * z, Color::from_rgba(92, 90, 86, 255)),
+        Infra::PowerLine => {
+            draw_rectangle(p.x - 3.0 * z, p.y - 5.0 * z, 6.0 * z, 10.0 * z, Color::from_rgba(70, 70, 70, 255));
+            draw_rectangle(p.x - 6.0 * z, p.y - 4.0 * z, 12.0 * z, 2.0 * z, Color::from_rgba(70, 70, 70, 255));
+            if !connected {
+                bolt(p + vec2(0.0, -10.0 * z), 4.0 * z, POWER);
+            }
+        }
+        Infra::WaterPipe => draw_circle(p.x, p.y, 4.0 * z, WATER),
+        Infra::OilPipe => draw_circle(p.x, p.y, 4.0 * z, Color::from_rgba(120, 70, 30, 255)),
+    }
+}
+
+/// Мелкий декор местности в свободном слоте.
+fn decor(t: Terrain, p: Vec2, s: f32, k: usize) {
+    match t {
+        Terrain::Forest => {
+            for (dx, dy, f) in [(-0.45, 0.1, 0.9), (0.4, 0.2, 0.8), (0.0, -0.3, 1.0)] {
+                let q = p + vec2(dx, dy) * s;
+                draw_rectangle(q.x - s * 0.06, q.y + s * 0.2 * f, s * 0.12, s * 0.22, Color::from_rgba(90, 60, 35, 255));
+                draw_triangle(q + vec2(-0.35, 0.3) * s * f, q + vec2(0.35, 0.3) * s * f, q + vec2(0.0, -0.55) * s * f, Color::from_rgba(32, 78, 38, 255));
+            }
+        }
+        Terrain::Hills => {
+            draw_triangle(p + vec2(-0.8, 0.35) * s, p + vec2(0.8, 0.35) * s, p + vec2(0.0, -0.4) * s, Color::from_rgba(126, 116, 70, 255));
+            draw_triangle(p + vec2(-0.3, -0.15) * s, p + vec2(0.3, -0.15) * s, p + vec2(0.0, -0.4) * s, Color::from_rgba(170, 160, 110, 255));
+        }
+        Terrain::Mountains => {
+            draw_triangle(p + vec2(-0.9, 0.5) * s, p + vec2(0.9, 0.5) * s, p + vec2(0.0, -0.9) * s, Color::from_rgba(92, 88, 86, 255));
+            draw_triangle(p + vec2(0.0, 0.5) * s, p + vec2(0.9, 0.5) * s, p + vec2(0.0, -0.9) * s, Color::from_rgba(78, 74, 72, 255));
+            draw_triangle(p + vec2(-0.3, -0.43) * s, p + vec2(0.3, -0.43) * s, p + vec2(0.0, -0.9) * s, Color::from_rgba(240, 240, 245, 255));
+        }
+        Terrain::Water => {
+            if k % 2 == 0 {
+                let c = Color::from_rgba(120, 170, 220, 140);
+                line(p + vec2(-0.5, 0.0) * s, p + vec2(0.0, -0.15) * s, 1.5, c);
+                line(p + vec2(0.0, -0.15) * s, p + vec2(0.5, 0.0) * s, 1.5, c);
+            }
+        }
+        Terrain::Desert => {
+            if k % 2 == 1 {
+                line(p + vec2(-0.6, 0.1) * s, p + vec2(0.6, -0.1) * s, 1.5, Color::from_rgba(190, 165, 100, 200));
+            }
+        }
+        Terrain::Plains => {
+            if k % 3 == 0 {
+                let c = Color::from_rgba(90, 130, 55, 220);
+                line(p, p + vec2(-0.2, -0.4) * s, 1.2, c);
+                line(p, p + vec2(0.1, -0.45) * s, 1.2, c);
+                line(p, p + vec2(0.3, -0.3) * s, 1.2, c);
+            }
+        }
+    }
+}

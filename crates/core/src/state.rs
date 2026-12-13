@@ -1,0 +1,592 @@
+//! Состояние партии и применение команд.
+
+use crate::command::{Command, GameEvent};
+use crate::defs::{BuildingKind, Infra, Requirement, Terrain, UnitKind};
+use crate::hex::Hex;
+use crate::map::{Map, Slot};
+use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
+
+pub type PlayerId = u8;
+
+pub const START_MONEY: i64 = 250;
+pub const START_FUEL: i64 = 10;
+pub const CITY_RADIUS: i32 = 3;
+pub const BUILDING_RADIUS: i32 = 1;
+pub const MAX_PLAYERS: usize = 4;
+
+pub const PLAYER_COLORS: [[u8; 3]; MAX_PLAYERS] = [[45, 120, 230], [215, 55, 50], [40, 175, 85], [225, 175, 30]];
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GameConfig {
+    pub width: i32,
+    pub height: i32,
+    pub seed: u64,
+    pub players: Vec<String>,
+}
+
+impl Default for GameConfig {
+    fn default() -> Self {
+        GameConfig { width: 34, height: 24, seed: 2026, players: vec!["Синие".into(), "Красные".into()] }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Player {
+    pub id: PlayerId,
+    pub name: String,
+    pub color: [u8; 3],
+    pub money: i64,
+    pub fuel: i64,
+    pub defeated: bool,
+    pub city_hall: Hex,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Building {
+    pub id: u32,
+    pub kind: BuildingKind,
+    pub owner: PlayerId,
+    pub hex: Hex,
+    pub slot: u8,
+    pub hp: i32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Unit {
+    pub id: u32,
+    pub kind: UnitKind,
+    pub owner: PlayerId,
+    pub hex: Hex,
+    pub slot: u8,
+    pub hp: i32,
+    pub moves: i32,
+    pub attacked: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GameState {
+    pub map: Map,
+    pub players: Vec<Player>,
+    pub buildings: BTreeMap<u32, Building>,
+    pub units: BTreeMap<u32, Unit>,
+    pub next_id: u32,
+    pub turn: u32,
+    pub current: PlayerId,
+    pub winner: Option<PlayerId>,
+    /// Растёт при каждом изменении — удобно для кэшей на клиенте.
+    pub version: u64,
+}
+
+type R<T = ()> = Result<T, String>;
+
+fn damage(atk: i32, def: i32, hp: i32, max_hp: i32) -> i32 {
+    let base = (atk * 2 - def).max(1);
+    (base * (hp + max_hp) / (2 * max_hp)).max(1)
+}
+
+impl GameState {
+    pub fn new(cfg: &GameConfig) -> Self {
+        let n = cfg.players.len().clamp(1, MAX_PLAYERS);
+        let (map, starts) = Map::generate(cfg.width, cfg.height, cfg.seed, n);
+        let mut st = GameState {
+            map,
+            players: Vec::new(),
+            buildings: BTreeMap::new(),
+            units: BTreeMap::new(),
+            next_id: 1,
+            turn: 1,
+            current: 0,
+            winner: None,
+            version: 0,
+        };
+        for (i, name) in cfg.players.iter().take(n).enumerate() {
+            let p = i as PlayerId;
+            let hex = starts[i];
+            st.players.push(Player {
+                id: p,
+                name: name.clone(),
+                color: PLAYER_COLORS[i],
+                money: START_MONEY,
+                fuel: START_FUEL,
+                defeated: false,
+                city_hall: hex,
+            });
+            let id = st.alloc_id();
+            st.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex, slot: 0, hp: BuildingKind::CityHall.def().hp });
+            let t = st.map.get_mut(hex).expect("start on map");
+            t.slots = [Slot::Building(id); 6];
+            t.infra |= Infra::Road.bit();
+            for d in [0usize, 3] {
+                st.spawn_unit(UnitKind::Infantry, p, hex.neighbor(d), ((d + 3) % 6) as u8, true);
+            }
+        }
+        st.recompute_territory();
+        st
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn spawn_unit(&mut self, kind: UnitKind, owner: PlayerId, hex: Hex, slot: u8, ready: bool) -> u32 {
+        let id = self.alloc_id();
+        let d = kind.def();
+        self.units.insert(id, Unit { id, kind, owner, hex, slot, hp: d.hp, moves: if ready { d.moves } else { 0 }, attacked: !ready });
+        self.map.get_mut(hex).expect("hex").slots[slot as usize] = Slot::Unit(id);
+        id
+    }
+
+    // ---------- запросы ----------
+
+    pub fn slot(&self, hex: Hex, slot: usize) -> Option<Slot> {
+        self.map.get(hex).and_then(|t| t.slots.get(slot).copied())
+    }
+
+    pub fn building_at(&self, hex: Hex, slot: usize) -> Option<&Building> {
+        match self.slot(hex, slot)? {
+            Slot::Building(id) => self.buildings.get(&id),
+            _ => None,
+        }
+    }
+
+    pub fn unit_at(&self, hex: Hex, slot: usize) -> Option<&Unit> {
+        match self.slot(hex, slot)? {
+            Slot::Unit(id) => self.units.get(&id),
+            _ => None,
+        }
+    }
+
+    pub fn has_enemy_unit(&self, hex: Hex, player: PlayerId) -> bool {
+        self.map.get(hex).is_some_and(|t| {
+            t.slots.iter().any(|s| matches!(s, Slot::Unit(id) if self.units.get(id).is_some_and(|u| u.owner != player)))
+        })
+    }
+
+    fn has_enemy_city_hall(&self, hex: Hex, player: PlayerId) -> bool {
+        self.building_at(hex, 0).is_some_and(|b| b.kind == BuildingKind::CityHall && b.owner != player)
+    }
+
+    pub fn is_turn_of(&self, player: PlayerId) -> bool {
+        self.winner.is_none() && self.current == player
+    }
+
+    /// Клетки, куда юнит дойдёт в этот ход, и стоимость пути (Дейкстра).
+    pub fn reachable(&self, unit_id: u32) -> HashMap<Hex, i32> {
+        let mut out = HashMap::new();
+        let Some(u) = self.units.get(&unit_id) else { return out };
+        let mut heap = BinaryHeap::new();
+        out.insert(u.hex, 0);
+        heap.push(Reverse((0, u.hex)));
+        while let Some(Reverse((cost, h))) = heap.pop() {
+            if out.get(&h).is_some_and(|&c| c < cost) {
+                continue;
+            }
+            let road_here = self.map.get(h).is_some_and(|t| t.has(Infra::Road));
+            for n in h.neighbors() {
+                let Some(t) = self.map.get(n) else { continue };
+                let Some(tc) = t.terrain.move_cost() else { continue };
+                if self.has_enemy_unit(n, u.owner) || self.has_enemy_city_hall(n, u.owner) {
+                    continue;
+                }
+                let step = if road_here && t.has(Infra::Road) { 1 } else { tc };
+                let nc = cost + step;
+                if nc <= u.moves && out.get(&n).is_none_or(|&c| nc < c) {
+                    out.insert(n, nc);
+                    heap.push(Reverse((nc, n)));
+                }
+            }
+        }
+        out
+    }
+
+    // ---------- проверки (используются и UI для подсказок) ----------
+
+    pub fn check_build(&self, player: PlayerId, kind: BuildingKind, hex: Hex, slot: usize) -> R {
+        let d = kind.def();
+        if kind == BuildingKind::CityHall {
+            return Err("Мэрию построить нельзя".into());
+        }
+        let t = self.map.get(hex).ok_or("За пределами карты")?;
+        if !t.terrain.buildable() {
+            return Err(format!("Нельзя строить: {}", t.terrain.name()));
+        }
+        if t.owner != Some(player) {
+            return Err("Вне вашей территории".into());
+        }
+        if slot >= 6 || t.slots[slot] != Slot::Empty {
+            return Err("Клетка занята".into());
+        }
+        match d.req {
+            Requirement::NearWater if !self.map.near_water(hex) => return Err("Нужен водоём рядом".into()),
+            Requirement::OnOil if !t.oil => return Err("Нужно месторождение нефти".into()),
+            _ => {}
+        }
+        if self.players[player as usize].money < d.cost {
+            return Err("Недостаточно денег".into());
+        }
+        Ok(())
+    }
+
+    pub fn check_infra(&self, player: PlayerId, kind: Infra, hex: Hex) -> R {
+        let t = self.map.get(hex).ok_or("За пределами карты")?;
+        if !t.terrain.buildable() {
+            return Err(format!("Нельзя прокладывать: {}", t.terrain.name()));
+        }
+        if t.owner != Some(player) {
+            return Err("Вне вашей территории".into());
+        }
+        if t.has(kind) {
+            return Err(format!("{} уже есть", kind.name()));
+        }
+        if self.players[player as usize].money < kind.cost() {
+            return Err("Недостаточно денег".into());
+        }
+        Ok(())
+    }
+
+    pub fn check_buy_unit(&self, player: PlayerId, kind: UnitKind, hex: Hex, slot: usize) -> R {
+        let d = kind.def();
+        let t = self.map.get(hex).ok_or("За пределами карты")?;
+        if t.terrain.move_cost().is_none() {
+            return Err(format!("Непроходимо: {}", t.terrain.name()));
+        }
+        if slot >= 6 || t.slots[slot] != Slot::Empty {
+            return Err("Клетка занята".into());
+        }
+        if self.has_enemy_unit(hex, player) {
+            return Err("В клетке враг".into());
+        }
+        let near_spawner = self.buildings.values().any(|b| {
+            b.owner == player
+                && b.hex.distance(hex) <= 1
+                && (b.kind == BuildingKind::MilitaryBase || (!d.needs_base && b.kind == BuildingKind::CityHall))
+        });
+        if !near_spawner {
+            return Err(if d.needs_base { "Только рядом с военной базой" } else { "Только рядом с мэрией или базой" }.into());
+        }
+        if self.players[player as usize].money < d.cost {
+            return Err("Недостаточно денег".into());
+        }
+        Ok(())
+    }
+
+    pub fn check_move(&self, player: PlayerId, unit_id: u32, hex: Hex, slot: usize) -> R<i32> {
+        let u = self.units.get(&unit_id).ok_or("Нет такого юнита")?;
+        if u.owner != player {
+            return Err("Это не ваш юнит".into());
+        }
+        let t = self.map.get(hex).ok_or("За пределами карты")?;
+        if slot >= 6 || t.slots[slot] != Slot::Empty {
+            return Err("Клетка занята".into());
+        }
+        if hex == u.hex {
+            return Ok(0);
+        }
+        let cost = *self.reachable(unit_id).get(&hex).ok_or("Слишком далеко")?;
+        if u.kind.def().uses_fuel && self.players[player as usize].fuel < 1 {
+            return Err("Нет топлива".into());
+        }
+        Ok(cost)
+    }
+
+    pub fn check_attack(&self, player: PlayerId, unit_id: u32, hex: Hex, slot: usize) -> R {
+        let u = self.units.get(&unit_id).ok_or("Нет такого юнита")?;
+        if u.owner != player {
+            return Err("Это не ваш юнит".into());
+        }
+        if u.attacked || u.moves <= 0 {
+            return Err("Юнит уже действовал".into());
+        }
+        let enemy = match self.slot(hex, slot).ok_or("За пределами карты")? {
+            Slot::Unit(id) => self.units[&id].owner != player,
+            Slot::Building(id) => self.buildings[&id].owner != player,
+            Slot::Empty => false,
+        };
+        if !enemy {
+            return Err("Нет цели".into());
+        }
+        if u.hex.distance(hex) > u.kind.def().range {
+            return Err("Цель вне досягаемости".into());
+        }
+        Ok(())
+    }
+
+    // ---------- применение команд ----------
+
+    pub fn apply(&mut self, player: PlayerId, cmd: &Command) -> R<Vec<GameEvent>> {
+        if self.winner.is_some() {
+            return Err("Игра окончена".into());
+        }
+        if player != self.current {
+            return Err("Сейчас не ваш ход".into());
+        }
+        let ev = match *cmd {
+            Command::PlaceBuilding { kind, hex, slot } => {
+                self.check_build(player, kind, hex, slot as usize)?;
+                self.players[player as usize].money -= kind.def().cost;
+                let id = self.alloc_id();
+                self.buildings.insert(id, Building { id, kind, owner: player, hex, slot, hp: kind.def().hp });
+                self.map.get_mut(hex).unwrap().slots[slot as usize] = Slot::Building(id);
+                self.recompute_territory();
+                vec![GameEvent::Built { player, kind, hex }]
+            }
+            Command::PlaceInfra { kind, hex } => {
+                self.check_infra(player, kind, hex)?;
+                self.players[player as usize].money -= kind.cost();
+                self.map.get_mut(hex).unwrap().infra |= kind.bit();
+                vec![]
+            }
+            Command::ClearInfra { hex } => {
+                let city = self.players[player as usize].city_hall == hex;
+                let t = self.map.get_mut(hex).ok_or("За пределами карты")?;
+                if t.owner != Some(player) {
+                    return Err("Вне вашей территории".into());
+                }
+                t.infra = if city { Infra::Road.bit() } else { 0 };
+                vec![]
+            }
+            Command::Demolish { hex, slot } => {
+                let b = self.building_at(hex, slot as usize).ok_or("Здесь нет здания")?;
+                if b.owner != player {
+                    return Err("Это не ваше здание".into());
+                }
+                if b.kind == BuildingKind::CityHall {
+                    return Err("Мэрию снести нельзя".into());
+                }
+                let (id, refund) = (b.id, b.kind.def().cost / 4);
+                self.remove_building(id);
+                self.players[player as usize].money += refund;
+                self.recompute_territory();
+                vec![]
+            }
+            Command::BuyUnit { kind, hex, slot } => {
+                self.check_buy_unit(player, kind, hex, slot as usize)?;
+                self.players[player as usize].money -= kind.def().cost;
+                self.spawn_unit(kind, player, hex, slot, false);
+                vec![GameEvent::UnitBought { player, kind, hex }]
+            }
+            Command::MoveUnit { unit, hex, slot } => {
+                let cost = self.check_move(player, unit, hex, slot as usize)?;
+                let u = self.units.get_mut(&unit).unwrap();
+                let (from, from_slot) = (u.hex, u.slot);
+                if from != hex {
+                    u.moves -= cost;
+                    if u.kind.def().uses_fuel {
+                        self.players[player as usize].fuel -= 1;
+                    }
+                }
+                u.hex = hex;
+                u.slot = slot;
+                self.map.get_mut(from).unwrap().slots[from_slot as usize] = Slot::Empty;
+                self.map.get_mut(hex).unwrap().slots[slot as usize] = Slot::Unit(unit);
+                vec![]
+            }
+            Command::Attack { unit, hex, slot } => {
+                self.check_attack(player, unit, hex, slot as usize)?;
+                self.attack(unit, hex, slot as usize)
+            }
+            Command::EndTurn => self.end_turn(),
+        };
+        self.version += 1;
+        Ok(ev)
+    }
+
+    fn attack(&mut self, uid: u32, hex: Hex, slot: usize) -> Vec<GameEvent> {
+        let u = self.units[&uid].clone();
+        let ud = u.kind.def();
+        let dist = u.hex.distance(hex);
+        let tile_bonus = |h: Hex| self.map.get(h).map_or(0, |t| t.terrain.defense_bonus());
+        let mut ev = Vec::new();
+        {
+            let a = self.units.get_mut(&uid).unwrap();
+            a.attacked = true;
+            a.moves = 0;
+        }
+        match self.slot(hex, slot).unwrap() {
+            Slot::Unit(tid) => {
+                let t = self.units[&tid].clone();
+                let td = t.kind.def();
+                let dmg = damage(ud.atk, td.def + tile_bonus(hex), u.hp, ud.hp);
+                let left = t.hp - dmg;
+                let ret = if left > 0 && td.range >= dist { (damage(td.atk, ud.def + tile_bonus(u.hex), left, td.hp) + 1) / 2 } else { 0 };
+                ev.push(GameEvent::Attack { attacker: u.owner, unit: u.kind, target: td.name.to_string(), damage: dmg, retaliation: ret, hex });
+                if left <= 0 {
+                    self.remove_unit(tid);
+                    ev.push(GameEvent::UnitDestroyed { owner: t.owner, kind: t.kind, hex });
+                } else {
+                    self.units.get_mut(&tid).unwrap().hp = left;
+                }
+                if ret > 0 {
+                    let a = self.units.get_mut(&uid).unwrap();
+                    a.hp -= ret;
+                    if a.hp <= 0 {
+                        self.remove_unit(uid);
+                        ev.push(GameEvent::UnitDestroyed { owner: u.owner, kind: u.kind, hex: u.hex });
+                    }
+                }
+            }
+            Slot::Building(bid) => {
+                let b = self.buildings[&bid].clone();
+                let bd = b.kind.def();
+                let dmg = damage(ud.atk, bd.defense, u.hp, ud.hp);
+                ev.push(GameEvent::Attack { attacker: u.owner, unit: u.kind, target: format!("«{}»", bd.name), damage: dmg, retaliation: 0, hex });
+                if b.hp - dmg <= 0 {
+                    self.remove_building(bid);
+                    ev.push(GameEvent::BuildingDestroyed { owner: b.owner, kind: b.kind, hex });
+                    if b.kind == BuildingKind::CityHall {
+                        ev.extend(self.defeat(b.owner));
+                    }
+                    self.recompute_territory();
+                } else {
+                    self.buildings.get_mut(&bid).unwrap().hp -= dmg;
+                }
+            }
+            Slot::Empty => {}
+        }
+        ev
+    }
+
+    fn defeat(&mut self, p: PlayerId) -> Vec<GameEvent> {
+        let bs: Vec<u32> = self.buildings.values().filter(|b| b.owner == p).map(|b| b.id).collect();
+        bs.into_iter().for_each(|id| self.remove_building(id));
+        let us: Vec<u32> = self.units.values().filter(|u| u.owner == p).map(|u| u.id).collect();
+        us.into_iter().for_each(|id| self.remove_unit(id));
+        self.players[p as usize].defeated = true;
+        let mut ev = vec![GameEvent::PlayerDefeated { player: p }];
+        let alive: Vec<_> = self.players.iter().filter(|p| !p.defeated).map(|p| p.id).collect();
+        if alive.len() == 1 {
+            self.winner = Some(alive[0]);
+            ev.push(GameEvent::Victory { player: alive[0] });
+        }
+        ev
+    }
+
+    fn remove_unit(&mut self, id: u32) {
+        if let Some(u) = self.units.remove(&id) {
+            if let Some(t) = self.map.get_mut(u.hex) {
+                t.slots[u.slot as usize] = Slot::Empty;
+            }
+        }
+    }
+
+    fn remove_building(&mut self, id: u32) {
+        if let Some(b) = self.buildings.remove(&id) {
+            if let Some(t) = self.map.get_mut(b.hex) {
+                for s in t.slots.iter_mut() {
+                    if *s == Slot::Building(id) {
+                        *s = Slot::Empty;
+                    }
+                }
+            }
+        }
+    }
+
+    fn end_turn(&mut self) -> Vec<GameEvent> {
+        let p = self.current;
+        let rep = self.economy(p);
+        let pl = &mut self.players[p as usize];
+        pl.money += rep.money_delta();
+        pl.fuel = (pl.fuel + rep.fuel_delta()).max(0);
+        let mut ev = vec![GameEvent::TurnEnded { player: p, money: rep.money_delta(), fuel: rep.fuel_delta() }];
+
+        let n = self.players.len();
+        let mut idx = p as usize;
+        loop {
+            idx = (idx + 1) % n;
+            if idx == 0 {
+                self.turn += 1;
+            }
+            if !self.players[idx].defeated {
+                break;
+            }
+        }
+        self.current = idx as PlayerId;
+        self.start_turn(self.current);
+        ev.push(GameEvent::TurnStarted { player: self.current, turn: self.turn });
+        ev
+    }
+
+    fn start_turn(&mut self, p: PlayerId) {
+        let owners: HashMap<Hex, Option<u8>> = self.units.values().filter(|u| u.owner == p).map(|u| (u.hex, self.map.get(u.hex).and_then(|t| t.owner))).collect();
+        for u in self.units.values_mut().filter(|u| u.owner == p) {
+            let d = u.kind.def();
+            let heal = if owners.get(&u.hex).copied().flatten() == Some(p) { 2 } else { 1 };
+            u.hp = (u.hp + heal).min(d.hp);
+            u.moves = d.moves;
+            u.attacked = false;
+        }
+    }
+
+    pub fn recompute_territory(&mut self) {
+        for t in self.map.tiles.iter_mut() {
+            t.owner = None;
+        }
+        let mut claims: Vec<(Hex, i32, PlayerId)> = Vec::new();
+        for b in self.buildings.values().filter(|b| b.kind == BuildingKind::CityHall) {
+            claims.push((b.hex, CITY_RADIUS, b.owner));
+        }
+        for b in self.buildings.values().filter(|b| b.kind != BuildingKind::CityHall) {
+            claims.push((b.hex, BUILDING_RADIUS, b.owner));
+        }
+        for (hex, r, owner) in claims {
+            for h in hex.range(r) {
+                if let Some(t) = self.map.get_mut(h) {
+                    if t.owner.is_none() {
+                        t.owner = Some(owner);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn terrain(&self, hex: Hex) -> Option<Terrain> {
+        self.map.get(hex).map(|t| t.terrain)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_game_is_deterministic_and_serializable() {
+        let cfg = GameConfig::default();
+        let a = serde_json::to_string(&GameState::new(&cfg)).unwrap();
+        let b = serde_json::to_string(&GameState::new(&cfg)).unwrap();
+        assert_eq!(a, b);
+        let back: GameState = serde_json::from_str(&a).unwrap();
+        assert_eq!(back.players.len(), 2);
+    }
+
+    #[test]
+    fn turn_rotation_and_income() {
+        let mut st = GameState::new(&GameConfig::default());
+        let money = st.players[0].money;
+        assert!(st.apply(1, &Command::EndTurn).is_err());
+        st.apply(0, &Command::EndTurn).unwrap();
+        assert_eq!(st.current, 1);
+        assert!(st.players[0].money > money - 10);
+        st.apply(1, &Command::EndTurn).unwrap();
+        assert_eq!((st.current, st.turn), (0, 2));
+    }
+
+    #[test]
+    fn build_and_move() {
+        let mut st = GameState::new(&GameConfig::default());
+        let ch = st.players[0].city_hall;
+        let h = ch.neighbor(1);
+        st.apply(0, &Command::PlaceBuilding { kind: BuildingKind::Housing, hex: h, slot: 0 }).unwrap();
+        assert!(st.apply(0, &Command::PlaceBuilding { kind: BuildingKind::Housing, hex: h, slot: 0 }).is_err());
+        let uid = *st.units.keys().next().unwrap();
+        let u = st.units[&uid].clone();
+        let target = u.hex.neighbor(0);
+        if st.check_move(0, uid, target, 0).is_ok() {
+            st.apply(0, &Command::MoveUnit { unit: uid, hex: target, slot: 0 }).unwrap();
+            assert_eq!(st.units[&uid].hex, target);
+        }
+    }
+}
