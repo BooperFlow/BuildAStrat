@@ -26,15 +26,19 @@ fn main() {
         password: arg("--password", String::new()),
         auto_start: true,
         log: true,
-        load: std::env::args()
-            .position(|a| a == "--load")
-            .and_then(|i| std::env::args().nth(i + 1))
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .and_then(|v| serde_json::from_value(v.get("state").cloned().unwrap_or(v)).ok())
-            .map(Box::new),
+        load: None,
     };
     let mut cfg = cfg;
+    if let Some(path) = std::env::args().position(|a| a == "--load").and_then(|i| std::env::args().nth(i + 1)) {
+        // любая совместимая версия сохранения: миграция + ремонт мира
+        match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|s| buildastrat_core::save::parse_save(&s).map_err(|e| e.to_string())) {
+            Ok(f) => cfg.load = Some(Box::new(f.state)),
+            Err(e) => {
+                eprintln!("Не удалось загрузить {path}: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(st) = &cfg.load {
         cfg.max_humans = st.players.iter().filter(|p| !p.ai && !p.defeated).count().max(1);
         println!("Загружено сохранение: ход {}, мест для людей {}", st.turn, cfg.max_humans);

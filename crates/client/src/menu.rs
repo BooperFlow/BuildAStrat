@@ -175,7 +175,7 @@ impl Menu {
         let x = uw() / 2.0 - bw / 2.0;
         let mut y = top + 270.0;
         let mut out = None;
-        let latest = self.saves.iter().find(|s| !s.finished).map(|s| (s.path.clone(), s.label.clone(), s.saved_at));
+        let latest = self.saves.iter().find(|s| !s.finished && s.error.is_none()).map(|s| (s.path.clone(), s.label.clone(), s.saved_at));
         let has_saves = !self.saves.is_empty();
         let items: Vec<(&str, u8)> = [("Продолжить", 4), ("Одиночная игра", 0), ("Сетевая игра", 1), ("Загрузить игру", 5), ("Настройки", 2), ("Выход", 3)]
             .into_iter()
@@ -428,7 +428,27 @@ impl Menu {
             draw_rectangle(rr.x, rr.y, rr.w, rr.h, if rr.contains(umouse()) { PANEL_HI } else { Color::new(0.07, 0.12, 0.19, 1.0) });
             draw_rectangle_lines(rr.x, rr.y, rr.w, rr.h, 1.0, alpha(GILT_DIM, 0.6));
             g.text(&sv.label, rr.x + 14.0, rr.y + 24.0, 15, TEXT, true);
+            if let Some(err) = &sv.error {
+                g.text(&sv.label, rr.x + 14.0, rr.y + 24.0, 15, TEXT_DIM, true);
+                let mut e = err.clone();
+                while g.text_w(&e, 13, false) > rr.w - 160.0 && e.chars().count() > 8 {
+                    e = e.chars().take(e.chars().count() - 4).collect::<String>() + "…";
+                }
+                g.text(&e, rr.x + 14.0, rr.y + 46.0, 13, BAD, false);
+                let confirm = self.confirm_delete.as_ref() == Some(&sv.path);
+                if g.button(Rect::new(rr.x + rr.w - 104.0, rr.y + 16.0, 92.0, 34.0), if confirm { "Точно?" } else { "Удалить" }, true) {
+                    if confirm {
+                        delete = Some(sv.path.clone());
+                    } else {
+                        self.confirm_delete = Some(sv.path.clone());
+                    }
+                }
+                continue;
+            }
             let mut tags = vec![saves::ago(sv.saved_at)];
+            if !sv.game_version.is_empty() && sv.game_version != crate::updater::VERSION {
+                tags.push(format!("из версии {}", sv.game_version));
+            }
             if sv.network {
                 tags.push("сетевая".into());
             }

@@ -336,6 +336,10 @@ fn debug_screen(shell: &mut Shell) {
             }
             shell.screen = Screen::Game(Box::new(App::new(b, shell.gfx.clone(), shell.settings.clone(), None)));
         }
+        Ok("loadonly") => {
+            shell.menu.refresh();
+            shell.menu.debug_page("load");
+        }
         Ok("load") => {
             let mut st = buildastrat_core::GameState::new(&buildastrat_core::GameConfig::default());
             st.apply(0, &buildastrat_core::Command::EndTurn).ok();

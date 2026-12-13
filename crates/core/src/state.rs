@@ -123,7 +123,9 @@ pub struct Unit {
     pub hex: Hex,
     pub slot: u8,
     pub hp: i32,
+    #[serde(default)]
     pub moves: i32,
+    #[serde(default)]
     pub attacked: bool,
 }
 
@@ -138,6 +140,7 @@ pub struct GameState {
     pub current: PlayerId,
     pub winner: Option<PlayerId>,
     /// Растёт при каждом изменении — удобно для кэшей на клиенте.
+    #[serde(default)]
     pub version: u64,
     #[serde(default)]
     pub fog: bool,
@@ -725,6 +728,85 @@ impl GameState {
             }
         }
         v
+    }
+
+    // ---------- совместимость сохранений ----------
+
+    /// Привести загруженный мир в порядок для текущей версии правил:
+    /// починить связи слотов, пересчитать территорию и разведку, подогнать
+    /// характеристики под текущий баланс. Безопасно вызывать на любом мире.
+    pub fn normalize(&mut self) {
+        // ссылки из слотов на несуществующие объекты — убрать
+        for t in self.map.tiles.iter_mut() {
+            for s in t.slots.iter_mut() {
+                let dead = match *s {
+                    Slot::Building(id) => !self.buildings.contains_key(&id),
+                    Slot::Unit(id) => !self.units.contains_key(&id),
+                    Slot::Empty => false,
+                };
+                if dead {
+                    *s = Slot::Empty;
+                }
+            }
+        }
+        // объекты вне карты или без своего слота — убрать
+        let n_players = self.players.len() as u8;
+        let mut lost_units = Vec::new();
+        for u in self.units.values() {
+            let ok = u.owner < n_players && (u.slot as usize) < 6 && self.map.get(u.hex).is_some_and(|t| t.slots[u.slot as usize] == Slot::Unit(u.id));
+            if !ok {
+                lost_units.push(u.id);
+            }
+        }
+        for id in lost_units {
+            self.remove_unit(id);
+        }
+        let mut lost_b = Vec::new();
+        for b in self.buildings.values() {
+            let ok = b.owner < n_players && self.map.get(b.hex).is_some_and(|t| t.slots.contains(&Slot::Building(b.id)));
+            if !ok {
+                lost_b.push(b.id);
+            }
+        }
+        for id in lost_b {
+            self.remove_building(id);
+        }
+        // баланс мог измениться — подогнать под текущие значения
+        for u in self.units.values_mut() {
+            let d = u.kind.def();
+            u.hp = u.hp.clamp(1, d.hp);
+            u.moves = u.moves.clamp(0, d.moves);
+        }
+        for b in self.buildings.values_mut() {
+            b.hp = b.hp.clamp(1, b.kind.def().hp);
+        }
+        let max_id = self.buildings.keys().chain(self.units.keys()).copied().max().unwrap_or(0);
+        self.next_id = self.next_id.max(max_id + 1);
+        // игрок без мэрии — выбыл
+        for p in 0..self.players.len() {
+            let has_ch = self.buildings.values().any(|b| b.owner as usize == p && b.kind == BuildingKind::CityHall);
+            if !has_ch {
+                self.players[p].defeated = true;
+            }
+        }
+        if (self.current as usize) >= self.players.len() || self.players[self.current as usize].defeated {
+            if let Some(p) = self.players.iter().position(|p| !p.defeated) {
+                self.current = p as PlayerId;
+            }
+        }
+        let alive: Vec<_> = self.players.iter().filter(|p| !p.defeated).map(|p| p.id).collect();
+        if alive.len() == 1 && self.players.len() > 1 {
+            self.winner = Some(alive[0]);
+        }
+        self.recompute_territory();
+        // разведка: размеры могли устареть; у старых миров её нет — откроем видимое
+        let words = self.map.tiles.len().div_ceil(64);
+        self.explored.resize(self.players.len(), vec![0; words]);
+        for e in self.explored.iter_mut() {
+            e.resize(words, 0);
+        }
+        self.update_explored();
+        self.version += 1;
     }
 
     pub fn terrain(&self, hex: Hex) -> Option<Terrain> {

@@ -9,6 +9,7 @@ pub mod hex;
 pub mod map;
 pub mod protocol;
 pub mod rng;
+pub mod save;
 pub mod state;
 
 pub use command::{Command, GameEvent};
