@@ -50,11 +50,18 @@ impl App {
             })
             .collect();
         let detail = z > 0.42;
+        let fog: Vec<u8> = (0..st.map.tiles.len()).map(|i| self.fog_state(st, i)).collect();
+        let visible: Vec<(usize, Hex, Vec2)> = visible.into_iter().collect();
+        let known: Vec<(usize, Hex, Vec2)> = visible.iter().copied().filter(|(i, _, _)| fog[*i] > 0).collect();
         let (show_grid, show_decor, show_banners) = (self.settings.show_grid, self.settings.show_decor, self.settings.show_banners);
         let viewer = self.backend.viewer();
 
         // 1. Местность: 6 треугольников с лёгкой разницей тона.
-        for &(i, _, c) in &visible {
+        for &(i, h, c) in &visible {
+            if fog[i] == 0 {
+                draw_fog_hex(c, s, h);
+                continue;
+            }
             let base = terrain_color(st.map.tiles[i].terrain);
             for k in 0..6 {
                 tri(c, s, k, shade(base, [1.0, 0.95, 0.91, 0.94, 0.97, 1.03][k]));
@@ -62,7 +69,7 @@ impl App {
         }
         // 2. Декор в пустых слотах.
         if detail && show_decor {
-            for &(i, _, c) in &visible {
+            for &(i, _, c) in &known {
                 let t = &st.map.tiles[i];
                 for k in 0..6 {
                     if t.slots[k] == Slot::Empty {
@@ -73,7 +80,7 @@ impl App {
         }
         // 3. Сетка: тонкие спицы слотов и контур гекса.
         let grid = Color::new(0.0, 0.0, 0.0, 0.16);
-        for &(i, _, c) in visible.iter().filter(|_| show_grid) {
+        for &(i, _, c) in known.iter().filter(|_| show_grid) {
             if st.map.tiles[i].terrain == Terrain::Water {
                 continue;
             }
@@ -87,7 +94,7 @@ impl App {
             }
         }
         // 4. Территории: тонировка и границы цвета игрока (как в Civ VI).
-        for &(i, h, c) in &visible {
+        for &(i, h, c) in &known {
             let Some(o) = st.map.tiles[i].owner else { continue };
             let col = rgb(st.players[o as usize].color);
             fill_hex(c, s, alpha(col, 0.10));
@@ -102,7 +109,7 @@ impl App {
         }
         // 5. Сети.
         for kind in Infra::ALL {
-            for &(i, h, c) in &visible {
+            for &(i, h, c) in &known {
                 let t = &st.map.tiles[i];
                 if !t.has(kind) {
                     continue;
@@ -110,7 +117,8 @@ impl App {
                 let lc = c + lane(kind) * s;
                 let mut any = false;
                 for k in 0..6 {
-                    if st.map.get(h.neighbor(k)).is_some_and(|n| n.has(kind)) {
+                    let nb = h.neighbor(k);
+                    if st.map.get(nb).is_some_and(|n| n.has(kind)) && st.map.index(nb).is_some_and(|j| fog[j] > 0) {
                         any = true;
                         let nc = self.view.w2s(hex_center(h.neighbor(k))) + lane(kind) * s;
                         infra_segment(kind, lc, (lc + nc) * 0.5, z);
@@ -120,7 +128,7 @@ impl App {
             }
         }
         // 6. Нефть.
-        for &(i, _, c) in &visible {
+        for &(i, _, c) in &known {
             if st.map.tiles[i].oil {
                 res_icon(Res::Crude, c + vec2(0.0, 0.42) * s, s * 0.11);
             }
@@ -158,7 +166,7 @@ impl App {
         }
         // 8. Содержимое слотов.
         let econ = self.econ.as_ref().map(|e| &e.2);
-        for &(i, h, c) in &visible {
+        for &(i, h, c) in &known {
             let t = &st.map.tiles[i];
             if let Slot::Building(id) = t.slots[0] {
                 if let Some(b) = st.buildings.get(&id).filter(|b| b.kind == BuildingKind::CityHall) {
@@ -191,6 +199,9 @@ impl App {
                     }
                     Slot::Unit(id) => {
                         let Some(u) = st.units.get(&id) else { continue };
+                        if fog[i] < 2 && Some(u.owner) != viewer {
+                            continue;
+                        }
                         let col = rgb(st.players[u.owner as usize].color);
                         let ready = Some(u.owner) == viewer && st.current == u.owner && (u.moves > 0 && !u.attacked);
                         if ready {
@@ -209,6 +220,12 @@ impl App {
                 }
             }
             let _ = h;
+        }
+        // разведано, но не видно сейчас — затемняем
+        for &(i, _, c) in &known {
+            if fog[i] == 1 {
+                fill_hex(c, s * 1.005, Color::new(0.04, 0.06, 0.1, 0.42));
+            }
         }
         // 9. Выделение и наведение.
         let sel_slots: Vec<(Hex, usize)> = match self.selection {
@@ -253,7 +270,7 @@ impl App {
         }
         // 10. Баннеры мэрий (как городские баннеры Civ VI).
         if z > 0.35 && show_banners {
-            for b in st.buildings.values().filter(|b| b.kind == BuildingKind::CityHall) {
+            for b in st.buildings.values().filter(|b| b.kind == BuildingKind::CityHall && st.map.index(b.hex).is_some_and(|i| fog[i] > 0)) {
                 let c = self.view.w2s(hex_center(b.hex));
                 let p = &st.players[b.owner as usize];
                 let col = rgb(p.color);
@@ -270,6 +287,19 @@ impl App {
             }
         }
     }
+}
+
+/// Неразведанная клетка: тёмный «облачный» покров.
+fn draw_fog_hex(c: Vec2, s: f32, h: Hex) {
+    let base = Color::new(0.085, 0.10, 0.13, 1.0);
+    for k in 0..6 {
+        let f = [1.0, 0.96, 0.93, 0.97, 1.02, 1.05][(k + (h.q.rem_euclid(3)) as usize) % 6];
+        draw_triangle(c, c + corner(k) * s * 1.02, c + corner(k + 1) * s * 1.02, shade(base, f));
+    }
+    let seed = (h.q * 73 + h.r * 151).rem_euclid(97) as f32 / 97.0;
+    let cloud = Color::new(0.16, 0.18, 0.22, 0.35);
+    draw_circle(c.x + (seed - 0.5) * s * 0.6, c.y - s * 0.15, s * (0.32 + seed * 0.1), cloud);
+    draw_circle(c.x - (seed - 0.3) * s * 0.5, c.y + s * 0.2, s * 0.26, cloud);
 }
 
 fn hp_bar(center: Vec2, w: f32, f: f32) {

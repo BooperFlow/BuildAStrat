@@ -5,12 +5,18 @@ use crate::command::{Command, GameEvent};
 use crate::state::GameState;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const DEFAULT_PORT: u16 = 7777;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ClientMsg {
-    Hello { name: String, protocol: u32 },
+    /// `token` — выданный сервером ключ для переподключения к своей державе.
+    Hello {
+        name: String,
+        protocol: u32,
+        #[serde(default)]
+        token: Option<String>,
+    },
     /// Хост (первый подключившийся) начинает игру с теми, кто уже в лобби.
     Start,
     Command(Command),
@@ -19,8 +25,16 @@ pub enum ClientMsg {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ServerMsg {
     /// Лобби: кто подключён, сколько будет компьютеров, мест для людей, вы ли хост.
-    Lobby { players: Vec<String>, ai: usize, max: usize, host: bool },
-    Welcome { you: u8 },
+    /// `seats` — места людей из загруженного сохранения (пусто для новой игры).
+    Lobby {
+        players: Vec<String>,
+        ai: usize,
+        max: usize,
+        host: bool,
+        #[serde(default)]
+        seats: Vec<String>,
+    },
+    Welcome { you: u8, token: String },
     Snapshot(Box<GameState>),
     Events(Vec<GameEvent>),
     Rejected(String),

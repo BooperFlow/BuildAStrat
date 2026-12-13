@@ -1,4 +1,4 @@
-//! Выделенный сервер: `buildastrat-server --port 7777 --players 2 --ai 1 --seed 42 --map medium`
+//! Выделенный сервер: `buildastrat-server --port 7777 --players 2 --ai 1 --seed 42 --map medium [--no-fog] [--load save.json]`
 //! Игра начинается, когда подключатся все игроки-люди.
 
 use buildastrat_core::MapSize;
@@ -21,9 +21,22 @@ fn main() {
         ai: arg("--ai", 0usize).min(3),
         seed: arg("--seed", 2026u64),
         map,
+        fog: !std::env::args().any(|a| a == "--no-fog"),
         auto_start: true,
         log: true,
+        load: std::env::args()
+            .position(|a| a == "--load")
+            .and_then(|i| std::env::args().nth(i + 1))
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| serde_json::from_value(v.get("state").cloned().unwrap_or(v)).ok())
+            .map(Box::new),
     };
+    let mut cfg = cfg;
+    if let Some(st) = &cfg.load {
+        cfg.max_humans = st.players.iter().filter(|p| !p.ai && !p.defeated).count().max(1);
+        println!("Загружено сохранение: ход {}, мест для людей {}", st.turn, cfg.max_humans);
+    }
     println!("BuildAStrat сервер v{}: порт {}, людей {}, ИИ {}", env!("CARGO_PKG_VERSION"), cfg.port, cfg.max_humans, cfg.ai);
     match start(cfg) {
         Ok(h) => h.join(),

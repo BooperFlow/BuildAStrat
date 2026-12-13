@@ -92,6 +92,16 @@ impl App {
         if !blocked && !self.paused {
             self.draw_tooltip(fr);
         }
+        if let Some(n) = self.backend.net().filter(|n| n.reconnecting) {
+            let r = self.modal(520.0, 170.0);
+            self.gfx.text_c("СВЯЗЬ ПОТЕРЯНА", r.x + r.w / 2.0, r.y + 36.0, 20, BAD, true);
+            self.gfx.text_c(&n.status, r.x + r.w / 2.0, r.y + 72.0, 14, TEXT, false);
+            self.gfx.text_c("Пока вас нет, вашей державой управляет компьютер", r.x + r.w / 2.0, r.y + 96.0, 13, TEXT_DIM, false);
+            if self.gfx.button(Rect::new(r.x + r.w / 2.0 - 100.0, r.y + 120.0, 200.0, 34.0), "В главное меню", true) {
+                fr.actions.push(Action::Request(Request::ToMenu));
+            }
+            return;
+        }
         if self.paused {
             self.draw_pause(fr);
         } else if let Some(p) = self.handover {
@@ -324,20 +334,27 @@ impl App {
         let off = vec2(inner.x, inner.y) + (vec2(inner.w, inner.h) - span * scale) * 0.5;
         let to_mm = |p: Vec2| off + (p - self.world_min) * scale;
         draw_rectangle(inner.x, inner.y, inner.w, inner.h, OCEAN);
+        let viewer = self.backend.viewer();
         for (i, t) in st.map.tiles.iter().enumerate() {
             let c = to_mm(hex_center(st.map.hex_at(i)));
+            let fs = self.fog_state(st, i);
             let mut col = terrain_color(t.terrain);
             if let Some(o) = t.owner {
                 col = mix(col, rgb(st.players[o as usize].color), 0.55);
             }
+            if fs == 0 {
+                col = Color::new(0.09, 0.11, 0.14, 1.0);
+            } else if fs == 1 {
+                col = shade(col, 0.6);
+            }
             draw_poly(c.x, c.y, 6, HEX * scale * 1.08, 30.0, col);
         }
-        for u in st.units.values() {
+        for u in st.units.values().filter(|u| Some(u.owner) == viewer || st.map.index(u.hex).is_some_and(|i| self.fog_state(st, i) == 2)) {
             let c = to_mm(hex_center(u.hex));
             draw_circle(c.x, c.y, 2.2, WHITE);
             draw_circle(c.x, c.y, 1.5, rgb(st.players[u.owner as usize].color));
         }
-        for b in st.buildings.values().filter(|b| b.kind == BuildingKind::CityHall) {
+        for b in st.buildings.values().filter(|b| b.kind == BuildingKind::CityHall && st.map.index(b.hex).is_some_and(|i| self.fog_state(st, i) > 0)) {
             star(to_mm(hex_center(b.hex)), 6.0, GILT);
         }
         let a = to_mm(self.view.s2w(vec2(0.0, 0.0))).max(vec2(inner.x, inner.y));
@@ -465,6 +482,12 @@ impl App {
             }
             Selection::Tile(h) => {
                 let Some(t) = st.map.get(h) else { return };
+                if st.map.index(h).is_some_and(|i| self.fog_state(st, i) == 0) {
+                    draw_poly(pc.x, pc.y, 6, 36.0, 30.0, Color::new(0.09, 0.11, 0.14, 1.0));
+                    self.gfx.text("Не разведано", tx, r.y + 30.0, 20, GILT, true);
+                    self.gfx.text("Отправьте сюда войска, чтобы увидеть местность", tx, r.y + 56.0, 13, TEXT_DIM, false);
+                    return;
+                }
                 draw_poly(pc.x, pc.y, 6, 36.0, 30.0, terrain_color(t.terrain));
                 if t.oil {
                     res_icon(Res::Crude, pc, 12.0);
@@ -547,7 +570,15 @@ impl App {
         if self.time - self.hover_since < self.settings.tooltip_delay || self.drag.is_some() {
             return;
         }
+        let fs = st.map.index(h).map_or(2, |i| self.fog_state(st, i));
+        if fs == 0 {
+            fr.tooltip = vec![("Не разведано".into(), TEXT_DIM)];
+            return;
+        }
         let mut tip = vec![(t.terrain.name().to_string(), GILT)];
+        if fs == 1 {
+            tip.push(("Туман войны: войска не видны".into(), TEXT_DIM));
+        }
         if t.oil {
             tip.push(("Нефть".into(), FUEL));
         }
@@ -562,12 +593,12 @@ impl App {
                     }
                 }
             }
-            Slot::Unit(id) => {
+            Slot::Unit(id) if fs == 2 || st.units.get(&id).is_some_and(|u| Some(u.owner) == self.backend.viewer()) => {
                 if let Some(u) = st.units.get(&id) {
                     tip.push((format!("{} ({}) ОЗ {}/{}", u.kind.def().name, st.players[u.owner as usize].name, u.hp, u.kind.def().hp), TEXT));
                 }
             }
-            Slot::Empty => {}
+            _ => {}
         }
         let nets: Vec<&str> = Infra::ALL.iter().filter(|x| t.has(**x)).map(|x| x.name()).collect();
         if !nets.is_empty() {
@@ -630,6 +661,7 @@ impl App {
             ("ПКМ — приказ выбранному юниту: идти в слот или атаковать", TEXT),
             (&*format!("Колесо — масштаб · {}{}{}{}/стрелки — камера · {} — к мэрии", k(Bind::Up), k(Bind::Left), k(Bind::Down), k(Bind::Right), k(Bind::Home)), TEXT),
             (&*format!("{} — следующий ход · Esc — отмена/меню · {} — справка · {} — экран", k(Bind::EndTurn), k(Bind::Help), k(Bind::Fullscreen)), TEXT),
+            (&*format!("{} — быстрое сохранение · автосохранение в начале вашего хода", k(Bind::QuickSave)), TEXT),
             ("", TEXT),
             ("Экономика", GILT),
             ("Большая клетка = 6 маленьких: в каждой здание или юнит.", TEXT),
@@ -639,6 +671,7 @@ impl App {
             ("Цепочка: нефтевышка → нефтепровод → НПЗ (+вода, +энергия) → топливо", TEXT),
             ("→ ТЭС даёт много энергии; топливо нужно и технике.", TEXT),
             ("Доход начисляется в конце вашего хода.", TEXT),
+            ("Туман войны: видно свою территорию и всё рядом с вашими войсками.", TEXT),
             ("", TEXT),
             ("Цель: разрушить мэрию противника.", GOOD),
         ]
@@ -656,14 +689,16 @@ impl App {
 
     fn draw_pause(&self, fr: &mut Frame) {
         let hosting = self.server.is_some();
-        let r = self.modal(380.0, 370.0);
+        let r = self.modal(380.0, 424.0);
         self.gfx.text_c("ПАУЗА", r.x + r.w / 2.0, r.y + 38.0, 22, GILT, true);
         if !self.backend.is_local() {
             self.gfx.text_c("сетевая игра продолжается", r.x + r.w / 2.0, r.y + 62.0, 12, TEXT_DIM, false);
         }
         let menu_label = if hosting { "В меню (сервер остановится)" } else { "В главное меню" };
-        let items: [(&str, Action); 5] = [
+        let save_label = if self.can_save() { "Сохранить игру" } else { "Сохранить (только хост)" };
+        let items: [(&str, Action); 6] = [
             ("Продолжить", Action::Pause(false)),
+            (save_label, Action::Save),
             ("Настройки", Action::Request(Request::Settings)),
             ("Справка", Action::Help),
             (menu_label, Action::Request(Request::ToMenu)),
@@ -671,7 +706,8 @@ impl App {
         ];
         let mut y = r.y + 84.0;
         for (label, act) in items {
-            if self.gfx.button_sized(Rect::new(r.x + 40.0, y, r.w - 80.0, 44.0), label, true, 15) {
+            let enabled = !matches!(act, Action::Save) || self.can_save();
+            if self.gfx.button_sized(Rect::new(r.x + 40.0, y, r.w - 80.0, 44.0), label, enabled, 15) {
                 if matches!(act, Action::Help) {
                     fr.actions.push(Action::Pause(false));
                 }

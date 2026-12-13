@@ -9,7 +9,7 @@ build = "build.rs"
 [dependencies]
 buildastrat-core.workspace = true
 buildastrat-server = { path = "../server" }
-macroquad = { version = "0.4", default-features = false }
+macroquad = { version = "0.4", features = ["audio"] }
 serde.workspace = true
 serde_json.workspace = true
 if-addrs = "0.13"

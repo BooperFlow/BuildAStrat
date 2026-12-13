@@ -7,6 +7,7 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod audio;
 mod backend;
 mod game;
 mod gfx;
@@ -14,6 +15,7 @@ mod icons;
 mod menu;
 mod netinfo;
 mod render;
+mod saves;
 mod settings;
 mod theme;
 mod ui;
@@ -37,6 +39,7 @@ enum Screen {
 }
 
 struct Shell {
+    audio: Option<audio::Audio>,
     gfx: Gfx,
     settings: Settings,
     updater: Updater,
@@ -65,7 +68,7 @@ impl Shell {
         }
         let gfx = Gfx::load();
         let menu = Menu::new(&settings);
-        let mut shell = Shell { gfx, settings, updater, menu, screen: Screen::Menu, settings_ui: None };
+        let mut shell = Shell { audio: None, gfx, settings, updater, menu, screen: Screen::Menu, settings_ui: None };
         if let Some(addr) = arg("--connect") {
             let name = arg("--name").unwrap_or_else(|| shell.settings.name.clone());
             shell.screen = Screen::Lobby(Box::new(Lobby::new(Backend::connect(&addr, &name), None)));
@@ -108,7 +111,10 @@ impl Shell {
                         let Lobby { backend, server, .. } = *l;
                         self.screen = Screen::Game(Box::new(App::new(backend, self.gfx.clone(), self.settings.clone(), server)));
                     }
-                    Some(LobbyOut::Leave) => self.screen = Screen::Menu,
+                    Some(LobbyOut::Leave) => {
+                        self.screen = Screen::Menu;
+                        self.menu.refresh();
+                    }
                     None => {}
                 }
             }
@@ -118,7 +124,10 @@ impl Shell {
                 self.settings.fullscreen = app.settings.fullscreen;
                 match app.request.take() {
                     Some(Request::Settings) => self.settings_ui = Some(SettingsUi::new(&self.settings)),
-                    Some(Request::ToMenu) => self.screen = Screen::Menu,
+                    Some(Request::ToMenu) => {
+                        self.screen = Screen::Menu;
+                        self.menu.refresh();
+                    }
                     Some(Request::Quit) => std::process::exit(0),
                     None => {}
                 }
@@ -139,6 +148,9 @@ impl Shell {
         }
         self.update_banner(&upd);
         end_ui();
+        if let Some(a) = &mut self.audio {
+            a.update(self.settings.master_volume, self.settings.music_volume, self.settings.sfx_volume);
+        }
     }
 
     fn on_menu(&mut self, out: MenuOut) {
@@ -164,6 +176,29 @@ impl Shell {
                 let backend = Backend::connect(&addr, &self.settings.name);
                 self.screen = Screen::Lobby(Box::new(Lobby::new(backend, None)));
             }
+            MenuOut::LoadLocal(path) => match saves::load(&path) {
+                Ok(f) => {
+                    let backend = Backend::local_state(f.state);
+                    self.screen = Screen::Game(Box::new(App::new(backend, self.gfx.clone(), self.settings.clone(), None)));
+                }
+                Err(e) => self.menu.error(format!("Не удалось загрузить: {e}")),
+            },
+            MenuOut::LoadHost(path) => match saves::load(&path) {
+                Ok(f) => {
+                    let humans = f.state.players.iter().filter(|p| !p.ai && !p.defeated).count().max(1);
+                    let cfg = buildastrat_server::ServerConfig {
+                        port: self.settings.port,
+                        max_humans: humans,
+                        ai: 0,
+                        auto_start: false,
+                        log: false,
+                        load: Some(Box::new(f.state)),
+                        ..Default::default()
+                    };
+                    self.on_menu(MenuOut::Host(cfg));
+                }
+                Err(e) => self.menu.error(format!("Не удалось загрузить: {e}")),
+            },
             MenuOut::Settings => self.settings_ui = Some(SettingsUi::new(&self.settings)),
             MenuOut::Quit => std::process::exit(0),
         }
@@ -227,6 +262,13 @@ fn window_conf() -> Conf {
 #[macroquad::main(window_conf)]
 async fn main() {
     let mut shell = Shell::new();
+    // экран не должен быть чёрным, пока синтезируется звук
+    clear_background(OCEAN);
+    begin_ui();
+    shell.gfx.text_c("Загрузка…", uw() / 2.0, uh() / 2.0, 20, TEXT_DIM, false);
+    end_ui();
+    next_frame().await;
+    shell.audio = Some(audio::Audio::load().await);
     // Отладка: BUILDASTRAT_SCREENSHOT=file.png [BUILDASTRAT_SCREEN=menu|single|multi|settings|game]
     let shot = std::env::var("BUILDASTRAT_SCREENSHOT").ok();
     let mut frames = 0u32;
@@ -256,6 +298,43 @@ fn debug_screen(shell: &mut Shell) {
             shell.screen = Screen::Game(Box::new(app));
         }
         Ok("host") => shell.on_menu(MenuOut::Host(buildastrat_server::ServerConfig { port: 7799, ai: 1, auto_start: false, log: false, ..Default::default() })),
+        Ok("fog") => {
+            let cfg = buildastrat_core::GameConfig::default();
+            let mut b = Backend::local(&cfg);
+            if let Backend::Local { state, .. } = &mut b {
+                // разведать путь к врагу, чтобы были видны все три состояния тумана
+                let (a, e) = (state.players[0].city_hall, state.players[1].city_hall);
+                let uid = *state.units.keys().next().unwrap();
+                let hex = a.neighbor(0).neighbor(0).neighbor(0).neighbor(0);
+                if let Some(u) = state.units.get_mut(&uid) {
+                    let old = (u.hex, u.slot);
+                    u.hex = hex;
+                    u.slot = 0;
+                    state.map.get_mut(old.0).unwrap().slots[old.1 as usize] = buildastrat_core::Slot::Empty;
+                    state.map.get_mut(hex).unwrap().slots[0] = buildastrat_core::Slot::Unit(uid);
+                }
+                let _ = e;
+                state.apply(0, &buildastrat_core::Command::PlaceInfra { kind: buildastrat_core::Infra::Road, hex: a.neighbor(1) }).ok();
+                if let Some(u) = state.units.get_mut(&uid) {
+                    let old = (u.hex, u.slot);
+                    let back = old.0.neighbor(3).neighbor(3);
+                    u.hex = back;
+                    state.map.get_mut(old.0).unwrap().slots[old.1 as usize] = buildastrat_core::Slot::Empty;
+                    state.map.get_mut(back).unwrap().slots[0] = buildastrat_core::Slot::Unit(uid);
+                }
+                state.apply(0, &buildastrat_core::Command::PlaceInfra { kind: buildastrat_core::Infra::Road, hex: a.neighbor(2) }).ok();
+            }
+            shell.screen = Screen::Game(Box::new(App::new(b, shell.gfx.clone(), shell.settings.clone(), None)));
+        }
+        Ok("load") => {
+            let mut st = buildastrat_core::GameState::new(&buildastrat_core::GameConfig::default());
+            st.apply(0, &buildastrat_core::Command::EndTurn).ok();
+            st.run_ai();
+            saves::save(&st, false, Some(saves::AUTOSAVE)).ok();
+            saves::save(&st, true, None).ok();
+            shell.menu.refresh();
+            shell.menu.debug_page("load");
+        }
         Ok(p) => shell.menu.debug_page(p),
         _ => {}
     }

@@ -12,6 +12,7 @@ use std::time::Duration;
 pub enum Feedback {
     Events(Vec<GameEvent>),
     Error(String),
+    Info(String),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -20,6 +21,7 @@ pub struct LobbyInfo {
     pub ai: usize,
     pub max: usize,
     pub host: bool,
+    pub seats: Vec<String>,
 }
 
 enum NetIn {
@@ -29,6 +31,12 @@ enum NetIn {
 }
 
 pub struct NetClient {
+    addr: String,
+    name: String,
+    token: Option<String>,
+    retry_at: Option<std::time::Instant>,
+    pub reconnecting: bool,
+    pub attempts: u32,
     state: Option<GameState>,
     me: Option<u8>,
     writer: Option<TcpStream>,
@@ -62,54 +70,32 @@ impl Backend {
         Backend::Local { state, inbox: vec![Feedback::Events(ev)] }
     }
 
+    /// Локальная игра из сохранения: все люди играют за этим ПК.
+    pub fn local_state(mut state: GameState) -> Self {
+        for p in state.players.iter_mut() {
+            p.away = false;
+        }
+        let ev = state.run_ai();
+        Backend::Local { state: Box::new(state), inbox: vec![Feedback::Events(ev)] }
+    }
+
     /// Подключение идёт в фоне — интерфейс не зависает.
     pub fn connect(addr: &str, name: &str) -> Self {
         let addr = with_port(addr);
-        let (tx, rx) = channel();
-        let hello = ClientMsg::Hello { name: name.to_string(), protocol: PROTOCOL_VERSION };
-        let a2 = addr.clone();
-        thread::spawn(move || {
-            let stream = (|| {
-                let sa = a2.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("адрес не найден")?;
-                let s = TcpStream::connect_timeout(&sa, Duration::from_secs(6)).map_err(|e| e.to_string())?;
-                s.set_nodelay(true).ok();
-                Ok::<_, String>(s)
-            })();
-            let mut stream = match stream {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = tx.send(NetIn::Lost(format!("Не удалось подключиться к {a2}: {e}")));
-                    return;
-                }
-            };
-            if stream.write_all(encode(&hello).as_bytes()).is_err() {
-                let _ = tx.send(NetIn::Lost("Сервер закрыл соединение".into()));
-                return;
-            }
-            let Ok(w) = stream.try_clone() else { return };
-            let _ = tx.send(NetIn::Connected(w));
-            for line in BufReader::new(stream).lines() {
-                match line.map_err(|e| e.to_string()).and_then(|l| decode::<ServerMsg>(&l)) {
-                    Ok(m) => {
-                        if tx.send(NetIn::Msg(m)).is_err() {
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(NetIn::Lost(e));
-                        return;
-                    }
-                }
-            }
-            let _ = tx.send(NetIn::Lost("Сервер закрыл соединение".into()));
-        });
+        let rx = spawn_conn(addr.clone(), name.to_string(), None);
         Backend::Net(Box::new(NetClient {
+            status: format!("Подключение к {addr}…"),
+            addr,
+            name: name.to_string(),
+            token: None,
+            retry_at: None,
+            reconnecting: false,
+            attempts: 0,
             state: None,
             me: None,
             writer: None,
             pending: Vec::new(),
             rx,
-            status: format!("Подключение к {addr}…"),
             lobby: None,
             lost: false,
             inbox: Vec::new(),
@@ -176,27 +162,57 @@ impl Backend {
         match self {
             Backend::Local { inbox, .. } => std::mem::take(inbox),
             Backend::Net(n) => {
+                if n.retry_at.is_some_and(|t| std::time::Instant::now() >= t) {
+                    n.retry_at = None;
+                    n.attempts += 1;
+                    n.status = format!("Переподключение к {} (попытка {})…", n.addr, n.attempts);
+                    n.rx = spawn_conn(n.addr.clone(), n.name.clone(), n.token.clone());
+                }
                 while let Ok(msg) = n.rx.try_recv() {
                     match msg {
                         NetIn::Connected(w) => {
                             n.writer = Some(w);
-                            n.status = "Подключено, ожидание лобби…".into();
-                            for m in std::mem::take(&mut n.pending) {
-                                n.send(m);
+                            if !n.reconnecting {
+                                n.status = "Подключено, ожидание лобби…".into();
+                                for m in std::mem::take(&mut n.pending) {
+                                    n.send(m);
+                                }
                             }
                         }
-                        NetIn::Msg(ServerMsg::Lobby { players, ai, max, host }) => {
+                        NetIn::Msg(ServerMsg::Lobby { players, ai, max, host, seats }) => {
                             n.status = format!("В лобби {}/{}", players.len(), max);
-                            n.lobby = Some(LobbyInfo { players, ai, max, host });
+                            n.lobby = Some(LobbyInfo { players, ai, max, host, seats });
                         }
-                        NetIn::Msg(ServerMsg::Welcome { you }) => n.me = Some(you),
+                        NetIn::Msg(ServerMsg::Welcome { you, token }) => {
+                            n.me = Some(you);
+                            n.token = Some(token);
+                            if n.reconnecting {
+                                n.reconnecting = false;
+                                n.attempts = 0;
+                                n.status = "Соединение восстановлено".into();
+                                n.inbox.push(Feedback::Info("Соединение восстановлено".into()));
+                                // команды, отданные во время обрыва, могли устареть — не отправляем
+                                n.pending.clear();
+                            }
+                        }
                         NetIn::Msg(ServerMsg::Snapshot(s)) => n.state = Some(*s),
                         NetIn::Msg(ServerMsg::Events(ev)) => n.inbox.push(Feedback::Events(ev)),
                         NetIn::Msg(ServerMsg::Rejected(e)) => n.inbox.push(Feedback::Error(e)),
                         NetIn::Lost(e) => {
-                            n.lost = true;
-                            n.status = e.clone();
-                            n.inbox.push(Feedback::Error(e));
+                            n.writer = None;
+                            if n.state.is_some() {
+                                // в игре — пытаемся вернуться на своё место
+                                if !n.reconnecting {
+                                    n.inbox.push(Feedback::Error(format!("Связь с сервером потеряна: {e}")));
+                                }
+                                n.reconnecting = true;
+                                n.status = format!("Нет связи ({e}). Повтор через 3 с…");
+                                n.retry_at = Some(std::time::Instant::now() + Duration::from_secs(3));
+                            } else {
+                                n.lost = true;
+                                n.status = e.clone();
+                                n.inbox.push(Feedback::Error(e));
+                            }
                         }
                     }
                 }
@@ -204,6 +220,47 @@ impl Backend {
             }
         }
     }
+}
+
+fn spawn_conn(addr: String, name: String, token: Option<String>) -> Receiver<NetIn> {
+    let (tx, rx) = channel();
+    let hello = ClientMsg::Hello { name, protocol: PROTOCOL_VERSION, token };
+    thread::spawn(move || {
+        let stream = (|| {
+            let sa = addr.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("адрес не найден")?;
+            let s = TcpStream::connect_timeout(&sa, Duration::from_secs(6)).map_err(|e| e.to_string())?;
+            s.set_nodelay(true).ok();
+            Ok::<_, String>(s)
+        })();
+        let mut stream = match stream {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = tx.send(NetIn::Lost(format!("не удалось подключиться к {addr}: {e}")));
+                return;
+            }
+        };
+        if stream.write_all(encode(&hello).as_bytes()).is_err() {
+            let _ = tx.send(NetIn::Lost("сервер закрыл соединение".into()));
+            return;
+        }
+        let Ok(w) = stream.try_clone() else { return };
+        let _ = tx.send(NetIn::Connected(w));
+        for line in BufReader::new(stream).lines() {
+            match line.map_err(|e| e.to_string()).and_then(|l| decode::<ServerMsg>(&l)) {
+                Ok(m) => {
+                    if tx.send(NetIn::Msg(m)).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(NetIn::Lost(e));
+                    return;
+                }
+            }
+        }
+        let _ = tx.send(NetIn::Lost("сервер закрыл соединение".into()));
+    });
+    rx
 }
 
 impl NetClient {
@@ -225,5 +282,46 @@ impl Drop for NetClient {
         if let Some(w) = &self.writer {
             let _ = w.shutdown(std::net::Shutdown::Both);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buildastrat_server::{start, ServerConfig};
+
+    fn pump(b: &mut Backend, secs: u64, until: impl Fn(&Backend) -> bool) -> bool {
+        let end = std::time::Instant::now() + Duration::from_secs(secs);
+        while std::time::Instant::now() < end {
+            b.poll();
+            if until(b) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn client_reconnects_after_drop() {
+        let srv = start(ServerConfig { port: 0, max_humans: 2, auto_start: true, log: false, ..Default::default() }).unwrap();
+        let addr = format!("127.0.0.1:{}", srv.port);
+        let mut a = Backend::connect(&addr, "Аня");
+        let mut b = Backend::connect(&addr, "Боря");
+        assert!(pump(&mut a, 10, |x| x.state().is_some()));
+        assert!(pump(&mut b, 10, |x| x.state().is_some() && x.viewer().is_some()));
+        // подключения асинхронные — места могут достаться в любом порядке
+        let pb = b.viewer().unwrap() as usize;
+
+        // обрыв связи у Бори
+        if let Backend::Net(n) = &b {
+            n.writer.as_ref().unwrap().shutdown(std::net::Shutdown::Both).unwrap();
+        }
+        assert!(pump(&mut b, 5, |x| x.net().is_some_and(|n| n.reconnecting)), "клиент должен заметить обрыв");
+        assert!(pump(&mut a, 5, |x| x.state().is_some_and(|s| s.players[pb].away)));
+        // через ~3 с клиент сам вернётся на своё место
+        assert!(pump(&mut b, 10, |x| x.net().is_some_and(|n| !n.reconnecting)), "клиент должен переподключиться");
+        assert_eq!(b.viewer(), Some(pb as u8));
+        assert!(pump(&mut a, 5, |x| x.state().is_some_and(|s| !s.players[pb].away)));
     }
 }

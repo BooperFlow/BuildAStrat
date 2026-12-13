@@ -67,12 +67,19 @@ pub struct GameConfig {
     pub height: i32,
     pub seed: u64,
     pub players: Vec<PlayerSetup>,
+    /// Туман войны.
+    #[serde(default = "yes")]
+    pub fog: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl GameConfig {
     pub fn new(size: MapSize, seed: u64, players: Vec<PlayerSetup>) -> Self {
         let (width, height) = size.dims();
-        GameConfig { width, height, seed, players }
+        GameConfig { width, height, seed, players, fog: true }
     }
 }
 
@@ -93,6 +100,9 @@ pub struct Player {
     pub city_hall: Hex,
     #[serde(default)]
     pub ai: bool,
+    /// Человек отключился — пока за него ходит компьютер.
+    #[serde(default)]
+    pub away: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -129,6 +139,11 @@ pub struct GameState {
     pub winner: Option<PlayerId>,
     /// Растёт при каждом изменении — удобно для кэшей на клиенте.
     pub version: u64,
+    #[serde(default)]
+    pub fog: bool,
+    /// Разведанные клетки каждого игрока (битовая маска по индексу клетки).
+    #[serde(default)]
+    pub explored: Vec<Vec<u64>>,
 }
 
 type R<T = ()> = Result<T, String>;
@@ -152,6 +167,8 @@ impl GameState {
             current: 0,
             winner: None,
             version: 0,
+            fog: cfg.fog,
+            explored: Vec::new(),
         };
         for (i, setup) in cfg.players.iter().take(n).enumerate() {
             let p = i as PlayerId;
@@ -165,6 +182,7 @@ impl GameState {
                 defeated: false,
                 city_hall: hex,
                 ai: setup.ai,
+                away: false,
             });
             let id = st.alloc_id();
             st.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex, slot: 0, hp: BuildingKind::CityHall.def().hp });
@@ -176,6 +194,7 @@ impl GameState {
             }
         }
         st.recompute_territory();
+        st.update_explored();
         st
     }
 
@@ -365,6 +384,9 @@ impl GameState {
         if u.hex.distance(hex) > u.kind.def().range {
             return Err("Цель вне досягаемости".into());
         }
+        if self.fog && !self.map.index(hex).is_some_and(|i| self.visible_set(player)[i]) {
+            return Err("Цель не видна".into());
+        }
         Ok(())
     }
 
@@ -444,6 +466,7 @@ impl GameState {
             }
             Command::EndTurn => self.end_turn(),
         };
+        self.update_explored();
         self.version += 1;
         Ok(ev)
     }
@@ -601,7 +624,8 @@ impl GameState {
         let mut ev = Vec::new();
         for _ in 0..self.players.len() {
             let p = self.current;
-            if self.winner.is_some() || !self.players[p as usize].ai {
+            let pl = &self.players[p as usize];
+            if self.winner.is_some() || !(pl.ai || pl.away) {
                 break;
             }
             ev.extend(crate::ai::take_turn(self, p));
@@ -611,6 +635,96 @@ impl GameState {
 
     pub fn human_count(&self) -> usize {
         self.players.iter().filter(|p| !p.ai && !p.defeated).count()
+    }
+
+    // ---------- туман войны ----------
+
+    /// Что игрок видит прямо сейчас (по индексу клетки).
+    pub fn visible_set(&self, p: PlayerId) -> Vec<bool> {
+        let n = self.map.tiles.len();
+        if !self.fog {
+            return vec![true; n];
+        }
+        let mut v = vec![false; n];
+        for (i, t) in self.map.tiles.iter().enumerate() {
+            if t.owner == Some(p) {
+                v[i] = true;
+            }
+        }
+        let mut mark = |h: Hex, r: i32| {
+            for x in h.range(r) {
+                if let Some(i) = self.map.index(x) {
+                    v[i] = true;
+                }
+            }
+        };
+        for b in self.buildings.values().filter(|b| b.owner == p) {
+            mark(b.hex, if b.kind == BuildingKind::CityHall { CITY_RADIUS + 1 } else { 2 });
+        }
+        for u in self.units.values().filter(|u| u.owner == p) {
+            mark(u.hex, u.kind.def().sight);
+        }
+        v
+    }
+
+    pub fn is_explored(&self, p: PlayerId, idx: usize) -> bool {
+        !self.fog || self.explored.get(p as usize).and_then(|e| e.get(idx / 64)).is_some_and(|w| w >> (idx % 64) & 1 == 1)
+    }
+
+    fn update_explored(&mut self) {
+        if !self.fog {
+            return;
+        }
+        let words = self.map.tiles.len().div_ceil(64);
+        self.explored.resize(self.players.len(), vec![0; words]);
+        for p in 0..self.players.len() {
+            if self.players[p].defeated {
+                continue;
+            }
+            let vis = self.visible_set(p as PlayerId);
+            let e = &mut self.explored[p];
+            e.resize(words, 0);
+            for (i, &on) in vis.iter().enumerate() {
+                if on {
+                    e[i / 64] |= 1 << (i % 64);
+                }
+            }
+        }
+    }
+
+    /// Копия состояния глазами игрока: без невидимых вражеских юнитов,
+    /// неразведанных вражеских зданий и чужих запасов. Её сервер и отправляет.
+    pub fn view_for(&self, p: PlayerId) -> GameState {
+        let mut v = self.clone();
+        if !self.fog {
+            return v;
+        }
+        let vis = self.visible_set(p);
+        let hidden_units: Vec<u32> = self.units.values().filter(|u| u.owner != p && !self.map.index(u.hex).is_some_and(|i| vis[i])).map(|u| u.id).collect();
+        for id in hidden_units {
+            v.remove_unit(id);
+        }
+        let hidden_b: Vec<u32> = self
+            .buildings
+            .values()
+            .filter(|b| b.owner != p && !self.map.index(b.hex).is_some_and(|i| self.is_explored(p, i)))
+            .map(|b| b.id)
+            .collect();
+        for id in hidden_b {
+            v.remove_building(id);
+        }
+        for (i, pl) in v.players.iter_mut().enumerate() {
+            if i != p as usize {
+                pl.money = 0;
+                pl.fuel = 0;
+            }
+        }
+        for (i, e) in v.explored.iter_mut().enumerate() {
+            if i != p as usize {
+                e.clear();
+            }
+        }
+        v
     }
 
     pub fn terrain(&self, hex: Hex) -> Option<Terrain> {
@@ -673,6 +787,29 @@ mod tests {
         }
         // главное — ИИ не ломает правила и не зависает
         assert!(st.turn > 1);
+    }
+
+    #[test]
+    fn fog_hides_enemies() {
+        let mut st = GameState::new(&GameConfig { players: vec![PlayerSetup::human("a"), PlayerSetup::human("b")], ..GameConfig::default() });
+        let enemy_ch = st.players[1].city_hall;
+        let i = st.map.index(enemy_ch).unwrap();
+        assert!(!st.visible_set(0)[i] && !st.is_explored(0, i));
+        let v = st.view_for(0);
+        assert!(v.units.values().all(|u| u.owner == 0));
+        assert!(v.buildings.values().all(|b| b.owner == 0));
+        assert_eq!(v.players[1].money, 0);
+        st.fog = false;
+        assert!(st.visible_set(0)[i]);
+    }
+
+    #[test]
+    fn away_player_is_played_by_ai() {
+        let mut st = GameState::new(&GameConfig { players: vec![PlayerSetup::human("a"), PlayerSetup::human("b")], ..GameConfig::default() });
+        st.players[1].away = true;
+        st.apply(0, &Command::EndTurn).unwrap();
+        st.run_ai();
+        assert_eq!((st.current, st.turn), (0, 2));
     }
 
     #[test]

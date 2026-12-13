@@ -304,6 +304,8 @@ pub struct UnitDef {
     pub upkeep: i64,
     /// Покупается только у военной базы (иначе — и у мэрии).
     pub needs_base: bool,
+    /// Радиус обзора (туман войны).
+    pub sight: i32,
 }
 
 const INFANTRY: UnitDef = UnitDef {
@@ -318,6 +320,7 @@ const INFANTRY: UnitDef = UnitDef {
     uses_fuel: false,
     upkeep: 1,
     needs_base: false,
+    sight: 2,
 };
 const APC: UnitDef = UnitDef {
     name: "БТР",
@@ -331,6 +334,7 @@ const APC: UnitDef = UnitDef {
     uses_fuel: true,
     upkeep: 2,
     needs_base: true,
+    sight: 3,
 };
 const TANK: UnitDef = UnitDef {
     name: "Танк",
@@ -344,6 +348,7 @@ const TANK: UnitDef = UnitDef {
     uses_fuel: true,
     upkeep: 3,
     needs_base: true,
+    sight: 2,
 };
 const ARTILLERY: UnitDef = UnitDef {
     name: "Артиллерия",
@@ -357,6 +362,7 @@ const ARTILLERY: UnitDef = UnitDef {
     uses_fuel: false,
     upkeep: 2,
     needs_base: true,
+    sight: 3,
 };
 
 impl UnitKind {

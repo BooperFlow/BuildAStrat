@@ -43,10 +43,11 @@ pub enum Bind {
     Right,
     Help,
     Fullscreen,
+    QuickSave,
 }
 
 impl Bind {
-    pub const ALL: [Bind; 8] = [Bind::EndTurn, Bind::Home, Bind::Up, Bind::Down, Bind::Left, Bind::Right, Bind::Help, Bind::Fullscreen];
+    pub const ALL: [Bind; 9] = [Bind::EndTurn, Bind::Home, Bind::Up, Bind::Down, Bind::Left, Bind::Right, Bind::Help, Bind::Fullscreen, Bind::QuickSave];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -58,6 +59,7 @@ impl Bind {
             Bind::Right => "Камера вправо",
             Bind::Help => "Справка",
             Bind::Fullscreen => "Полный экран",
+            Bind::QuickSave => "Быстрое сохранение",
         }
     }
 }
@@ -73,6 +75,7 @@ pub struct KeyBinds {
     pub right: u16,
     pub help: u16,
     pub fullscreen: u16,
+    pub quick_save: u16,
 }
 
 impl Default for KeyBinds {
@@ -86,6 +89,7 @@ impl Default for KeyBinds {
             right: KeyCode::D as u16,
             help: KeyCode::F1 as u16,
             fullscreen: KeyCode::F11 as u16,
+            quick_save: KeyCode::F5 as u16,
         }
     }
 }
@@ -101,6 +105,7 @@ impl KeyBinds {
             Bind::Right => self.right,
             Bind::Help => self.help,
             Bind::Fullscreen => self.fullscreen,
+            Bind::QuickSave => self.quick_save,
         }
     }
 
@@ -114,6 +119,7 @@ impl KeyBinds {
             Bind::Right => &mut self.right,
             Bind::Help => &mut self.help,
             Bind::Fullscreen => &mut self.fullscreen,
+            Bind::QuickSave => &mut self.quick_save,
         } = k;
     }
 
@@ -135,6 +141,10 @@ pub struct Settings {
     pub vsync: bool,
     pub msaa: u8,
     pub ui_scale: f32,
+    // звук
+    pub master_volume: f32,
+    pub music_volume: f32,
+    pub sfx_volume: f32,
     // интерфейс
     pub show_grid: bool,
     pub show_decor: bool,
@@ -148,6 +158,7 @@ pub struct Settings {
     pub keys: KeyBinds,
     // игра
     pub confirm_end_turn: bool,
+    pub autosave: bool,
     pub map_size: MapSize,
     // сеть и обновления
     pub port: u16,
@@ -164,6 +175,9 @@ impl Default for Settings {
             vsync: true,
             msaa: 4,
             ui_scale: 1.0,
+            master_volume: 0.8,
+            music_volume: 0.35,
+            sfx_volume: 0.8,
             show_grid: true,
             show_decor: true,
             show_banners: true,
@@ -174,6 +188,7 @@ impl Default for Settings {
             edge_scroll: false,
             keys: KeyBinds::default(),
             confirm_end_turn: true,
+            autosave: true,
             map_size: MapSize::Medium,
             port: buildastrat_core::protocol::DEFAULT_PORT,
             last_address: String::new(),
@@ -224,7 +239,7 @@ pub struct SettingsUi {
     focus: Option<u32>,
 }
 
-const TABS: [&str; 5] = ["Графика", "Интерфейс", "Управление", "Игра", "Сеть"];
+const TABS: [&str; 6] = ["Графика", "Звук", "Интерфейс", "Управление", "Игра", "Сеть"];
 
 impl SettingsUi {
     pub fn new(s: &Settings) -> Self {
@@ -288,6 +303,16 @@ impl SettingsUi {
                 g.text(&format!("{:.0}%", d.ui_scale * 100.0), x + 225.0, yy + 22.0, 15, TEXT, true);
             }
             1 => {
+                for (label, v) in [("Общая громкость", &mut d.master_volume), ("Музыка", &mut d.music_volume), ("Эффекты", &mut d.sfx_volume)] {
+                    let (x, yy) = row(g, label, "");
+                    if g.slider(Rect::new(x + 60.0, yy + 2.0, 150.0, 30.0), v, 0.0, 1.0, 0.05) {
+                        crate::audio::play(crate::audio::Sfx::Click);
+                    }
+                    g.text(&format!("{:.0}%", *v * 100.0), x + 225.0, yy + 22.0, 15, TEXT, true);
+                }
+                g.text("Музыка и эффекты синтезируются прямо в игре.", cx, y + 16.0, 13, TEXT_DIM, false);
+            }
+            2 => {
                 let (x, yy) = row(g, "Сетка клеток", "Контуры больших и маленьких клеток");
                 g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.show_grid);
                 let (x, yy) = row(g, "Декор местности", "Деревья, горы, волны в пустых клетках");
@@ -301,7 +326,7 @@ impl SettingsUi {
                 g.slider(Rect::new(x + 60.0, yy + 2.0, 150.0, 30.0), &mut d.notif_seconds, 3.0, 20.0, 1.0);
                 g.text(&format!("{:.0} с", d.notif_seconds), x + 225.0, yy + 22.0, 15, TEXT, true);
             }
-            2 => {
+            3 => {
                 let (x, yy) = row(g, "Скорость камеры", "");
                 g.slider(Rect::new(x + 60.0, yy + 2.0, 150.0, 30.0), &mut d.scroll_speed, 0.3, 3.0, 0.1);
                 g.text(&format!("{:.1}x", d.scroll_speed), x + 225.0, yy + 22.0, 15, TEXT, true);
@@ -338,7 +363,7 @@ impl SettingsUi {
                     }
                 }
             }
-            3 => {
+            4 => {
                 let (x, yy) = row(g, "Ваше имя", "Показывается в сетевой игре");
                 g.text_field(Rect::new(x + 30.0, yy, 250.0, 34.0), &mut d.name, 1, &mut self.focus, 20, any_char);
                 let (x, yy) = row(g, "Размер карты по умолчанию", "");
@@ -349,6 +374,8 @@ impl SettingsUi {
                 }
                 let (x, yy) = row(g, "Подтверждать конец хода", "Если у юнитов остались ходы");
                 g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.confirm_end_turn);
+                let (x, yy) = row(g, "Автосохранение", "В начале каждого вашего хода (слот «Автосохранение»)");
+                g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.autosave);
             }
             _ => {
                 let (x, yy) = row(g, "Порт сервера", "TCP-порт для «Создать сервер»");

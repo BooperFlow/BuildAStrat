@@ -1,5 +1,6 @@
 //! Игровой экран: камера, ввод, выбор, приказы, пауза.
 
+use crate::audio::{play, Sfx};
 use crate::backend::{Backend, Feedback};
 use crate::gfx::*;
 use crate::settings::{Bind, Settings};
@@ -50,6 +51,7 @@ pub enum Action {
     Handover,
     Help,
     Pause(bool),
+    Save,
     Request(Request),
 }
 
@@ -83,6 +85,8 @@ pub struct App {
     pub notes: Vec<Note>,
     pub econ: Option<(u64, u8, EconomyReport)>,
     pub reach: Option<(u64, u32, HashMap<Hex, i32>)>,
+    /// Видимость клеток для текущего зрителя (туман войны).
+    pub vis: Option<(u64, u8, Vec<bool>)>,
     pub drag: Option<Drag>,
     click: bool,
     pub handover: Option<u8>,
@@ -91,6 +95,7 @@ pub struct App {
     pub show_help: bool,
     pub paused: bool,
     pub confirm_end: Option<f32>,
+    autosave_pending: bool,
     ui_rects: Vec<Rect>,
     pub time: f32,
     pub world_min: Vec2,
@@ -114,6 +119,7 @@ impl App {
             notes: Vec::new(),
             econ: None,
             reach: None,
+            vis: None,
             drag: None,
             click: false,
             handover: None,
@@ -122,6 +128,7 @@ impl App {
             show_help: false,
             paused: false,
             confirm_end: None,
+            autosave_pending: false,
             ui_rects: Vec::new(),
             time: 0.0,
             world_min: Vec2::ZERO,
@@ -154,7 +161,14 @@ impl App {
 
         for fb in self.backend.poll() {
             match fb {
-                Feedback::Error(e) => self.note(e, BAD),
+                Feedback::Error(e) => {
+                    play(Sfx::Error);
+                    self.note(e, BAD)
+                }
+                Feedback::Info(m) => {
+                    play(Sfx::Notify);
+                    self.note(m, GOOD)
+                }
                 Feedback::Events(ev) => self.on_events(ev),
             }
         }
@@ -168,7 +182,8 @@ impl App {
         }
 
         let mouse = umouse();
-        let modal = blocked || self.paused || self.handover.is_some() || self.show_help || self.backend.state().is_some_and(|s| s.winner.is_some());
+        let reconnecting = self.backend.net().is_some_and(|n| n.reconnecting);
+        let modal = blocked || reconnecting || self.paused || self.handover.is_some() || self.show_help || self.backend.state().is_some_and(|s| s.winner.is_some());
         let over_ui = modal || self.ui_rects.iter().any(|r| r.contains(mouse));
         self.update_camera(over_ui, modal);
         let cmds = if modal { Vec::new() } else { self.map_input(over_ui) };
@@ -183,6 +198,11 @@ impl App {
         }
         self.ui_rects = std::mem::take(&mut fr.rects);
         for c in cmds {
+            match c {
+                Command::PlaceInfra { .. } | Command::ClearInfra { .. } => play(Sfx::Infra),
+                Command::MoveUnit { .. } => play(Sfx::Move),
+                _ => {}
+            }
             self.backend.send(c);
         }
         for a in fr.actions {
@@ -196,12 +216,27 @@ impl App {
     fn on_events(&mut self, ev: Vec<GameEvent>) {
         let Some(st) = self.backend.state() else { return };
         let viewer = self.backend.viewer();
+        for e in &ev {
+            let sfx = match e {
+                GameEvent::Built { player, .. } | GameEvent::UnitBought { player, .. } if Some(*player) == viewer => Some(Sfx::Build),
+                GameEvent::Attack { .. } => Some(Sfx::Shot),
+                GameEvent::UnitDestroyed { .. } | GameEvent::BuildingDestroyed { .. } | GameEvent::PlayerDefeated { .. } => Some(Sfx::Explosion),
+                GameEvent::Victory { .. } => Some(Sfx::Victory),
+                GameEvent::PlayerLeft { .. } | GameEvent::PlayerReturned { .. } => Some(Sfx::Notify),
+                _ => None,
+            };
+            if let Some(x) = sfx {
+                play(x);
+            }
+        }
         let msgs: Vec<(String, Color)> = ev
             .iter()
             .filter(|e| match e {
                 GameEvent::TurnStarted { .. } => false,
                 // чужую стройку и итоги чужих ходов не показываем
                 GameEvent::Built { player, .. } | GameEvent::UnitBought { player, .. } | GameEvent::TurnEnded { player, .. } => Some(*player) == viewer,
+                // в тумане не рассказываем о чужих стычках вдали
+                GameEvent::Attack { attacker, hex, .. } => Some(*attacker) == viewer || !st.fog || viewer.is_some_and(|v| st.map.index(*hex).is_some_and(|i| st.visible_set(v)[i])),
                 _ => true,
             })
             .map(|e| {
@@ -234,6 +269,11 @@ impl App {
             let cur = st.current;
             let viewer = self.backend.viewer().unwrap_or(cur);
             let look = hex_center(st.players[viewer as usize].city_hall);
+            let my_human_turn = !st.players[cur as usize].ai && (self.backend.is_local() || cur == viewer) && st.winner.is_none();
+            let autosave = my_human_turn && !first && self.settings.autosave && (self.backend.is_local() || self.server.is_some());
+            if my_human_turn && !first {
+                play(Sfx::YourTurn);
+            }
             if self.backend.is_local() {
                 if st.human_count() > 1 && st.winner.is_none() && !st.players[cur as usize].ai {
                     self.handover = Some(cur);
@@ -253,7 +293,12 @@ impl App {
                     self.notes.push(Note { text: "Ваш ход!".into(), color: GILT, born: self.time });
                 }
             }
+            self.autosave_pending = autosave;
         }
+        if autosave_due(self) {
+            self.save_game(Some(crate::saves::AUTOSAVE), true);
+        }
+        let st = self.backend.state().unwrap();
         match self.selection {
             Selection::Unit(id) if !st.units.contains_key(&id) => self.selection = Selection::None,
             Selection::Building(id) if !st.buildings.contains_key(&id) => self.selection = Selection::None,
@@ -266,6 +311,11 @@ impl App {
         if let Some(v) = self.backend.viewer() {
             if self.econ.as_ref().map(|e| (e.0, e.1)) != Some((st.version, v)) {
                 self.econ = Some((st.version, v, st.economy(v)));
+            }
+        }
+        if let Some(v) = self.backend.viewer() {
+            if self.vis.as_ref().map(|e| (e.0, e.1)) != Some((st.version, v)) {
+                self.vis = Some((st.version, v, st.visible_set(v)));
             }
         }
         if let Selection::Unit(id) = self.selection {
@@ -467,6 +517,9 @@ impl App {
             }
             return;
         }
+        if keys.pressed(Bind::QuickSave) {
+            self.save_game(None, false);
+        }
         if keys.pressed(Bind::EndTurn) && self.my_turn() {
             self.end_turn();
         }
@@ -493,6 +546,7 @@ impl App {
         self.confirm_end = None;
         self.tool = None;
         self.selection = Selection::None;
+        play(Sfx::EndTurn);
         self.backend.send(Command::EndTurn);
     }
 
@@ -515,7 +569,50 @@ impl App {
             Action::Handover => self.handover = None,
             Action::Help => self.show_help = !self.show_help,
             Action::Pause(p) => self.paused = p,
+            Action::Save => self.save_game(None, false),
             Action::Request(r) => self.request = Some(r),
+        }
+    }
+}
+
+fn autosave_due(app: &mut App) -> bool {
+    std::mem::take(&mut app.autosave_pending)
+}
+
+impl App {
+    /// Можно ли сохранить: локальная игра или хост (у него полное состояние сервера).
+    pub fn can_save(&self) -> bool {
+        self.backend.is_local() || self.server.is_some()
+    }
+
+    pub fn save_game(&mut self, slot: Option<&str>, quiet: bool) {
+        let state = if self.backend.is_local() { self.backend.state().cloned() } else { self.server.as_ref().and_then(|s| s.snapshot()) };
+        let Some(state) = state else {
+            if !quiet {
+                play(Sfx::Error);
+                self.note("Сохранять сетевую игру может только хост", BAD);
+            }
+            return;
+        };
+        match crate::saves::save(&state, !self.backend.is_local(), slot) {
+            Ok(_) if !quiet => {
+                play(Sfx::Save);
+                self.note(format!("Игра сохранена (ход {})", state.turn), GOOD);
+            }
+            Ok(_) => {}
+            Err(e) => self.note(format!("Не удалось сохранить: {e}"), BAD),
+        }
+    }
+
+    /// Состояние клетки для зрителя: 0 — не разведана, 1 — разведана, 2 — видна.
+    pub fn fog_state(&self, st: &buildastrat_core::GameState, idx: usize) -> u8 {
+        let (Some(v), Some(vis)) = (self.backend.viewer(), self.vis.as_ref()) else { return 2 };
+        if !st.fog || vis.2.get(idx).copied().unwrap_or(true) {
+            2
+        } else if st.is_explored(v, idx) {
+            1
+        } else {
+            0
         }
     }
 }

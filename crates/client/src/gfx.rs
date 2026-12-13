@@ -117,7 +117,11 @@ impl Gfx {
         }
         draw_rectangle_lines(r.x, r.y, r.w, r.h, 1.5, if hov { GILT } else { GILT_DIM });
         self.text_c(label, r.x + r.w / 2.0, r.y + r.h / 2.0, size, if enabled { TEXT } else { TEXT_DIM }, true);
-        hov && is_mouse_button_pressed(MouseButton::Left)
+        let hit = hov && is_mouse_button_pressed(MouseButton::Left);
+        if hit {
+            crate::audio::play(crate::audio::Sfx::Click);
+        }
+        hit
     }
 
     /// Переключатель. Возвращает true, если значение изменилось.
@@ -132,6 +136,7 @@ impl Gfx {
         draw_circle(kx, r.y + rad, rad - 3.0, if on { WHITE } else { TEXT_DIM });
         if uclick(r) {
             *v = !*v;
+            crate::audio::play(crate::audio::Sfx::Click);
             return true;
         }
         false
@@ -169,10 +174,12 @@ impl Gfx {
         self.text_c(opts[*idx % opts.len()], r.x + r.w / 2.0, r.y + r.h / 2.0, 14, TEXT, true);
         if uclick(l) {
             *idx = (*idx + opts.len() - 1) % opts.len();
+            crate::audio::play(crate::audio::Sfx::Click);
             return true;
         }
         if uclick(rr) || uclick(Rect::new(l.x + l.w, r.y, r.w - 2.0 * r.h, r.h)) {
             *idx = (*idx + 1) % opts.len();
+            crate::audio::play(crate::audio::Sfx::Click);
             return true;
         }
         false

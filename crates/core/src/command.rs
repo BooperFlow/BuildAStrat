@@ -31,6 +31,7 @@ pub enum GameEvent {
     TurnEnded { player: u8, money: i64, fuel: i64 },
     TurnStarted { player: u8, turn: u32 },
     PlayerLeft { player: u8 },
+    PlayerReturned { player: u8 },
 }
 
 impl GameEvent {
@@ -56,7 +57,8 @@ impl GameEvent {
                 format!("{}: итог хода {} $, {} топлива", name(player), signed(*money), signed(*fuel))
             }
             GameEvent::TurnStarted { player, turn } => format!("Ход {}: {}", turn, name(player)),
-            GameEvent::PlayerLeft { player } => format!("{} отключился — им управляет компьютер", name(player)),
+            GameEvent::PlayerLeft { player } => format!("{} отключился — пока им управляет компьютер", name(player)),
+            GameEvent::PlayerReturned { player } => format!("{} вернулся в игру", name(player)),
         }
     }
 }
