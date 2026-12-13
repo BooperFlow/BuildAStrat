@@ -4,8 +4,17 @@ use buildastrat_core::Hex;
 use macroquad::prelude::*;
 
 pub const HEX: f32 = 48.0;
-pub const MIN_ZOOM: f32 = 0.3;
-pub const MAX_ZOOM: f32 = 2.4;
+const MIN_Z: f32 = 0.3;
+const MAX_Z: f32 = 2.4;
+
+/// Пределы масштаба карты с учётом плотности экрана (телефон).
+pub fn min_zoom() -> f32 {
+    MIN_Z * crate::gfx::platform_density()
+}
+
+pub fn max_zoom() -> f32 {
+    MAX_Z * crate::gfx::platform_density()
+}
 
 pub struct View {
     pub pos: Vec2,

@@ -97,6 +97,7 @@ impl Shell {
 
     fn frame(&mut self) {
         touch::update();
+        update_safe_area();
         let blocked = self.settings_ui.is_some();
         let upd = self.updater.status();
         match &mut self.screen {

@@ -150,7 +150,7 @@ impl App {
             settings,
             server,
             request: None,
-            view: View { pos: Vec2::ZERO, zoom: 1.0 },
+            view: View { pos: Vec2::ZERO, zoom: crate::gfx::platform_density() },
             tool: None,
             selection: Selection::None,
             shop_tab: 0,
@@ -449,7 +449,7 @@ impl App {
         if let Some((c, dc, f)) = crate::touch::pinch() {
             self.drag = None;
             let before = self.view.s2w(c);
-            self.view.zoom = (self.view.zoom * f).clamp(MIN_ZOOM, MAX_ZOOM);
+            self.view.zoom = (self.view.zoom * f).clamp(min_zoom(), max_zoom());
             self.view.pos += before - self.view.s2w(c);
             self.view.pos -= dc / self.view.zoom;
         }
@@ -461,7 +461,7 @@ impl App {
             if wy != 0.0 {
                 let before = self.view.s2w(mouse);
                 let f = 1.0 + 0.12 * self.settings.zoom_speed;
-                self.view.zoom = (self.view.zoom * if wy > 0.0 { f } else { 1.0 / f }).clamp(MIN_ZOOM, MAX_ZOOM);
+                self.view.zoom = (self.view.zoom * if wy > 0.0 { f } else { 1.0 / f }).clamp(min_zoom(), max_zoom());
                 self.view.pos += before - self.view.s2w(mouse);
             }
             let left = is_mouse_button_pressed(MouseButton::Left) && self.tool.is_none();

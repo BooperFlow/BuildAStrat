@@ -9,10 +9,37 @@ thread_local! {
     static SCALE: Cell<f32> = const { Cell::new(1.0) };
     /// Масштаб из настроек × плотность экрана платформы.
     static USER: Cell<f32> = const { Cell::new(1.0) };
+    /// Безопасная зона (вырез камеры), px экрана: слева, сверху, справа, снизу.
+    static SAFE: Cell<[f32; 4]> = const { Cell::new([0.0; 4]) };
+}
+
+/// Обновить отступы от выреза камеры (Android; раз в полсекунды хватает).
+pub fn update_safe_area() {
+    #[cfg(target_os = "android")]
+    {
+        thread_local!(static LAST: Cell<f64> = const { Cell::new(-10.0) });
+        let now = get_time();
+        if now - LAST.with(|c| c.get()) > 0.5 {
+            LAST.with(|c| c.set(now));
+            if let Some(v) = crate::android::safe_insets() {
+                SAFE.with(|c| c.set(v));
+            }
+        }
+    }
+}
+
+fn safe() -> [f32; 4] {
+    SAFE.with(|c| c.get())
+}
+
+/// Левый верхний угол безопасной зоны, px экрана.
+pub fn ui_origin() -> Vec2 {
+    let s = safe();
+    vec2(s[0], s[1])
 }
 
 /// Базовая плотность: на Android — DisplayMetrics.density, иначе 1.
-fn platform_density() -> f32 {
+pub fn platform_density() -> f32 {
     #[cfg(target_os = "android")]
     {
         thread_local!(static D: Cell<f32> = const { Cell::new(0.0) });
@@ -38,7 +65,8 @@ pub fn set_ui_scale(s: f32) {
 /// (меню и большие окна на телефоне), и включить камеру интерфейса.
 pub fn fit_ui(w: f32, h: f32) {
     let user = USER.with(|c| c.get());
-    let k = user.min(screen_width() / w).min(screen_height() / h).max(0.3);
+    let s = safe();
+    let k = user.min((screen_width() - s[0] - s[2]) / w).min((screen_height() - s[1] - s[3]) / h).max(0.3);
     SCALE.with(|c| c.set(k));
     begin_ui();
 }
@@ -55,15 +83,22 @@ pub fn ui_scale() -> f32 {
 
 /// Ширина экрана в координатах интерфейса.
 pub fn uw() -> f32 {
-    screen_width() / ui_scale()
+    let s = safe();
+    (screen_width() - s[0] - s[2]) / ui_scale()
 }
 
 pub fn uh() -> f32 {
-    screen_height() / ui_scale()
+    let s = safe();
+    (screen_height() - s[1] - s[3]) / ui_scale()
+}
+
+/// Сколько логических единиц занимает отступ сверху (чтобы залить фон под вырезом).
+pub fn ui_top_inset() -> f32 {
+    safe()[1] / ui_scale()
 }
 
 pub fn umouse() -> Vec2 {
-    Vec2::from(mouse_position()) / ui_scale()
+    (Vec2::from(mouse_position()) - ui_origin()) / ui_scale()
 }
 
 /// Компактная раскладка: телефон, вертикальный экран, маленькое окно.
@@ -77,7 +112,9 @@ pub fn uclick(r: Rect) -> bool {
 
 /// Включить систему координат интерфейса.
 pub fn begin_ui() {
-    let mut cam = Camera2D::from_display_rect(Rect::new(0.0, 0.0, uw(), uh()));
+    let k = ui_scale();
+    let o = ui_origin() / k;
+    let mut cam = Camera2D::from_display_rect(Rect::new(-o.x, -o.y, screen_width() / k, screen_height() / k));
     cam.zoom.y = cam.zoom.y.abs();
     set_camera(&cam);
 }

@@ -94,7 +94,7 @@ impl App {
 
     pub fn draw_ui(&self, st: &GameState, fr: &mut Frame, blocked: bool) {
         if let Some(d) = self.drag.as_ref().filter(|d| d.boxsel && d.moved) {
-            let (a, b) = (d.start.min(Vec2::from(mouse_position())), d.start.max(Vec2::from(mouse_position())));
+            let (a, b) = (d.start.min(Vec2::from(mouse_position())) - ui_origin(), d.start.max(Vec2::from(mouse_position())) - ui_origin());
             let k = ui_scale();
             draw_rectangle(a.x / k, a.y / k, (b.x - a.x) / k, (b.y - a.y) / k, Color::new(0.9, 0.8, 0.4, 0.12));
             draw_rectangle_lines(a.x / k, a.y / k, (b.x - a.x) / k, (b.y - a.y) / k, 1.5, GILT);
@@ -112,7 +112,9 @@ impl App {
         self.draw_end_turn(st, fr);
         self.draw_selection(st, fr);
         self.draw_notes();
-        if fr.tooltip.is_empty() {
+        // на телефоне нет наведения: подсказка клетки — только пока палец на экране
+        let pointer = !cfg!(target_os = "android") || !touches().is_empty();
+        if fr.tooltip.is_empty() && pointer {
             self.tile_tooltip(st, fr);
         }
         if !blocked && !self.paused {
@@ -172,7 +174,9 @@ impl App {
         let th = top_h();
         let r = Rect::new(0.0, 0.0, sw, th);
         fr.rects.push(r);
-        draw_rectangle(0.0, 0.0, sw, th, Color::new(0.04, 0.08, 0.13, 0.97));
+        // фон заходит и под вырез камеры
+        let ti = ui_top_inset();
+        draw_rectangle(-200.0, -ti, sw + 400.0, th + ti, Color::new(0.04, 0.08, 0.13, 0.97));
         draw_rectangle(0.0, 0.0, sw, 17.0, Color::new(1.0, 1.0, 1.0, 0.03));
         draw_line(0.0, th, sw, th, 2.0, GILT_DIM);
         // в компактной раскладке правая группа — во второй строке
@@ -287,6 +291,10 @@ impl App {
         }
         let t = format!("ХОД {}", st.turn);
         let mut rx = rr.x - 14.0;
+        // узкий экран: «ход / игрок» не влезает — пропускаем (видно в паузе)
+        if rx - self.gfx.text_w(&cur.name, 16, true) - 36.0 - self.gfx.text_w(&t, 16, true) < 4.0 {
+            return;
+        }
         let nw = self.gfx.text_w(&cur.name, 16, true);
         rx -= nw;
         self.gfx.text(&cur.name, rx, y + ry, 16, rgb(cur.color), true);
@@ -779,7 +787,7 @@ impl App {
         self.gfx.text(&sub, banner.x + 14.0, banner.y + 36.0, 12, TEXT_DIM, false);
         // отмена последнего приказа (пока не нажато «Готово»)
         let orders = self.backend.viewer().map_or(0, |v| st.orders_of(v));
-        if my && orders > 0 {
+        if my && orders > 0 && !(compact() && self.shop_open) {
             let ur = if compact() { Rect::new(uw() - 130.0, Self::compact_bottom() - 36.0, 120.0, 32.0) } else { Rect::new(banner.x, banner.y - 36.0, 190.0, 30.0) };
             fr.rects.push(ur);
             if self.gfx.button(ur, if compact() { "↶ Отменить" } else { "↶ Отменить приказ" }, true) {
@@ -859,7 +867,7 @@ impl App {
                 } else if u.attacked {
                     "Юнит уже действовал в этом ходу"
                 } else {
-                    if st.is_realtime() { "ПКМ: идти / атаковать · рамка ЛКМ — группа" } else { "ПКМ: идти / атаковать (своих — с подтверждением)" }
+                    if compact() { "Удерживайте палец: идти / атаковать" } else if st.is_realtime() { "ПКМ: идти / атаковать · рамка ЛКМ — группа" } else { "ПКМ: идти / атаковать (своих — с подтверждением)" }
                 };
                 self.gfx.text(hint, tx, r.y + 114.0, 13, TEXT_DIM, false);
                 let supplied = st.is_supplied(id);

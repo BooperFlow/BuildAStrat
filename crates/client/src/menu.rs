@@ -77,7 +77,8 @@ pub fn logo() -> Texture2D {
 
 /// Фон из сгенерированной карты, медленно плывущий.
 pub fn draw_map_backdrop(map: &Map, t: f32) {
-    let z = 0.9;
+    // фон должен закрывать и высокий экран телефона
+    let z = 0.9 * crate::gfx::platform_density().max(screen_height() / 1900.0);
     let s = crate::view::HEX * z;
     let off = vec2(-200.0 + (t * 8.0) % 600.0, -120.0);
     for (i, tile) in map.tiles.iter().enumerate() {

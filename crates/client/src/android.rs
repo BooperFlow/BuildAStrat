@@ -120,3 +120,18 @@ pub fn density() -> Option<f32> {
         Some((**env).GetFloatField.unwrap()(env, dm, fid))
     }
 }
+
+/// Отступы от выреза камеры в пикселях экрана: [слева, сверху, справа, снизу].
+pub fn safe_insets() -> Option<[f32; 4]> {
+    unsafe {
+        let env = attach_jni_env();
+        let arr = call_obj(env, ACTIVITY, "basSafeInsets", "()[I").ok()?;
+        if arr.is_null() {
+            return None;
+        }
+        let mut v = [0i32; 4];
+        (**env).GetIntArrayRegion.unwrap()(env, arr as _, 0, 4, v.as_mut_ptr());
+        check(env).ok()?;
+        Some(v.map(|x| x as f32))
+    }
+}

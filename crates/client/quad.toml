@@ -1,0 +1,2 @@
+# cargo-quad-apk: вставка в MainActivity (полный экран и вырез камеры)
+main_activity_inject = "android/MainActivityInject.java"
