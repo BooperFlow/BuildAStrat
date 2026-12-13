@@ -255,6 +255,8 @@ fn window_conf() -> Conf {
         window_width: 1600,
         window_height: 900,
         window_resizable: true,
+        // Windows: без этого при масштабе 125–150% система растягивает картинку и текст «мылится»
+        high_dpi: true,
         fullscreen: s.fullscreen && !has_flag("--windowed"),
         sample_count: s.msaa.max(1) as i32,
         icon: Some(Icon {

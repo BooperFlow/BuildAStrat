@@ -70,10 +70,12 @@ impl Gfx {
 
     pub fn text(&self, s: &str, x: f32, y: f32, size: u16, color: Color, bold: bool) {
         let k = ui_scale();
+        // выравнивание по настоящим пикселям экрана (с учётом DPI) — без размытия
+        let px = k * macroquad::miniquad::window::dpi_scale();
         draw_text_ex(
             s,
-            (x * k).round() / k,
-            (y * k).round() / k,
+            (x * px).round() / px,
+            (y * px).round() / px,
             TextParams { font: Some(self.f(bold)), font_size: (size as f32 * k).round() as u16, font_scale: 1.0 / k, color, ..Default::default() },
         );
     }
