@@ -116,8 +116,27 @@ pub fn compact() -> bool {
     uw() < 900.0 || uh() < 560.0
 }
 
+thread_local!(static CLICK_USED: Cell<bool> = const { Cell::new(false) });
+
+/// Начало кадра: нажатие ещё никем не использовано.
+pub fn new_frame_input() {
+    CLICK_USED.with(|c| c.set(false));
+}
+
+/// Нажатие левой кнопки (касание) в этом кадре, если его ещё не забрал другой
+/// элемент. Забирает его: окно, открытое этим нажатием в том же кадре, его уже
+/// не получит (иначе на телефоне выходил «двойной тап»).
+pub fn left_click() -> bool {
+    if is_mouse_button_pressed(MouseButton::Left) && !CLICK_USED.with(|c| c.get()) {
+        CLICK_USED.with(|c| c.set(true));
+        true
+    } else {
+        false
+    }
+}
+
 pub fn uclick(r: Rect) -> bool {
-    r.contains(umouse()) && is_mouse_button_pressed(MouseButton::Left)
+    r.contains(umouse()) && left_click()
 }
 
 /// Включить систему координат интерфейса.
@@ -207,7 +226,7 @@ impl Gfx {
         }
         draw_rectangle_lines(r.x, r.y, r.w, r.h, 1.5, if hov { GILT } else { GILT_DIM });
         self.text_c(label, r.x + r.w / 2.0, r.y + r.h / 2.0, size, if enabled { TEXT } else { TEXT_DIM }, true);
-        let hit = hov && is_mouse_button_pressed(MouseButton::Left);
+        let hit = hov && enabled && left_click();
         if hit {
             crate::audio::play(crate::audio::Sfx::Click);
         }

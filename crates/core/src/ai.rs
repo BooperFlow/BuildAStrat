@@ -1,9 +1,10 @@
 //! Компьютерный противник. Действует только через `GameState::apply`,
 //! поэтому подчиняется тем же правилам, что и игрок.
 //!
-//! Экономика: строит здания по приоритетам, прокладывая к ним дорогу, ЛЭП
-//! и водопровод от уже подключённых клеток. Армия: докупает войска, защищает
-//! мэрию от ближайших угроз, остальными идёт на ближайшую вражескую мэрию.
+//! Экономика: строит здания по приоритетам (еда, сырьё, сталь), прокладывая
+//! к ним дорогу, ЛЭП и водопровод; торгует на рынке и отвечает на обмены.
+//! Армия: сначала только оборона. Нападает в ответ на нападение или когда
+//! заметно сильнее соседа — и не раньше `PEACE_TURNS`.
 
 use crate::command::{Command, GameEvent};
 use crate::defs::{BuildingKind, Infra, UnitKind};
@@ -22,8 +23,13 @@ fn exec(st: &mut GameState, p: PlayerId, cmd: Command, ev: &mut Vec<GameEvent>) 
     }
 }
 
+/// До этого хода компьютер не начинает войну первым.
+pub const PEACE_TURNS: u32 = 30;
+
 pub fn take_turn(st: &mut GameState, p: PlayerId) -> Vec<GameEvent> {
     let mut ev = Vec::new();
+    trades(st, p, &mut ev);
+    market(st, p, &mut ev);
     research(st, p, &mut ev);
     military(st, p, &mut ev);
     settle(st, p, &mut ev);
@@ -33,6 +39,80 @@ pub fn take_turn(st: &mut GameState, p: PlayerId) -> Vec<GameEvent> {
 }
 
 const NETS: [Infra; 3] = [Infra::Road, Infra::PowerLine, Infra::WaterPipe];
+
+/// Сила армии: атака × здоровье по всем боевым юнитам.
+fn strength(st: &GameState, p: PlayerId) -> i64 {
+    st.units.values().filter(|u| u.owner == p).map(|u| (u.kind.def().atk.max(0) as i64) * u.hp as i64).sum()
+}
+
+/// `e` нападал на `p` за последние 15 ходов.
+fn wronged_by(st: &GameState, p: PlayerId, e: PlayerId) -> bool {
+    st.hostility.get(&format!("{e}-{p}")).is_some_and(|&t| st.turn.saturating_sub(t) < 15)
+}
+
+/// Готов ли `p` воевать с `e`: в ответ на нападение или с явным перевесом и после мирного периода.
+fn may_attack(st: &GameState, p: PlayerId, e: PlayerId) -> bool {
+    if e == p || st.is_ally(p, e) {
+        return false;
+    }
+    if wronged_by(st, p, e) {
+        return true;
+    }
+    let army = st.units.values().filter(|u| u.owner == p && u.kind.def().atk > 0).count();
+    st.turn >= PEACE_TURNS && army >= 6 && strength(st, p) * 2 >= strength(st, e) * 3
+}
+
+/// Ответить на предложения обмена: согласиться, если выгодно и предлагающий не враг.
+fn trades(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
+    let rep = st.economy(p);
+    let hungry = rep.food_prod < rep.food_need;
+    let offers: Vec<(PlayerId, crate::state::TradeOffer)> = st
+        .trades
+        .iter()
+        .filter_map(|(k, o)| {
+            let (a, b) = k.split_once('-')?;
+            (b.parse::<PlayerId>().ok()? == p).then_some((a.parse().ok()?, *o))
+        })
+        .collect();
+    for (from, o) in offers {
+        let (mut gets, gives) = o.values();
+        // голодный ценит еду вдвое
+        if hungry {
+            gets += o.give.food * crate::defs::Material::Food.price();
+        }
+        let accept = !wronged_by(st, p, from) && gets * 10 >= gives * 11;
+        if !exec(st, p, Command::AnswerTrade { from, accept }, ev) {
+            exec(st, p, Command::AnswerTrade { from, accept: false }, ev);
+        }
+    }
+}
+
+/// Мировой рынок: докупить еду при нехватке и сталь на стройку, продать лишнее сырьё.
+fn market(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
+    use crate::defs::Material as M;
+    let rep = st.economy(p);
+    let pl = &st.players[p as usize];
+    let net = rep.food_prod - rep.food_need;
+    if pl.stock.food + net * 3 < 0 {
+        let want = (-(pl.stock.food + net * 3)).min(60);
+        let afford = pl.money / crate::state::GameState::market_price(M::Food, true);
+        if afford.min(want) > 0 {
+            exec(st, p, Command::Market { material: M::Food, amount: afford.min(want) }, ev);
+        }
+    }
+    let pl = &st.players[p as usize];
+    if pl.stock.steel < 10 && pl.money > 220 {
+        exec(st, p, Command::Market { material: M::Steel, amount: 10 }, ev);
+    }
+    let mills = count(st, p, BuildingKind::SteelMill);
+    for m in [M::Ore, M::Coal] {
+        let have = st.players[p as usize].stock.get(m);
+        let keep = if mills > 0 { 40 } else { 15 };
+        if have > keep + 10 {
+            exec(st, p, Command::Market { material: m, amount: -(have - keep) }, ev);
+        }
+    }
+}
 
 /// Выбрать исследование: сначала экономика и армия, ядерное оружие — не трогаем.
 fn research(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
@@ -60,7 +140,7 @@ fn settle(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
         let home = st.players[p as usize].city_hall;
         let mut best: Option<(i32, Hex, usize)> = None;
         for (&h, _) in st.reachable(*id).iter() {
-            let ok_place = st.map.get(h).is_some_and(|t| t.terrain.buildable() && t.fallout == 0 && t.owner.is_none_or(|o| o == p) && t.slots.iter().all(|s| *s == Slot::Empty))
+            let ok_place = st.map.get(h).is_some_and(|t| t.terrain.buildable() && t.fallout == 0 && t.slots.iter().all(|s| *s == Slot::Empty))
                 && !st.buildings.values().any(|b| b.kind.is_city() && st.map.dist(b.hex, h) < crate::state::CITY_SPACING);
             if let Some(k) = (0..6).find(|&k| st.slot(h, k) == Some(Slot::Empty)) {
                 let score = if ok_place { 0 } else { 100 } + (st.map.dist(h, home) - 5).abs();
@@ -115,7 +195,7 @@ fn path_to(st: &GameState, p: PlayerId, target: Hex) -> Option<Vec<Hex>> {
         }
         for n in h.neighbors() {
             let n = st.map.canon(n);
-            let ok = st.map.get(n).is_some_and(|t| t.owner == Some(p) && t.terrain.buildable());
+            let ok = st.in_reach(p, n) && st.map.get(n).is_some_and(|t| t.terrain.buildable());
             if ok && !prev.contains_key(&n) {
                 prev.insert(n, h);
                 q.push_back(n);
@@ -135,6 +215,15 @@ fn infra_cost(st: &GameState, path: &[Hex]) -> i64 {
 }
 
 fn try_build(st: &mut GameState, p: PlayerId, kind: BuildingKind, budget: i64, ev: &mut Vec<GameEvent>) -> bool {
+    try_build_where(st, p, kind, budget, ev, &|_, _| true)
+}
+
+/// Рудник на залежи нужного вида.
+fn mine_on(st: &GameState, p: PlayerId, dep: crate::defs::Deposit) -> usize {
+    st.buildings.values().filter(|b| b.owner == p && b.kind == BuildingKind::Mine && st.map.get(b.hex).and_then(|t| t.deposit) == Some(dep)).count()
+}
+
+fn try_build_where(st: &mut GameState, p: PlayerId, kind: BuildingKind, budget: i64, ev: &mut Vec<GameEvent>, ok: &dyn Fn(&GameState, Hex) -> bool) -> bool {
     let home = st.players[p as usize].city_hall;
     let cost = kind.def().cost;
     if budget < cost {
@@ -144,7 +233,7 @@ fn try_build(st: &mut GameState, p: PlayerId, kind: BuildingKind, budget: i64, e
     for h in home.range(4) {
         let Some(t) = st.map.get(h) else { continue };
         // кольцо вокруг мэрии — для войск; в каждой клетке оставляем проход
-        if t.owner != Some(p) || st.map.dist(h, home) == 1 || t.slots.iter().filter(|s| **s == Slot::Empty).count() < 3 {
+        if !st.in_reach(p, h) || st.map.dist(h, home) == 1 || t.slots.iter().filter(|s| **s == Slot::Empty).count() < 3 || !ok(st, h) {
             continue;
         }
         if let Some(slot) = (0..6).find(|&k| st.check_build(p, kind, h, k).is_ok()) {
@@ -192,7 +281,17 @@ fn economy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
         let lacks = |r: &str| rep.status.values().any(|s| s.reason == Some(r));
         let houses = count(st, p, BuildingKind::Housing);
         let labs = count(st, p, BuildingKind::ResearchLab);
-        let kind = if lacks("Нет энергии") || power_free < 2 {
+        let food_net = rep.food_prod - rep.food_need;
+        let can_pump = st.players[p as usize].knows(crate::tech::Tech::WaterSupply);
+        let short_workers = lacks("Нет рабочих");
+        let kind = if food_net < 2 {
+            // сначала прокормить людей и армию
+            if count(st, p, BuildingKind::Farm) > count(st, p, BuildingKind::Fishery) + 2 {
+                BuildingKind::Fishery
+            } else {
+                BuildingKind::Farm
+            }
+        } else if lacks("Нет энергии") || power_free < 2 || (count(st, p, BuildingKind::SteelMill) == 0 && mine_on(st, p, crate::defs::Deposit::Iron) > 0 && power_free < 3) {
             if st.players[p as usize].knows(crate::tech::Tech::Photovoltaics) {
                 BuildingKind::SolarPlant
             } else if count(st, p, BuildingKind::HydroPlant) < 3 {
@@ -200,7 +299,11 @@ fn economy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
             } else {
                 BuildingKind::PowerPlant
             }
-        } else if count(st, p, BuildingKind::Mine) < 2 {
+        } else if short_workers && !(can_pump && water_free < 1) {
+            BuildingKind::Housing
+        } else if short_workers {
+            BuildingKind::WaterPump
+        } else if mine_on(st, p, crate::defs::Deposit::Iron) == 0 || mine_on(st, p, crate::defs::Deposit::Coal) == 0 {
             BuildingKind::Mine
         } else if count(st, p, BuildingKind::SteelMill) == 0 && power_free >= 3 {
             BuildingKind::SteelMill
@@ -216,23 +319,46 @@ fn economy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
             BuildingKind::MilitaryBase
         } else if count(st, p, BuildingKind::Office) * 3 < houses && power_free >= 3 {
             BuildingKind::Office
+        } else if can_pump && (water_free < 1 || lacks("Нет воды")) {
+            // жильё без воды бесполезно: сначала насос
+            BuildingKind::WaterPump
         } else {
             BuildingKind::Housing
         };
-        if !try_build(st, p, kind, money - reserve, ev) {
+        let built = if kind == BuildingKind::Mine {
+            // рудник — на той залежи, которой не хватает
+            let need = if mine_on(st, p, crate::defs::Deposit::Iron) == 0 { crate::defs::Deposit::Iron } else { crate::defs::Deposit::Coal };
+            try_build_where(st, p, kind, money - reserve, ev, &|st, h| st.map.get(h).and_then(|t| t.deposit) == Some(need))
+        } else {
+            try_build(st, p, kind, money - reserve, ev)
+        };
+        if !built {
+            // ферма не встала (нет плодородной земли) — рыбный промысел, и наоборот
+            if kind == BuildingKind::Farm && try_build(st, p, BuildingKind::Fishery, money - reserve, ev) {
+                continue;
+            }
+            if kind == BuildingKind::Fishery && try_build(st, p, BuildingKind::Farm, money - reserve, ev) {
+                continue;
+            }
             // ГЭС/насос могли не встать (нет воды рядом) — тогда ТЭС или жильё
             if kind == BuildingKind::HydroPlant && try_build(st, p, BuildingKind::PowerPlant, money - reserve, ev) {
                 continue;
             }
-            if matches!(kind, BuildingKind::WaterPump | BuildingKind::Mine) || !try_build(st, p, BuildingKind::Housing, money - reserve, ev) {
+            if matches!(kind, BuildingKind::WaterPump | BuildingKind::Mine | BuildingKind::Farm | BuildingKind::Fishery) || (can_pump && water_free < 1) || !try_build(st, p, BuildingKind::Housing, money - reserve, ev) {
                 break;
             }
         }
     }
 }
 
+/// Ближайший вражеский боевой юнит рядом с `at` (чужие колонисты и корабли-транспорты не в счёт).
 fn enemy_near(st: &GameState, p: PlayerId, at: Hex, radius: i32) -> Option<Hex> {
-    st.units.values().filter(|u| u.owner != p && !st.is_ally(u.owner, p) && st.map.dist(u.hex, at) <= radius).map(|u| (st.map.dist(u.hex, at), u.hex)).min().map(|x| x.1)
+    st.units
+        .values()
+        .filter(|u| u.owner != p && !st.is_ally(u.owner, p) && u.kind.def().atk > 0 && st.map.dist(u.hex, at) <= radius)
+        .map(|u| (st.map.dist(u.hex, at), u.hex))
+        .min()
+        .map(|x| x.1)
 }
 
 /// Расстояние (в очках хода) от каждой клетки до `goal` по проходимой местности.
@@ -266,8 +392,13 @@ fn military(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
     // закупка
     let mine = st.units.values().filter(|u| u.owner == p).count();
     let threatened = enemy_near(st, p, home, 4).is_some();
-    let rich = (st.players[p as usize].money / 150) as usize;
-    let want = (2 + st.turn as usize / 3 + rich).min(20) + if threatened { 2 } else { 0 };
+    let rich = (st.players[p as usize].money / 300) as usize;
+    let at_war = st.players.iter().any(|e| e.id != p && !e.defeated && wronged_by(st, p, e.id));
+    let rep = st.economy(p);
+    let fed = rep.food_prod - rep.food_need >= 1;
+    // в мирное время армия небольшая: войска едят и требуют денег
+    let base = 2 + st.turn as usize / 6 + rich;
+    let want = if threatened || at_war { (base + 4).min(18) } else if fed { base.min(10) } else { mine };
     let mut have = mine;
     while have < want {
         let has_base = count(st, p, BuildingKind::MilitaryBase) > 0;
@@ -301,6 +432,14 @@ fn military(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
     // действия
     let ids: Vec<u32> = st.units.values().filter(|u| u.owner == p).map(|u| u.id).collect();
     let defenders = 1 + ids.len() / 4;
+    // цель наступления — только противник, с которым готовы воевать
+    let war_target = st
+        .players
+        .iter()
+        .filter(|e| !e.defeated && may_attack(st, p, e.id))
+        .map(|e| (st.map.dist(e.city_hall, home), e.city_hall))
+        .min()
+        .map(|x| x.1);
     let mut fields: BTreeMap<Hex, BTreeMap<Hex, i32>> = BTreeMap::new();
     for (n, id) in ids.into_iter().enumerate() {
         if !st.units.contains_key(&id) || st.winner.is_some() {
@@ -323,15 +462,15 @@ fn military(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
         let hurt = u.hp * 10 < u.kind.def().hp * 4;
         let goal = if let (true, Some(s)) = (hurt, supply) {
             s
-        } else if let Some(t) = enemy_near(st, p, home, 5) {
+        } else if let Some(t) = enemy_near(st, p, home, 5).filter(|h| st.units.values().any(|e| e.hex == *h && may_attack(st, p, e.owner))) {
             t
         } else if n < defenders {
             home
+        } else if let Some(t) = war_target {
+            t
         } else {
-            match st.players.iter().filter(|e| e.id != p && !e.defeated && !st.is_ally(e.id, p)).map(|e| (st.map.dist(e.city_hall, u.hex), e.city_hall)).min() {
-                Some((_, h)) => h,
-                None => continue,
-            }
+            // мирное время: держаться у своих городов
+            home
         };
         let field = fields.entry(goal).or_insert_with(|| dist_field(st, goal));
         let fd = |h: &Hex| field.get(h).copied().unwrap_or(10_000 + st.map.dist(*h, goal));
@@ -348,7 +487,7 @@ fn military(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
         }
         let mut moved = false;
         if let Some((d, _, h, k)) = best {
-            if d < here && !(goal == home && st.map.dist(u.hex, home) <= 1) {
+            if d < here && !(goal == home && st.map.dist(u.hex, home) <= 2) {
                 moved = exec(st, p, Command::MoveUnit { unit: id, hex: h, slot: k as u8 }, ev);
             }
         }
@@ -366,6 +505,16 @@ fn attack_best(st: &mut GameState, p: PlayerId, id: u32, buildings: bool, ev: &m
     for h in u.hex.range(u.kind.def().range) {
         for k in 0..6 {
             if st.check_attack(p, id, h, k, false).is_err() {
+                continue;
+            }
+            // бить только тех, с кем воюем, или незваных гостей у своих городов
+            let owner = match st.slot(h, k) {
+                Some(Slot::Unit(t)) => st.units[&t].owner,
+                Some(Slot::Building(b)) => st.buildings[&b].owner,
+                _ => continue,
+            };
+            let intruder = matches!(st.slot(h, k), Some(Slot::Unit(t)) if st.units[&t].kind.def().atk > 0) && st.in_reach(p, h);
+            if !may_attack(st, p, owner) && !intruder {
                 continue;
             }
             let score = match st.slot(h, k) {

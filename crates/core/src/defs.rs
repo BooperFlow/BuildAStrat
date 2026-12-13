@@ -90,10 +90,12 @@ pub enum Material {
     Uranium,
     Steel,
     Equipment,
+    /// Продовольствие: едят жители и войска.
+    Food,
 }
 
 impl Material {
-    pub const ALL: [Material; 5] = [Material::Ore, Material::Coal, Material::Uranium, Material::Steel, Material::Equipment];
+    pub const ALL: [Material; 6] = [Material::Food, Material::Ore, Material::Coal, Material::Uranium, Material::Steel, Material::Equipment];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -102,6 +104,19 @@ impl Material {
             Material::Uranium => "Уран",
             Material::Steel => "Сталь",
             Material::Equipment => "Снаряжение",
+            Material::Food => "Продовольствие",
+        }
+    }
+
+    /// Базовая цена на мировом рынке (за единицу).
+    pub fn price(self) -> i64 {
+        match self {
+            Material::Food => 3,
+            Material::Ore => 4,
+            Material::Coal => 4,
+            Material::Uranium => 25,
+            Material::Steel => 9,
+            Material::Equipment => 12,
         }
     }
 }
@@ -115,6 +130,7 @@ pub struct Stock {
     pub uranium: i64,
     pub steel: i64,
     pub equipment: i64,
+    pub food: i64,
 }
 
 impl Stock {
@@ -125,6 +141,7 @@ impl Stock {
             Material::Uranium => self.uranium,
             Material::Steel => self.steel,
             Material::Equipment => self.equipment,
+            Material::Food => self.food,
         }
     }
 
@@ -135,6 +152,7 @@ impl Stock {
             Material::Uranium => &mut self.uranium,
             Material::Steel => &mut self.steel,
             Material::Equipment => &mut self.equipment,
+            Material::Food => &mut self.food,
         };
         *f = (*f + v).max(0);
     }
@@ -220,6 +238,10 @@ pub enum BuildingKind {
     MilitaryFactory,
     Shipyard,
     Port,
+    /// Ферма: продовольствие на плодородной земле.
+    Farm,
+    /// Рыбный промысел на побережье.
+    Fishery,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,6 +253,8 @@ pub enum Requirement {
     OnDeposit,
     /// На побережье: рядом море или океан.
     Coastal,
+    /// Плодородная земля: равнина или клетка с рекой.
+    Fertile,
 }
 
 #[derive(Debug)]
@@ -299,7 +323,7 @@ const BASE: BuildingDef = BuildingDef {
 
 const CITY_HALL: BuildingDef = BuildingDef {
     name: "Мэрия",
-    desc: "Центр управления. Занимает всю клетку, даёт территорию, доход и немного энергии. Потеря мэрии — поражение.",
+    desc: "Центр управления: доход, немного энергии, продовольствия и стали (кустарное производство — хватит на первый завод). Строить можно в 3 клетках от мэрии. Потеря мэрии — поражение.",
     hp: 60,
     defense: 6,
     power_out: 4,
@@ -310,11 +334,12 @@ const CITY_HALL: BuildingDef = BuildingDef {
     housing: 6,
     steel: 0,
     workers: 2,
+    io: &[(Material::Food, 6), (Material::Steel, 2)],
     ..BASE
 };
 const TOWN: BuildingDef = BuildingDef {
     name: "Город",
-    desc: "Дочерний город: своя территория, доход и немного энергии. Дороги можно вести к нему, как к мэрии. Потеря города — не поражение.",
+    desc: "Дочерний город: доход, немного энергии, еды и стали; строить можно в 2 клетках от него. Дороги можно вести к нему, как к мэрии. Потеря города — не поражение.",
     hp: 35,
     defense: 4,
     power_out: 2,
@@ -325,11 +350,12 @@ const TOWN: BuildingDef = BuildingDef {
     housing: 4,
     steel: 0,
     workers: 1,
+    io: &[(Material::Food, 3), (Material::Steel, 1)],
     ..BASE
 };
 const SUPPLY_DEPOT: BuildingDef = BuildingDef {
     name: "Опорный пункт",
-    desc: "Юниты рядом с ним (и с военной базой) восстанавливают здоровье — только если к пункту подведена дорога. Можно ставить и на ничейной земле у своей дороги.",
+    desc: "Юниты в этой же клетке восстанавливают здоровье — только если к пункту подведена дорога. Можно ставить где угодно на своей дороге, даже далеко от городов.",
     cost: 45,
     hp: 15,
     defense: 3,
@@ -410,6 +436,32 @@ const SHIPYARD: BuildingDef = BuildingDef {
     priority: 4,
     steel: 25,
     tech: Some(Tech::Shipbuilding),
+    ..BASE
+};
+const FARM: BuildingDef = BuildingDef {
+    name: "Ферма",
+    desc: "Продовольствие для жителей и войск (+6 за ход). Только на плодородной земле: равнина или река.",
+    cost: 35,
+    hp: 10,
+    workers: 2,
+    req: Requirement::Fertile,
+    priority: 1,
+    steel: 2,
+    tech: None,
+    io: &[(Material::Food, 6)],
+    ..BASE
+};
+const FISHERY: BuildingDef = BuildingDef {
+    name: "Рыбный промысел",
+    desc: "Продовольствие с моря (+4 за ход). Только на побережье.",
+    cost: 40,
+    hp: 10,
+    workers: 1,
+    req: Requirement::Coastal,
+    priority: 1,
+    steel: 3,
+    tech: None,
+    io: &[(Material::Food, 4)],
     ..BASE
 };
 const PORT: BuildingDef = BuildingDef {
@@ -540,7 +592,7 @@ const REFINERY: BuildingDef = BuildingDef {
 };
 const MILITARY_BASE: BuildingDef = BuildingDef {
     name: "Военная база",
-    desc: "Позволяет покупать технику рядом с собой. Нужна энергия.",
+    desc: "Позволяет покупать технику рядом с собой; юниты в её клетке восстанавливают здоровье. Нужна энергия.",
     cost: 80,
     hp: 20,
     defense: 4,
@@ -554,8 +606,10 @@ const MILITARY_BASE: BuildingDef = BuildingDef {
 
 impl BuildingKind {
     /// Что продаётся в магазине.
-    pub const SHOP: [BuildingKind; 18] = [
+    pub const SHOP: [BuildingKind; 20] = [
         BuildingKind::Housing,
+        BuildingKind::Farm,
+        BuildingKind::Fishery,
         BuildingKind::ResearchLab,
         BuildingKind::SupplyDepot,
         BuildingKind::HydroPlant,
@@ -597,6 +651,8 @@ impl BuildingKind {
             BuildingKind::MilitaryFactory => &MILITARY_FACTORY,
             BuildingKind::Shipyard => &SHIPYARD,
             BuildingKind::Port => &PORT,
+            BuildingKind::Farm => &FARM,
+            BuildingKind::Fishery => &FISHERY,
         }
     }
 

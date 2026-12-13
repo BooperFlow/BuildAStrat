@@ -113,6 +113,11 @@ fn make_fixtures() {
         st.run_ai();
     }
     st.players[0].ai = false;
+    // предложение обмена в сохранении (с 0.10)
+    let mut offer = buildastrat_core::TradeOffer::default();
+    offer.give.food = 10;
+    offer.get_money = 25;
+    st.trades.insert("1-0".into(), offer);
     let path = dir().join(format!("v{SAVE_FORMAT}_game-{ver}_midgame.json"));
     if !path.exists() {
         std::fs::write(&path, SaveFile::new(st.clone(), ver, 0, format!("Эталон {ver}"), false).to_json()).unwrap();

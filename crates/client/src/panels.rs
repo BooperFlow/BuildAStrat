@@ -15,7 +15,7 @@ fn depth(t: Tech) -> usize {
 }
 
 /// Что открывает технология (для подписи в узле).
-fn unlocks(t: Tech) -> (Vec<BuildingKind>, Vec<UnitKind>, Vec<Infra>) {
+pub fn unlocks(t: Tech) -> (Vec<BuildingKind>, Vec<UnitKind>, Vec<Infra>) {
     let b = BuildingKind::SHOP.iter().copied().filter(|k| k.def().tech == Some(t)).collect();
     let u = UnitKind::SHOP.iter().copied().filter(|k| k.def().tech == Some(t)).collect();
     let i = Infra::ALL.iter().copied().filter(|k| k.tech() == t).collect();
@@ -164,7 +164,7 @@ impl App {
                     tip.push(("Нажмите, чтобы исследовать".into(), SCIENCE));
                 }
                 fr.tooltip = tip;
-                if avail && is_mouse_button_pressed(MouseButton::Left) {
+                if avail && left_click() {
                     crate::audio::play(crate::audio::Sfx::Click);
                     fr.actions.push(Action::Cmd(Command::SetResearch { tech: t }));
                 }
@@ -174,6 +174,10 @@ impl App {
 
     pub fn draw_diplomacy(&self, st: &GameState, fr: &mut Frame) {
         let Some(v) = self.backend.viewer() else { return };
+        if let Some(p) = self.trade_with {
+            self.draw_trade(st, v, p, fr);
+            return;
+        }
         let others: Vec<u8> = (0..st.players.len() as u8).filter(|p| *p != v).collect();
         // узкий экран: кнопки — второй строкой под именем
         let nr = narrow();
@@ -219,12 +223,17 @@ impl App {
                 self.gfx.text(status, rr.x + 210.0, rr.y + 34.0, 13, col, true);
             }
             if !pl.defeated {
-                let (b1, b2) = if nr {
-                    let bw = (rr.w - 36.0) / 2.0;
-                    (Rect::new(rr.x + 12.0, rr.y + 54.0, bw, 34.0), Rect::new(rr.x + 24.0 + bw, rr.y + 54.0, bw, 34.0))
+                let (b1, b2, b0) = if nr {
+                    let bw = (rr.w - 48.0) / 3.0;
+                    (Rect::new(rr.x + 24.0 + bw, rr.y + 54.0, bw, 34.0), Rect::new(rr.x + 36.0 + bw * 2.0, rr.y + 54.0, bw, 34.0), Rect::new(rr.x + 12.0, rr.y + 54.0, bw, 34.0))
                 } else {
-                    (Rect::new(rr.x + rr.w - 300.0, rr.y + 12.0, 140.0, 32.0), Rect::new(rr.x + rr.w - 150.0, rr.y + 12.0, 140.0, 32.0))
+                    (Rect::new(rr.x + rr.w - 300.0, rr.y + 12.0, 140.0, 32.0), Rect::new(rr.x + rr.w - 150.0, rr.y + 12.0, 140.0, 32.0), Rect::new(rr.x + rr.w - 420.0, rr.y + 12.0, 110.0, 32.0))
                 };
+                // обмен: входящее предложение подсвечено
+                let incoming_trade = st.trades.contains_key(&format!("{p}-{v}"));
+                if self.gfx.button(b0, if incoming_trade { "Обмен ●" } else { "Обмен" }, true) {
+                    fr.actions.push(Action::Trade(Some(p)));
+                }
                 if ally {
                     if self.gfx.button(b2, "Разорвать", true) {
                         fr.actions.push(Action::Cmd(Command::BreakAlliance { with: p }));
@@ -271,6 +280,109 @@ impl App {
         }
         if self.gfx.button(Rect::new(r.x + r.w - 240.0, r.y + r.h - 54.0, 200.0, 36.0), "Запуск", true) {
             fr.actions.push(Action::FriendlyFire(true));
+        }
+    }
+}
+
+impl App {
+    /// Окно обмена с игроком `p`: входящее предложение и черновик своего.
+    fn draw_trade(&self, st: &GameState, v: u8, p: u8, fr: &mut Frame) {
+        use buildastrat_core::defs::Material;
+        let nr = narrow();
+        let w = if nr { uw() - 16.0 } else { 720.0 };
+        let h = if nr { (uh() - 16.0).min(760.0) } else { 600.0 };
+        draw_rectangle(-500.0, -500.0, uw() + 1000.0, uh() + 1000.0, Color::new(0.0, 0.02, 0.05, 0.75));
+        let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
+        fr.rects.push(r);
+        panel(r);
+        let pl = &st.players[p as usize];
+        self.gfx.text(&format!("ОБМЕН: {}", pl.name), r.x + 24.0, r.y + 38.0, 20, GILT, true);
+        let me = &st.players[v as usize];
+        let describe = |o: &buildastrat_core::TradeOffer, give: bool| -> String {
+            let (s, m) = if give { (&o.give, o.give_money) } else { (&o.get, o.get_money) };
+            let mut parts: Vec<String> = Vec::new();
+            if m > 0 {
+                parts.push(format!("{m} денег"));
+            }
+            for mt in Material::ALL {
+                if s.get(mt) > 0 {
+                    parts.push(format!("{} {}", s.get(mt), mt.name().to_lowercase()));
+                }
+            }
+            if parts.is_empty() { "ничего".into() } else { parts.join(", ") }
+        };
+        let mut y = r.y + 58.0;
+        // входящее предложение
+        if let Some(o) = st.trades.get(&format!("{p}-{v}")) {
+            draw_rectangle(r.x + 16.0, y, r.w - 32.0, 96.0, Color::new(0.10, 0.18, 0.14, 1.0));
+            self.gfx.text(&format!("{} предлагает:", pl.name), r.x + 28.0, y + 20.0, 14, GOOD, true);
+            let mut ly = y + 38.0;
+            for l in self.gfx.wrap(&format!("отдаёт {} — хочет {}", describe(o, true), describe(o, false)), 13, r.w - 56.0).into_iter().take(2) {
+                self.gfx.text(&l, r.x + 28.0, ly, 13, TEXT, false);
+                ly += 17.0;
+            }
+            let bw = 150.0_f32.min((r.w - 72.0) / 2.0);
+            if self.gfx.button(Rect::new(r.x + 28.0, y + 60.0, bw, 30.0), "Принять", true) {
+                fr.actions.push(Action::Cmd(Command::AnswerTrade { from: p, accept: true }));
+            }
+            if self.gfx.button(Rect::new(r.x + 36.0 + bw, y + 60.0, bw, 30.0), "Отклонить", true) {
+                fr.actions.push(Action::Cmd(Command::AnswerTrade { from: p, accept: false }));
+            }
+            y += 106.0;
+        }
+        // своё предложение, ждущее ответа
+        if let Some(o) = st.trades.get(&format!("{v}-{p}")) {
+            let t = format!("Ваше предложение ждёт ответа: {} за {}", describe(o, true), describe(o, false));
+            let mut ly = y + 14.0;
+            for l in self.gfx.wrap(&t, 13, r.w - 170.0).into_iter().take(2) {
+                self.gfx.text(&l, r.x + 24.0, ly, 13, GILT, false);
+                ly += 17.0;
+            }
+            if self.gfx.button(Rect::new(r.x + r.w - 136.0, y, 112.0, 30.0), "Отозвать", true) {
+                fr.actions.push(Action::Cmd(Command::CancelTrade { to: p }));
+            }
+            y += 44.0;
+        }
+        // черновик: две колонки (на узком экране — друг под другом)
+        let d = &self.trade_draft;
+        let goods: Vec<(Option<Material>, &str)> = std::iter::once((None, "Деньги")).chain(Material::ALL.iter().filter(|m| **m != Material::Uranium).map(|m| (Some(*m), if *m == Material::Food { "Еда" } else { m.name() }))).collect();
+        let row_h = 30.0;
+        let col_w = if nr { r.w - 32.0 } else { (r.w - 48.0) / 2.0 };
+        for (side, get) in [(0, false), (1, true)] {
+            let (cx, cy) = if nr { (r.x + 16.0, y + side as f32 * (goods.len() as f32 * row_h + 30.0)) } else { (r.x + 16.0 + side as f32 * (col_w + 16.0), y) };
+            self.gfx.text(if get { "Вы получаете" } else { "Вы отдаёте" }, cx + 4.0, cy + 18.0, 15, GILT, true);
+            for (i, (g, name)) in goods.iter().enumerate() {
+                let ry = cy + 26.0 + i as f32 * row_h;
+                let (stock, money) = if get { (&d.get, d.get_money) } else { (&d.give, d.give_money) };
+                let val = g.map_or(money, |m| stock.get(m));
+                let have = g.map_or(me.money, |m| me.stock.get(m));
+                self.gfx.text(name, cx + 4.0, ry + 20.0, 13, TEXT, false);
+                if !get {
+                    self.gfx.text(&format!("из {have}"), cx + 112.0, ry + 20.0, 11, TEXT_DIM, false);
+                }
+                let step = if g.is_none() { 10 } else { 1 };
+                let bx = cx + col_w - 4.0;
+                let bs = [(-10 * step, "−−"), (-step, "−"), (step, "+"), (10 * step, "++")];
+                let vw = 46.0;
+                let vx = bx - 4.0 * 34.0 - vw;
+                self.gfx.text_c(&val.to_string(), vx + vw / 2.0 - 4.0, ry + 14.0, 14, if val > 0 { GILT } else { TEXT_DIM }, true);
+                for (k, (dlt, l)) in bs.iter().enumerate() {
+                    let br = Rect::new(vx + vw + k as f32 * 34.0 - 4.0, ry + 2.0, 32.0, row_h - 4.0);
+                    let ok = !(*dlt > 0 && !get && val + dlt > have) && !(*dlt < 0 && val == 0);
+                    if self.gfx.button(br, l, ok) {
+                        fr.actions.push(Action::TradeEdit(get, *g, *dlt));
+                    }
+                }
+            }
+        }
+        let by = r.y + r.h - 52.0;
+        let bw = if nr { (r.w - 64.0) / 2.0 } else { 200.0 };
+        if self.gfx.button(Rect::new(r.x + 24.0, by, bw, 36.0), "Назад", true) {
+            fr.actions.push(Action::Trade(None));
+        }
+        if self.gfx.button(Rect::new(r.x + r.w - 24.0 - bw, by, bw, 36.0), "Предложить", !d.is_empty()) {
+            fr.actions.push(Action::Cmd(Command::OfferTrade { to: p, offer: *d }));
+            fr.actions.push(Action::Trade(None));
         }
     }
 }

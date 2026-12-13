@@ -96,6 +96,7 @@ impl Shell {
     }
 
     fn frame(&mut self) {
+        new_frame_input();
         touch::update();
         update_safe_area();
         let blocked = self.settings_ui.is_some();
@@ -400,7 +401,7 @@ fn debug_screen(shell: &mut Shell) {
             }
             shell.screen = Screen::Game(Box::new(app));
         }
-        Ok("tech") | Ok("diplo") | Ok("orders") => {
+        Ok("tech") | Ok("diplo") | Ok("orders") | Ok("trade") | Ok("market") | Ok("techdone") => {
             let which = std::env::var("BUILDASTRAT_SCREEN").unwrap_or_default();
             let cfg = buildastrat_core::GameConfig {
                 players: vec![
@@ -418,6 +419,10 @@ fn debug_screen(shell: &mut Shell) {
                 me.science = 30;
                 state.alliances.insert((0, 1));
                 state.proposals.insert((2, 0));
+                let mut o = buildastrat_core::TradeOffer::default();
+                o.give.food = 20;
+                o.get.steel = 5;
+                state.trades.insert("2-0".into(), o);
             }
             if which == "orders" {
                 // запланировать постройку и движение
@@ -429,7 +434,19 @@ fn debug_screen(shell: &mut Shell) {
             b.refresh_view();
             let mut app = App::new(b, shell.gfx.clone(), shell.settings.clone(), None);
             app.show_tech = which == "tech";
-            app.show_diplo = which == "diplo";
+            app.show_diplo = which == "diplo" || which == "trade";
+            if which == "trade" {
+                app.trade_with = Some(2);
+                app.trade_draft.give.ore = 10;
+                app.trade_draft.get_money = 40;
+            }
+            if which == "market" {
+                app.shop_tab = 6;
+                app.shop_open = true;
+            }
+            if which == "techdone" {
+                app.tech_done = Some((buildastrat_core::tech::Tech::WaterSupply, 0.0));
+            }
             shell.screen = Screen::Game(Box::new(app));
         }
         Ok("rts") => {

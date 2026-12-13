@@ -20,4 +20,4 @@ pub use defs::{BuildingKind, Infra, Terrain, UnitKind};
 pub use economy::EconomyReport;
 pub use hex::Hex;
 pub use map::{Map, MapGen, Slot, Tile, WorldType};
-pub use state::{AttackPreview, GameMode, Target, Building, GameConfig, GameState, MapSize, Player, PlayerSetup, Unit, NEED_CONFIRM};
+pub use state::{AttackPreview, GameMode, Target, Building, GameConfig, GameState, MapSize, Player, PlayerSetup, TradeOffer, Unit, NEED_CONFIRM};

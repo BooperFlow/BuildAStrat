@@ -1,9 +1,9 @@
 //! Команды игрока и игровые события. Это единственный способ изменить состояние,
 //! поэтому для мультиплеера достаточно пересылать `Command` и применять их на сервере.
 
-use crate::defs::{BuildingKind, Infra, UnitKind};
+use crate::defs::{BuildingKind, Infra, Material, UnitKind};
 use crate::hex::Hex;
-use crate::state::GameState;
+use crate::state::{GameState, TradeOffer};
 use crate::tech::Tech;
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +54,14 @@ pub enum Command {
     MoveTo { unit: u32, x: f32, y: f32 },
     /// Реальное время: атаковать юнит (догнать и бить).
     AttackUnit { unit: u32, target: u32, force: bool },
+    /// Мировой рынок: купить (amount > 0) или продать (amount < 0) материал.
+    Market { material: Material, amount: i64 },
+    /// Предложить игроку обмен (заменяет прежнее предложение ему).
+    OfferTrade { to: u8, offer: TradeOffer },
+    /// Ответить на предложение обмена от игрока `from`.
+    AnswerTrade { from: u8, accept: bool },
+    /// Отозвать своё предложение игроку `to`.
+    CancelTrade { to: u8 },
 }
 
 impl Command {
@@ -75,6 +83,9 @@ impl Command {
             Command::BuyNuke => "сборка ракеты".into(),
             Command::LaunchNuke { .. } => "ядерный удар".into(),
             Command::UndoOrder => "отмена приказа".into(),
+            Command::Market { amount, material } if *amount > 0 => format!("покупка: {}", material.name()),
+            Command::Market { material, .. } => format!("продажа: {}", material.name()),
+            Command::OfferTrade { .. } | Command::AnswerTrade { .. } | Command::CancelTrade { .. } => "торговля".into(),
             Command::ClaimTile { .. } => "присоединение клетки".into(),
             Command::ReleaseTile { .. } => "отказ от клетки".into(),
             Command::Capture { .. } => "захват клетки".into(),
@@ -123,6 +134,11 @@ pub enum GameEvent {
     /// Приказ не выполнен: конфликт с более ранним приказом другого игрока.
     OrderCancelled { player: u8, what: String, reason: String },
     TileCaptured { by: u8, from: u8, hex: Hex, buildings: usize },
+    /// Голод: продовольствия не хватило на `deficit` порций.
+    Famine { player: u8, deficit: i64, died: i64 },
+    TradeOffered { from: u8, to: u8 },
+    TradeDone { from: u8, to: u8 },
+    TradeDeclined { from: u8, to: u8 },
 }
 
 impl GameEvent {
@@ -162,6 +178,10 @@ impl GameEvent {
             GameEvent::NukeBuilt { player } => format!("{} собрал ядерную ракету", name(player)),
             GameEvent::NukeLaunched { player, .. } => format!("☢ {} нанёс ядерный удар!", name(player)),
             GameEvent::OrderCancelled { what, reason, .. } => format!("Приказ отменён ({what}): {reason}"),
+            GameEvent::Famine { player, deficit, died } => format!("Голод у {}: не хватило {deficit} еды — жителей меньше на {died}, войска слабеют", name(player)),
+            GameEvent::TradeOffered { from, to } => format!("{} предлагает обмен игроку {}", name(from), name(to)),
+            GameEvent::TradeDone { from, to } => format!("Обмен состоялся: {} и {}", name(from), name(to)),
+            GameEvent::TradeDeclined { from, to } => format!("{} отклонил обмен с {}", name(to), name(from)),
             GameEvent::TileCaptured { by, from, buildings, .. } => {
                 if *buildings > 0 {
                     format!("{} захватил клетку у {} вместе с постройками ({})", name(by), name(from), buildings)

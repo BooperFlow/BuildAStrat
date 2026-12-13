@@ -28,19 +28,18 @@ jobs:
         run: cargo build --release --target x86_64-pc-windows-gnu -p buildastrat -p buildastrat-server
       - name: Сборка артефактов
         run: |
-          mkdir -p dist
+          # staging: всё для установщика; в релиз идут только файлы для игроков и автообновления
+          mkdir -p dist release
           cp target/release/buildastrat dist/buildastrat-linux-x86_64
-          cp target/release/buildastrat-server dist/buildastrat-server-linux-x86_64
-          strip dist/buildastrat-linux-x86_64 dist/buildastrat-server-linux-x86_64
+          strip dist/buildastrat-linux-x86_64
           cp target/x86_64-pc-windows-gnu/release/buildastrat.exe dist/buildastrat-windows-x86_64.exe
           cp target/x86_64-pc-windows-gnu/release/buildastrat-server.exe dist/buildastrat-server-windows-x86_64.exe
           x86_64-w64-mingw32-strip dist/*.exe
-          cp install.sh install.ps1 dist/
           V=$(grep -m1 '^version' crates/client/Cargo.toml | cut -d'"' -f2)
           (cd installer && makensis -V2 -DVERSION="$V" -DSRC=../dist windows.nsi)
-          cp assets/icon/icon_256.png dist/buildastrat.png
-          (cd dist && sha256sum * > SHA256SUMS)
+          cp dist/BuildAStrat-Setup-x86_64.exe dist/buildastrat-windows-x86_64.exe dist/buildastrat-linux-x86_64 release/
+          ls -la release
       - name: Публикация релиза
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "BuildAStrat $GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" release/* --title "BuildAStrat $GITHUB_REF_NAME" --generate-notes

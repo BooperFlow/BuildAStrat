@@ -42,6 +42,9 @@ pub struct EconomyReport {
     pub pop_growth: i64,
     /// Изменение запасов материалов за ход.
     pub materials: BTreeMap<crate::defs::Material, i64>,
+    /// Продовольствие: выпуск и потребление (жители + войска) за ход.
+    pub food_prod: i64,
+    pub food_need: i64,
 }
 
 impl EconomyReport {
@@ -164,6 +167,7 @@ impl GameState {
                         crate::defs::Material::Uranium => "Нет урана",
                         crate::defs::Material::Steel => "Нет стали",
                         crate::defs::Material::Equipment => "Нет снаряжения",
+                        crate::defs::Material::Food => "Нет еды",
                     })
                 } else {
                     None
@@ -233,6 +237,16 @@ impl GameState {
         } else {
             0
         };
+        // продовольствие: каждые PEOPLE_PER_FOOD жителей и каждый юнит съедают 1 за ход
+        let units = self.units.values().filter(|u| u.owner == player).count() as i64;
+        rep.food_prod = rep.materials.get(&crate::defs::Material::Food).copied().unwrap_or(0);
+        rep.food_need = (pop + crate::state::PEOPLE_PER_FOOD - 1) / crate::state::PEOPLE_PER_FOOD + units;
+        *rep.materials.entry(crate::defs::Material::Food).or_default() -= rep.food_need;
+        // рост только при сытости: еды не хватает и запасы малы — роста нет
+        let net = rep.food_prod - rep.food_need;
+        if net < 0 && self.players[player as usize].stock.food + net < 10 {
+            rep.pop_growth = rep.pop_growth.min(0);
+        }
         if self.players[player as usize].knows(crate::tech::Tech::Electronics) {
             rep.science = rep.science * 3 / 2;
         }

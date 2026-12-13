@@ -59,6 +59,11 @@ pub fn building_io(d: &BuildingDef) -> Vec<(Res, i64)> {
     push(Res::Money, d.money);
     push(Res::Science, d.science);
     push(Res::Population, d.housing);
+    for (m, x) in d.io {
+        if *m == buildastrat_core::defs::Material::Food {
+            push(Res::Food, *x);
+        }
+    }
     v
 }
 
@@ -72,6 +77,7 @@ fn res_name(r: Res) -> &'static str {
         Res::Population => "жители",
         Res::Science => "наука",
         Res::Steel => "сталь",
+        Res::Food => "еда",
     }
 }
 
@@ -112,6 +118,7 @@ impl App {
         self.draw_end_turn(st, fr);
         self.draw_selection(st, fr);
         self.draw_notes();
+        self.draw_tech_done(st, fr);
         // на телефоне нет наведения: подсказка клетки — только пока палец на экране
         let pointer = !cfg!(target_os = "android") || !touches().is_empty();
         if fr.tooltip.is_empty() && pointer {
@@ -190,12 +197,12 @@ impl App {
         let Some(v) = self.backend.viewer() else { return };
         let p = &st.players[v as usize];
         let e = self.econ.as_ref().map(|e| &e.2);
-        let mut x = 14.0;
+        let mut x = if uw() < 640.0 { 8.0 } else { 14.0 };
         let y = 25.0;
         let mut item = |res: Res, main: String, extra: String, extra_col: Color, tip: &str| {
             let start = x;
             res_icon(res, vec2(x + 9.0, 19.0), 9.0);
-            x += 24.0;
+            x += if uw() < 640.0 { 21.0 } else { 24.0 };
             self.gfx.text(&main, x, y, 17, TEXT, true);
             x += self.gfx.text_w(&main, 17, true) + 5.0;
             // узкий экран: без изменений за ход (они в подсказке по нажатию)
@@ -207,7 +214,7 @@ impl App {
                 self.gfx.text(&extra, x, y, 14, extra_col, false);
                 x += self.gfx.text_w(&extra, 14, false);
             }
-            x += 22.0;
+            x += if narrow { 10.0 } else { 22.0 };
             if Rect::new(start, 0.0, x - start, 38.0).contains(mouse()) {
                 fr.tooltip = tip.lines().map(|l| (l.to_string(), TEXT)).collect();
             }
@@ -218,6 +225,16 @@ impl App {
             item(Res::Money, p.money.to_string(), format!("({})", signed(md)), col(md), &format!("Деньги\nДоход за ход: +{}\nСодержание войск: −{}", e.income, e.upkeep));
             let fd = e.fuel_delta();
             item(Res::Fuel, p.fuel.to_string(), format!("({})", signed(fd)), col(fd), &format!("Топливо на складе\nНПЗ: +{}, ТЭС: −{}\nТехника тратит 1 за переход", e.fuel_prod, e.fuel_used));
+            let fd = e.food_prod - e.food_need;
+            let food = p.stock.food;
+            let starving = food + fd < 0;
+            let ftip = format!(
+                "Продовольствие на складе\nФермы, промысел, города: +{}\nЕдят жители и войска: −{}{}",
+                e.food_prod,
+                e.food_need,
+                if starving { "\nГОЛОД в конце хода: жители уйдут, войска ослабнут!" } else if fd < 0 { "\nЗапасы тают — постройте ферму или купите еду на рынке" } else { "" }
+            );
+            item(Res::Food, food.to_string(), format!("({})", signed(fd)), if starving { BAD } else { col(fd) }, &ftip);
             item(Res::Power, format!("{}/{}", e.power_used, e.power_prod), String::new(), TEXT, "Энергия: потребление / выработка\nРаспределяется по ЛЭП");
             if !compact() {
                 item(Res::Water, format!("{}/{}", e.water_used, e.water_prod), String::new(), TEXT, "Вода: потребление / подача\nРаспределяется по водопроводу");
@@ -257,11 +274,19 @@ impl App {
         // справа: ход и текущий игрок
         let cur = p;
         let help = Rect::new(sw - 40.0, 6.0 + ry, 30.0, 26.0);
-        if self.gfx.button(help, "?", true) {
+        // на телефоне нет Esc: вместо справки — меню (пауза, сохранение, справка)
+        if compact() {
+            if self.gfx.button(help, "", true) {
+                fr.actions.push(Action::Pause(true));
+            }
+            for k in 0..3 {
+                draw_rectangle(help.x + 8.0, help.y + 7.0 + k as f32 * 5.5, help.w - 16.0, 2.5, TEXT);
+            }
+        } else if self.gfx.button(help, "?", true) {
             fr.actions.push(Action::Help);
         }
         // дипломатия (значок, если есть предложения нам)
-        let incoming = st.proposals.iter().any(|(_, to)| *to == v);
+        let incoming = st.proposals.iter().any(|(_, to)| *to == v) || st.trades.keys().any(|k| k.ends_with(&format!("-{v}")));
         let dr = Rect::new(sw - 172.0, 6.0 + ry, 124.0, 26.0);
         if self.gfx.button(dr, "Дипломатия", true) {
             fr.actions.push(Action::Diplomacy(true));
@@ -290,7 +315,7 @@ impl App {
         self.gfx.text(&label, rr.x + 30.0, rr.y + 19.0, 13, if p.research.is_none() { SCIENCE } else { TEXT }, true);
         if hov {
             fr.tooltip = vec![("Исследования".into(), SCIENCE), (format!("Наука: +{sci} в ход (НИИ, города)"), TEXT), ("Нажмите, чтобы открыть дерево технологий".into(), TEXT_DIM)];
-            if is_mouse_button_pressed(MouseButton::Left) {
+            if left_click() {
                 fr.actions.push(Action::Tech(true));
             }
         }
@@ -324,16 +349,16 @@ impl App {
             U(UnitKind),
             NukeBuy,
             NukeStrike,
-            Claim,
-            Release,
             /// Подзаголовок группы.
             Head(&'static str),
+            /// Мировой рынок: строка материала.
+            Market(buildastrat_core::defs::Material),
         }
         use BuildingKind as B;
         let me = &st.players[v as usize];
         let bs = |ks: &[BuildingKind]| ks.iter().map(|k| Item::B(*k)).collect::<Vec<_>>();
         let items: Vec<Item> = match self.shop_tab {
-            0 => bs(&[B::Housing, B::Office, B::ResearchLab]),
+            0 => bs(&[B::Housing, B::Farm, B::Fishery, B::Office, B::ResearchLab]),
             1 => bs(&[B::HydroPlant, B::SolarPlant, B::PowerPlant, B::NuclearPlant]),
             2 => bs(&[B::Mine, B::SteelMill, B::MilitaryFactory, B::OilWell, B::Refinery, B::WaterPump]),
             3 => bs(&[B::MilitaryBase, B::SupplyDepot, B::Shipyard, B::Port, B::MissileSilo]),
@@ -349,13 +374,15 @@ impl App {
                 }
                 v
             }
-            _ => {
+            5 => {
                 let mut v = vec![Item::Head("Коммуникации")];
                 v.extend(Infra::ALL.iter().map(|k| Item::I(*k)));
                 v.push(Item::Dozer);
-                v.push(Item::Head("Границы"));
-                v.push(Item::Claim);
-                v.push(Item::Release);
+                v
+            }
+            _ => {
+                let mut v = vec![Item::Head("Мировой рынок · сделки по 10")];
+                v.extend(buildastrat_core::defs::Material::ALL.iter().map(|m| Item::Market(*m)));
                 v
             }
         };
@@ -387,15 +414,15 @@ impl App {
             self.gfx.text("не ваш ход", r.x + w - 14.0 - self.gfx.text_w("не ваш ход", 13, false), r.y + 25.0, 13, TEXT_DIM, false);
         }
         // здания — по группам, плюс войска и сети; два ряда вкладок
-        let tabs = ["Город", "Энергия", "Сырьё", "Военное", "Войска", "Сети"];
-        let tw = (w - 28.0) / 3.0;
+        let tabs = ["Город", "Энергия", "Сырьё", "Военное", "Войска", "Сети", "Рынок"];
+        let tw = (w - 28.0) / 4.0;
         for (i, t) in tabs.iter().enumerate() {
-            let tr = Rect::new(r.x + 14.0 + (i % 3) as f32 * tw, r.y + 38.0 + (i / 3) as f32 * 32.0, tw - 4.0, 28.0);
+            let tr = Rect::new(r.x + 14.0 + (i % 4) as f32 * tw, r.y + 38.0 + (i / 4) as f32 * 32.0, tw - 4.0, 28.0);
             let act = i == self.shop_tab;
             let hov = tr.contains(mouse());
             draw_rectangle(tr.x, tr.y, tr.w, tr.h, if act { Color::new(0.20, 0.30, 0.42, 1.0) } else if hov { PANEL_HI } else { Color::new(0.07, 0.13, 0.2, 1.0) });
             draw_rectangle_lines(tr.x, tr.y, tr.w, tr.h, 1.5, if act { GILT } else { GILT_DIM });
-            self.gfx.text_c(t, tr.x + tr.w / 2.0, tr.y + tr.h / 2.0, 14, if act { GILT } else { TEXT }, true);
+            self.gfx.text_c(t, tr.x + tr.w / 2.0, tr.y + tr.h / 2.0, 13, if act { GILT } else { TEXT }, true);
             if clicked(tr) {
                 fr.actions.push(Action::Tab(i));
             }
@@ -410,19 +437,37 @@ impl App {
             }
             let rr = Rect::new(r.x + 10.0, y, w - 20.0, row_h - 4.0);
             y += row_h;
+            if let Item::Market(m) = it {
+                // строка рынка: склад и две кнопки
+                let m = *m;
+                draw_rectangle(rr.x, rr.y, rr.w, rr.h, Color::new(0.07, 0.12, 0.19, 1.0));
+                let buy = GameState::market_price(m, true) * 10;
+                let sell = GameState::market_price(m, false) * 10;
+                let name = if m == buildastrat_core::defs::Material::Food { "Еда" } else { m.name() };
+                self.gfx.text(&format!("{name} · {}", me.stock.get(m)), rr.x + 10.0, rr.y + rr.h / 2.0 - 2.0, 14, TEXT, true);
+                self.gfx.text(&format!("10 шт: купить {buy}, продать {sell}"), rr.x + 10.0, rr.y + rr.h / 2.0 + 12.0, 11, TEXT_DIM, false);
+                let bw = 50.0;
+                let b1 = Rect::new(rr.x + rr.w - bw * 2.0 - 6.0, rr.y + 3.0, bw, rr.h - 6.0);
+                let b2 = Rect::new(rr.x + rr.w - bw - 2.0, rr.y + 3.0, bw, rr.h - 6.0);
+                let can_buy = my_turn && st.check_market(v, m, 10).is_ok();
+                let can_sell = my_turn && st.check_market(v, m, -10).is_ok();
+                if self.gfx.button(b1, "+10", can_buy) {
+                    fr.actions.push(Action::Cmd(Command::Market { material: m, amount: 10 }));
+                }
+                if self.gfx.button(b2, "−10", can_sell) {
+                    fr.actions.push(Action::Cmd(Command::Market { material: m, amount: -10 }));
+                }
+                if rr.contains(mouse()) {
+                    fr.tooltip = vec![
+                        (format!("{} на мировом рынке", m.name()), GILT),
+                        (format!("Купить 10 — {buy} денег, продать 10 — {sell} денег"), TEXT),
+                        ("Рынок покупает дешевле, чем продаёт. Сделка выполняется вместе с ходом.".into(), TEXT_DIM),
+                    ];
+                }
+                continue;
+            }
             let (tool, name, cost, tip): (Tool, &str, i64, Vec<(String, Color)>) = match it {
-                Item::Head(_) => unreachable!(),
-                Item::Claim => (
-                    Tool::Claim,
-                    "Присоединить клетку",
-                    0,
-                    vec![
-                        ("Присоединить ничейную клетку".into(), GILT),
-                        ("Только рядом со своей территорией. Цена растёт с удалённостью от городов.".into(), TEXT),
-                        ("Чужую землю — только захватом: юнит стоит в клетке с прошлого хода → «Захватить».".into(), TEXT_DIM),
-                    ],
-                ),
-                Item::Release => (Tool::Release, "Отказаться от клетки", 0, vec![("Отказаться от своей клетки".into(), GILT), ("Только без ваших построек; клетка станет ничейной.".into(), TEXT)]),
+                Item::Head(_) | Item::Market(_) => unreachable!(),
                 Item::B(k) => {
                     let d = k.def();
                     let mut tip = vec![(d.name.to_string(), GILT)];
@@ -435,6 +480,7 @@ impl App {
                         Requirement::OnOil => tip.push(("Требует: месторождение нефти".into(), FUEL)),
                         Requirement::OnDeposit => tip.push(("Требует: залежь (железо, уголь, уран)".into(), TEXT)),
                         Requirement::Coastal => tip.push(("Требует: побережье моря".into(), WATER)),
+                        Requirement::Fertile => tip.push(("Требует: равнина или река".into(), GOOD)),
                         Requirement::None => {}
                     }
                     if d.workers > 0 {
@@ -496,6 +542,7 @@ impl App {
             let ic = vec2(rr.x + 20.0, rr.y + rr.h / 2.0);
             draw_rectangle(ic.x - 16.0, ic.y - 16.0, 32.0, 32.0, Color::from_rgba(225, 220, 204, 255));
             match it {
+                Item::Market(_) => {}
                 Item::B(k) => building_icon(*k, ic, 13.0),
                 Item::I(k) => {
                     let lane = [ic - vec2(14.0, 0.0), ic + vec2(14.0, 0.0)];
@@ -523,11 +570,6 @@ impl App {
                     unit_icon(*k, ic, 10.0, WHITE);
                 }
                 Item::NukeBuy | Item::NukeStrike => trefoil(ic, 13.0, Color::new(0.95, 0.85, 0.1, 1.0), Color::new(0.1, 0.1, 0.1, 1.0)),
-                Item::Claim | Item::Release => {
-                    draw_poly(ic.x, ic.y, 6, 12.0, 30.0, if matches!(it, Item::Claim) { rgb(me.color) } else { TEXT_DIM });
-                    draw_poly_lines(ic.x, ic.y, 6, 12.0, 30.0, 2.0, GILT);
-                    self.gfx.text_c(if matches!(it, Item::Claim) { "+" } else { "−" }, ic.x, ic.y, 16, WHITE, true);
-                }
                 Item::Head(_) => {}
             }
             let compact = row_h < 40.0;
@@ -558,7 +600,6 @@ impl App {
                 }
                 Item::NukeBuy => self.gfx.text(&format!("на складе: {}", me.nukes), rr.x + 44.0, sy, 11, TEXT_DIM, false),
                 Item::NukeStrike => self.gfx.text("выбрать цель на карте", rr.x + 44.0, sy, 11, TEXT_DIM, false),
-                Item::Claim => self.gfx.text("зажмите ЛКМ и ведите по краю", rr.x + 44.0, sy, 11, TEXT_DIM, false),
                 _ => self.gfx.text("клетка", rr.x + 44.0, sy, 11, TEXT_DIM, false),
             }
             if cost > 0 {
@@ -569,7 +610,7 @@ impl App {
             }
             if hov {
                 fr.tooltip = tip;
-                if is_mouse_button_pressed(MouseButton::Left) {
+                if left_click() {
                     if matches!(it, Item::NukeBuy) {
                         fr.actions.push(Action::Cmd(Command::BuyNuke));
                     } else {
@@ -641,8 +682,9 @@ impl App {
             let c = to_mm(hex_center(st.map.hex_at(i)));
             let fs = self.fog_state(st, i);
             let mut col = terrain_color(t.terrain);
-            if let Some(o) = t.owner {
-                col = mix(col, rgb(st.players[o as usize].color), 0.55);
+            // клетки с постройками — цветом владельца
+            if let Some(o) = t.slots.iter().find_map(|sl| if let Slot::Building(b) = sl { st.buildings.get(b).map(|b| b.owner) } else { None }) {
+                col = mix(col, rgb(st.players[o as usize].color), 0.6);
             }
             if fs == 0 {
                 col = Color::new(0.09, 0.11, 0.14, 1.0);
@@ -817,7 +859,7 @@ impl App {
         let k = rad / 46.0;
         draw_rectangle(c.x - 20.0 * k, c.y - 7.0 * k, 20.0 * k, 14.0 * k, ac);
         draw_triangle(c + vec2(0.0, -18.0) * k, c + vec2(0.0, 18.0) * k, c + vec2(22.0, 0.0) * k, ac);
-        if my && hov && is_mouse_button_pressed(MouseButton::Left) {
+        if my && hov && left_click() {
             fr.actions.push(Action::EndTurn);
         }
     }
@@ -901,24 +943,6 @@ impl App {
                     } else if st.check_sabotage(u.owner, id).is_ok() && self.gfx.button(br, "Уничтожить сети", true) {
                         fr.actions.push(Action::Cmd(Command::Sabotage { unit: id }));
                     }
-                    // захват чужой клетки
-                    let cr = Rect::new(br.x, br.y + 32.0, br.w, 28.0);
-                    let on_foreign = st.map.get(u.hex).and_then(|t| t.owner).is_some_and(|o| o != u.owner);
-                    if on_foreign && !d.naval {
-                        match st.check_capture(u.owner, id) {
-                            Ok(_) => {
-                                if self.gfx.button(cr, "Захватить", true) {
-                                    fr.actions.push(Action::Cmd(Command::Capture { unit: id }));
-                                }
-                            }
-                            Err(e) => {
-                                self.gfx.button(cr, "Захватить", false);
-                                if cr.contains(mouse()) {
-                                    fr.tooltip = vec![("Захват пока невозможен".into(), BAD), (e, TEXT)];
-                                }
-                            }
-                        }
-                    }
                     // груз транспорта: высадка
                     for (n, c) in u.cargo.iter().enumerate() {
                         let Some(cu) = st.units.get(c) else { continue };
@@ -983,8 +1007,11 @@ impl App {
                     res_icon(Res::Crude, pc, 12.0);
                 }
                 self.gfx.text(t.terrain.name(), tx, r.y + 30.0, 20, GILT, true);
-                let owner = t.owner.map(|o| st.players[o as usize].name.clone()).unwrap_or_else(|| "Ничья земля".into());
-                self.gfx.text(&owner, tx, r.y + 50.0, 13, t.owner.map(|o| rgb(st.players[o as usize].color)).unwrap_or(TEXT_DIM), false);
+                let (note, col) = match viewer {
+                    Some(v) if st.in_reach(v, h) => ("Можно строить: рядом ваш город", GOOD),
+                    _ => ("Далеко от ваших городов", TEXT_DIM),
+                };
+                self.gfx.text(note, tx, r.y + 50.0, 13, col, false);
                 let mut y = r.y + 72.0;
                 let mut info = Vec::new();
                 if t.oil {
@@ -1017,6 +1044,41 @@ impl App {
     }
 
     // ---------- уведомления, подсказки ----------
+
+    /// Крупное уведомление: исследование завершено (8 секунд, по нажатию — дерево).
+    fn draw_tech_done(&self, st: &GameState, fr: &mut Frame) {
+        let Some((tech, at)) = self.tech_done else { return };
+        let age = self.time - at;
+        if age > 8.0 || self.show_tech {
+            return;
+        }
+        let a = (1.0 - ((age - 7.0).max(0.0))).clamp(0.0, 1.0);
+        let d = tech.def();
+        let (bs, us, is) = crate::panels::unlocks(tech);
+        let mut names: Vec<&str> = bs.iter().map(|b| b.def().name).collect();
+        names.extend(us.iter().map(|u| u.def().name));
+        names.extend(is.iter().map(|i| i.name()));
+        let opens = if names.is_empty() { d.desc.to_string() } else { format!("Открывает: {}", names.join(", ")) };
+        let w = 460.0_f32.min(uw() - 16.0);
+        let lines = self.gfx.wrap(&opens, 13, w - 40.0);
+        let h = 86.0 + lines.len().min(3) as f32 * 17.0;
+        let r = Rect::new((uw() - w) / 2.0, top_h() + if compact() { 60.0 } else { 54.0 }, w, h);
+        fr.rects.push(r);
+        draw_rectangle(r.x, r.y, r.w, r.h, alpha(PANEL, 0.97 * a));
+        draw_rectangle_lines(r.x, r.y, r.w, r.h, 2.0, alpha(SCIENCE, a));
+        self.gfx.text("ИССЛЕДОВАНИЕ ЗАВЕРШЕНО", r.x + 20.0, r.y + 24.0, 13, alpha(SCIENCE, a), true);
+        self.gfx.text(d.name, r.x + 20.0, r.y + 48.0, 19, alpha(GILT, a), true);
+        let mut y = r.y + 68.0;
+        for l in lines.iter().take(3) {
+            self.gfx.text(l, r.x + 20.0, y, 13, alpha(TEXT, a), false);
+            y += 17.0;
+        }
+        let next = self.backend.viewer().and_then(|v| st.players[v as usize].research).is_none();
+        let br = Rect::new(r.x + r.w - 150.0, r.y + 12.0, 136.0, 30.0);
+        if self.gfx.button(br, if next { "Выбрать новое" } else { "Дерево" }, true) {
+            fr.actions.push(Action::Tech(true));
+        }
+    }
 
     fn draw_notes(&self) {
         let x = uw() - 370.0;
@@ -1171,12 +1233,16 @@ impl App {
             ("Цепочка: нефтевышка → нефтепровод → НПЗ (+вода, +энергия) → топливо", TEXT),
             ("→ ТЭС даёт много энергии; топливо нужно и технике.", TEXT),
             ("Доход начисляется в конце вашего хода.", TEXT),
-            ("Туман войны: видно свою территорию и всё рядом с вашими войсками.", TEXT),
+            ("Границ нет: строить можно в 3 клетках от мэрии и в 2 от города.", TEXT),
+            ("Еда: жители (1 на 2 человек) и войска (1 на юнит) едят каждый ход;", TEXT),
+            ("фермы и рыбный промысел кормят. Голод — жители уходят, войска слабеют.", TEXT),
+            ("Рынок (вкладка магазина) и обмен с игроками (дипломатия) — для торговли.", TEXT),
+            ("Туман войны: видно всё рядом с вашими городами, зданиями и войсками.", TEXT),
             ("", TEXT),
             ("Ход: все люди одновременно отдают приказы; после «Готово» всех они", TEXT),
             ("выполняются по очереди (конфликтующий более поздний — отменяется), потом ходят боты.", TEXT),
             ("Население: дома дают жителей; жители платят налоги, работают и идут в армию.", TEXT),
-            ("Юниты лечатся только у опорного пункта или базы с подведённой дорогой.", TEXT),
+            ("Юниты лечатся только в клетке опорного пункта (с дорогой) или базы; лечение тратит снаряжение.", TEXT),
             ("Колонисты основывают новые города; сети можно тянуть и по чужой земле.", TEXT),
             ("Цель: разрушить мэрию противника.", GOOD),
         ]

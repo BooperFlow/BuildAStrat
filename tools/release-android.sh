@@ -4,6 +4,7 @@
 #
 #   tools/release-android.sh            — собрать и подписать в ~/.cache/buildastrat-dist/
 #   tools/release-android.sh v0.9.2     — ещё и дождаться релиза на GitHub и приложить APK
+#                                          (в релизе только Setup.exe, exe для Windows, Linux-бинарник и APK)
 #
 # Нужно: Android SDK (~/Android/Sdk) с NDK, cargo-quad-apk 0.1.4, JDK 8 в ~/.cache/jdk8,
 # ключ ~/.config/buildastrat-release/{release.keystore,keystore.pass} (алиас buildastrat).
@@ -46,10 +47,5 @@ echo "Подписан: $APK ($V, versionCode $C)"
 [ -n "$TAG" ] || exit 0
 echo "Жду релиз $TAG на GitHub…"
 until gh release view "$TAG" >/dev/null 2>&1; do sleep 20; done
-TMP=$(mktemp -d)
-gh release download "$TAG" -p SHA256SUMS -D "$TMP"
-cp "$APK" "$TMP/"
-(cd "$TMP" && grep -v ' buildastrat-android.apk$' SHA256SUMS > S && sha256sum buildastrat-android.apk >> S && mv S SHA256SUMS)
-gh release upload "$TAG" "$TMP/buildastrat-android.apk" "$TMP/SHA256SUMS" --clobber
-rm -rf "$TMP"
+gh release upload "$TAG" "$APK" --clobber
 echo "APK приложен к релизу $TAG"

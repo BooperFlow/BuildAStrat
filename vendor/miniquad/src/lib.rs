@@ -1,3 +1,4 @@
+#![allow(dead_code, static_mut_refs)]
 #![doc = include_str!("../README.md")]
 #![allow(
     clippy::collapsible_if,

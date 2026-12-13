@@ -19,9 +19,6 @@ pub enum Tool {
     Unit(UnitKind),
     /// Выбор цели ядерного удара.
     Nuke,
-    /// Присоединение клеток (рисуется протягиванием).
-    Claim,
-    Release,
     /// Высадка юнита с транспорта: куда.
     Disembark(u32),
 }
@@ -68,6 +65,10 @@ pub enum Action {
     /// Ответ на предупреждение об атаке своих.
     FriendlyFire(bool),
     Request(Request),
+    /// Открыть/закрыть окно обмена с игроком.
+    Trade(Option<u8>),
+    /// Изменить черновик обмена: (получаем?, товар: None — деньги, изменение).
+    TradeEdit(bool, Option<buildastrat_core::defs::Material>, i64),
     /// Компактная раскладка: шторка магазина и миникарта.
     ToggleShop,
     ToggleMap,
@@ -129,6 +130,11 @@ pub struct App {
     pub floaters: Vec<Floater>,
     pub show_tech: bool,
     pub show_diplo: bool,
+    /// Окно обмена с игроком и черновик предложения.
+    pub trade_with: Option<u8>,
+    /// Только что завершённое исследование и когда (для крупного уведомления).
+    pub tech_done: Option<(buildastrat_core::tech::Tech, f32)>,
+    pub trade_draft: buildastrat_core::TradeOffer,
     /// Вспышки ядерных взрывов: (центр, время).
     pub blasts: Vec<(Vec2, f32)>,
     autosave_pending: bool,
@@ -174,6 +180,9 @@ impl App {
             floaters: Vec::new(),
             show_tech: false,
             show_diplo: false,
+            trade_with: None,
+            tech_done: None,
+            trade_draft: Default::default(),
             blasts: Vec::new(),
             autosave_pending: false,
             ui_rects: Vec::new(),
@@ -295,10 +304,18 @@ impl App {
                 GameEvent::AllianceFormed { .. } | GameEvent::AllianceBroken { .. } => Some(Sfx::Notify),
                 GameEvent::InfraDestroyed { .. } => Some(Sfx::Shot),
                 GameEvent::OrderCancelled { player, .. } if Some(*player) == viewer => Some(Sfx::Error),
+                GameEvent::Famine { player, .. } if Some(*player) == viewer => Some(Sfx::Error),
+                GameEvent::TradeOffered { to, .. } if Some(*to) == viewer => Some(Sfx::Notify),
+                GameEvent::TradeDone { .. } => Some(Sfx::Build),
                 _ => None,
             };
             if let Some(x) = sfx {
                 play(x);
+            }
+            if let GameEvent::TechLearned { player, tech } = e {
+                if Some(*player) == viewer {
+                    self.tech_done = Some((*tech, self.time));
+                }
             }
         }
         let msgs: Vec<(String, Color)> = ev
@@ -310,6 +327,8 @@ impl App {
                 GameEvent::TechLearned { player, .. } => Some(*player) == viewer,
                 GameEvent::PlayerReady { player } => Some(*player) != viewer && !st.players[*player as usize].ai,
                 GameEvent::OrderCancelled { player, .. } => Some(*player) == viewer,
+                GameEvent::Famine { player, .. } => Some(*player) == viewer,
+                GameEvent::TradeOffered { from, to } | GameEvent::TradeDone { from, to } | GameEvent::TradeDeclined { from, to } => Some(*from) == viewer || Some(*to) == viewer,
                 // в тумане не рассказываем о чужих стычках вдали
                 GameEvent::Attack { attacker, hex, .. } => Some(*attacker) == viewer || !st.fog || viewer.is_some_and(|v| st.map.index(*hex).is_some_and(|i| st.visible_set(v)[i])),
                 _ => true,
@@ -320,7 +339,8 @@ impl App {
                     GameEvent::Attack { attacker, .. } if Some(*attacker) != viewer => BAD,
                     GameEvent::PlayerDefeated { .. } | GameEvent::Victory { .. } | GameEvent::PlayerLeft { .. } | GameEvent::NukeLaunched { .. } => GILT,
                     GameEvent::TechLearned { .. } => SCIENCE,
-                    GameEvent::OrderCancelled { .. } => BAD,
+                    GameEvent::OrderCancelled { .. } | GameEvent::Famine { .. } => BAD,
+                    GameEvent::TradeOffered { .. } | GameEvent::TradeDone { .. } => ALLY,
                     GameEvent::AllianceFormed { .. } => ALLY,
                     GameEvent::AllianceProposed { to, .. } if Some(*to) == viewer => ALLY,
                     _ => TEXT,
@@ -613,17 +633,6 @@ impl App {
                         }
                     }
                 }
-                Tool::Claim | Tool::Release => {
-                    if is_mouse_button_down(MouseButton::Left) && self.painted != Some(hex) {
-                        self.painted = Some(hex);
-                        let res = if tool == Tool::Claim { st.check_claim(v, hex).map(|_| ()) } else { st.check_release(v, hex) };
-                        match res {
-                            Ok(()) => out.push(if tool == Tool::Claim { Command::ClaimTile { hex } } else { Command::ReleaseTile { hex } }),
-                            Err(e) if is_mouse_button_pressed(MouseButton::Left) => notes.push(e),
-                            Err(_) => {}
-                        }
-                    }
-                }
                 Tool::Disembark(unit) if is_mouse_button_pressed(MouseButton::Left) => match st.check_disembark(v, unit, hex, slot) {
                     Ok(()) => {
                         out.push(Command::Disembark { unit, hex, slot: s8 });
@@ -634,7 +643,7 @@ impl App {
                 Tool::Bulldozer => {
                     if is_mouse_button_down(MouseButton::Left) && self.painted != Some(hex) {
                         self.painted = Some(hex);
-                        if st.map.get(hex).is_some_and(|t| t.infra != 0 && t.owner == Some(v)) {
+                        if st.map.get(hex).is_some_and(|t| t.infra != 0 && t.infra_by() == Some(v)) {
                             out.push(Command::ClearInfra { hex });
                         }
                     }
@@ -811,7 +820,25 @@ impl App {
             Action::Save => self.save_game(None, false),
             Action::Tech(v) => self.show_tech = v,
             Action::Speed(v) => self.backend.set_speed(v),
-            Action::Diplomacy(v) => self.show_diplo = v,
+            Action::Diplomacy(v) => {
+                self.show_diplo = v;
+                self.trade_with = None;
+            }
+            Action::Trade(p) => {
+                self.trade_with = p;
+                self.trade_draft = Default::default();
+            }
+            Action::TradeEdit(get, good, d) => {
+                let o = &mut self.trade_draft;
+                let (stock, money) = if get { (&mut o.get, &mut o.get_money) } else { (&mut o.give, &mut o.give_money) };
+                match good {
+                    None => *money = (*money + d).max(0),
+                    Some(m) => {
+                        let v = (stock.get(m) + d).max(0);
+                        stock.add(m, v - stock.get(m));
+                    }
+                }
+            }
             Action::FriendlyFire(yes) => {
                 if let Some(cmd) = self.friendly_confirm.take() {
                     if yes {

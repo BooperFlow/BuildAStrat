@@ -119,18 +119,19 @@ impl App {
                 line(c + corner(k) * s, c + corner(k + 1) * s, 1.0, grid);
             }
         }
-        // 4. Территории: тонировка и границы цвета игрока (как в Civ VI).
-        for &(i, h, c) in &known {
-            let Some(o) = st.map.tiles[i].owner else { continue };
-            let col = rgb(st.players[o as usize].color);
-            let ally = viewer.is_some_and(|v| st.is_ally(v, o));
-            fill_hex(c, s, alpha(col, 0.10));
-            for k in 0..6 {
-                let other = st.map.get(h.neighbor(k)).and_then(|t| t.owner);
-                if other != Some(o) {
-                    let (a, b) = (c + corner(k) * s * 0.93, c + corner(k + 1) * s * 0.93);
-                    line(a, b, (4.0 * z).max(2.0), col);
-                    line(c + corner(k) * s * 0.86, c + corner(k + 1) * s * 0.86, (2.0 * z).max(1.0), if ally { alpha(ALLY, 0.8) } else { alpha(col, 0.35) });
+        // 4. Границ нет. При выбранной постройке — зона строительства у своих городов.
+        let building_tool = matches!(self.tool, Some(Tool::Build(_) | Tool::Infra(_) | Tool::Unit(_)));
+        if let (true, Some(v)) = (building_tool, viewer) {
+            let col = rgb(st.players[v as usize].color);
+            for &(_, h, c) in &known {
+                if !st.in_reach(v, h) {
+                    continue;
+                }
+                fill_hex(c, s, alpha(col, 0.08));
+                for k in 0..6 {
+                    if !st.in_reach(v, st.map.canon(h.neighbor(k))) {
+                        line(c + corner(k) * s * 0.95, c + corner(k + 1) * s * 0.95, (3.0 * z).max(1.5), alpha(col, 0.75));
+                    }
                 }
             }
         }
@@ -345,14 +346,6 @@ impl App {
                         fill_hex(self.hex_screen(x), s, col);
                     }
                     trefoil(c, s * 0.3, Color::new(0.95, 0.85, 0.1, 0.95), Color::new(0.1, 0.1, 0.1, 0.95));
-                }
-                Some(Tool::Claim) => {
-                    let ok = st.check_claim(v, h).is_ok();
-                    fill_hex(c, s, if ok { alpha(rgb(st.players[v as usize].color), 0.4) } else { Color::new(1.0, 0.2, 0.2, 0.2) });
-                }
-                Some(Tool::Release) => {
-                    let ok = st.check_release(v, h).is_ok();
-                    fill_hex(c, s, if ok { Color::new(1.0, 0.6, 0.1, 0.3) } else { Color::new(1.0, 0.2, 0.2, 0.2) });
                 }
                 Some(Tool::Disembark(u)) => {
                     let ok = st.check_disembark(v, u, h, k).is_ok();

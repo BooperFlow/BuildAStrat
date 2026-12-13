@@ -9,7 +9,7 @@ BIN="$HOME/.local/bin"
 ICONS="$HOME/.local/share/icons/hicolor/256x256/apps"
 APPS="$HOME/.local/share/applications"
 mkdir -p "$APP/saves" "$BIN" "$ICONS" "$APPS"
-for f in buildastrat buildastrat-server; do
+for f in buildastrat; do
   curl -fL --progress-bar -o "$APP/$f.tmp" "$URL/$f-linux-x86_64"
   chmod +x "$APP/$f.tmp"
   mv "$APP/$f.tmp" "$APP/$f"
@@ -17,7 +17,7 @@ for f in buildastrat buildastrat-server; do
   rm -f "$BIN/$f"
   ln -s "$APP/$f" "$BIN/$f"
 done
-curl -fsSL -o "$ICONS/buildastrat.png" "$URL/buildastrat.png" || true
+curl -fsSL -o "$ICONS/buildastrat.png" "https://raw.githubusercontent.com/$REPO/main/assets/icon/icon_256.png" || true
 cat > "$APPS/buildastrat.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
