@@ -294,6 +294,9 @@ impl GameState {
             UnitKind::ReconPlane | UnitKind::Fighter => {
                 // разведка: область радиусом 2 видна до следующего хода
                 self.recon.push((p, hex, self.turn + 1));
+                if self.players[p as usize].knows(Tech::Geology) {
+                    self.survey_area(p, hex, 2);
+                }
                 ev.push(GameEvent::ReconFlight { player: p, hex });
             }
             UnitKind::Bomber => {

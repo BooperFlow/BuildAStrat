@@ -243,6 +243,12 @@ impl GameState {
             ev.extend(self.move_convoys(1.0));
         }
         ev.extend(self.finish_projects());
+        self.land_round();
+        for p in 0..self.players.len() as PlayerId {
+            if !self.players[p as usize].defeated {
+                self.climate_attrition(p);
+            }
+        }
         ev.extend(self.naval_round());
         ev.extend(self.round_update());
         if self.is_over() {
@@ -480,7 +486,9 @@ impl GameState {
         self.sync_city_pops(p);
         let id = self.alloc_id();
         // колонисты и есть первые жители города
-        self.buildings.insert(id, Building { id, kind: BuildingKind::Town, owner: p, hex, slot: 0, hp: BuildingKind::Town.def().hp, pop: settlers, loyalty: 100, store: crate::defs::Stock::default() });
+        let name = crate::terrain::city_name(self.seed, id);
+        self.buildings.insert(id, Building { id, kind: BuildingKind::Town, owner: p, hex, slot: 0, hp: BuildingKind::Town.def().hp, pop: settlers, loyalty: 100, store: crate::defs::Stock::default(), name });
+        self.survey_area(p, hex, TOWN_RADIUS);
         self.players[p as usize].population += settlers;
         let t = self.map.get_mut(hex).unwrap();
         t.slots = [Slot::Building(id); 6];
@@ -781,6 +789,7 @@ impl GameState {
                 t.infra_owner = None;
             }
             t.fallout = FALLOUT_TURNS;
+            t.scar = 20;
         }
         // удар по городу уносит половину его жителей
         for (o, id) in city_hit {

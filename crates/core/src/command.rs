@@ -114,6 +114,10 @@ pub enum Command {
     SetNeutral { on: bool },
     /// «Горячая линия»: личное сообщение.
     Message { to: u8, text: String },
+    /// Геологоразведка отрядом в его клетке и вокруг.
+    Survey { unit: u32 },
+    /// Осушить болото.
+    Drain { hex: Hex },
 }
 
 impl Command {
@@ -170,6 +174,8 @@ impl Command {
             Command::Guarantee { .. } => "гарантия независимости".into(),
             Command::SetNeutral { .. } => "нейтралитет".into(),
             Command::Message { .. } => "сообщение".into(),
+            Command::Survey { .. } => "геологоразведка".into(),
+            Command::Drain { .. } => "осушение".into(),
             Command::Upgrade { to, .. } => format!("перестройка в «{}»", to.def().name),
         }
     }
@@ -270,6 +276,7 @@ pub enum GameEvent {
     Neutrality { player: u8, on: bool },
     Coup { player: u8 },
     HotLine { from: u8, to: u8, text: String },
+    Surveyed { player: u8, hex: Hex },
 }
 
 impl GameEvent {
@@ -379,6 +386,7 @@ impl GameEvent {
             GameEvent::Neutrality { player, on: true } => format!("{} объявил нейтралитет", name(player)),
             GameEvent::Neutrality { player, on: false } => format!("{} отказался от нейтралитета", name(player)),
             GameEvent::Coup { player } => format!("Военный переворот у {}!", name(player)),
+            GameEvent::Surveyed { player, .. } => format!("{}: геологи обследовали недра", name(player)),
             GameEvent::HotLine { from, text, .. } => format!("Горячая линия от {}: {text}", name(from)),
             GameEvent::TileCaptured { by, from, buildings, .. } => {
                 if *buildings > 0 {

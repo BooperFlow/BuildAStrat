@@ -21,6 +21,7 @@ pub mod rules;
 pub mod save;
 pub mod state;
 pub mod tech;
+pub mod terrain;
 pub mod war;
 
 pub use command::{Command, GameEvent};

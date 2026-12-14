@@ -235,6 +235,9 @@ impl GameState {
             if c.hex.range(2).any(|h| self.map.get(self.map.canon(h)).is_some_and(|t| t.fallout > 0)) {
                 why.push(("радиация", -5));
             }
+            if c.hex.range(TOWN_RADIUS).any(|h| self.map.get(self.map.canon(h)).is_some_and(|t| t.scar > 0)) {
+                why.push(("руины и воронки", -2));
+            }
             if !food_ok {
                 why.push(("нехватка еды", -3));
             }

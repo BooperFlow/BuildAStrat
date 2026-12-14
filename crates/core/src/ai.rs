@@ -38,8 +38,101 @@ pub fn take_turn(st: &mut GameState, p: PlayerId) -> Vec<GameEvent> {
     settle(st, p, &mut ev);
     economy(st, p, &mut ev);
     logistics(st, p, &mut ev);
+    air(st, p, &mut ev);
+    upkeep_army(st, p, &mut ev);
     exec(st, p, Command::EndTurn, &mut ev);
     ev
+}
+
+/// Авиация: аэродром, истребители, разведка и удары в войну; ПВО против чужих самолётов.
+fn air(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
+    use crate::tech::Tech;
+    let me = &st.players[p as usize];
+    if !me.knows(Tech::Aviation) {
+        return;
+    }
+    let at_war = !st.enemies_of(p).is_empty();
+    let enemy_air = st.players.iter().any(|o| o.id != p && !o.defeated && o.knows(Tech::Aviation) && !st.is_ally(o.id, p));
+    let seat = st.players[p as usize].city_hall;
+    let money = st.players[p as usize].money;
+    if enemy_air && count(st, p, BuildingKind::AirDefense) < 1 + st.turn as usize / 40 && money > 200 {
+        try_build_where(st, p, BuildingKind::AirDefense, money - 80, ev, &|st, h| st.map.dist(h, seat) <= 2);
+    }
+    if !(at_war || st.turn > 45) {
+        return;
+    }
+    if count(st, p, BuildingKind::Airfield) == 0 {
+        if st.players[p as usize].money > 300 {
+            try_build(st, p, BuildingKind::Airfield, st.players[p as usize].money - 100, ev);
+        }
+        return;
+    }
+    let field = st.buildings.values().find(|b| b.owner == p && b.kind == BuildingKind::Airfield).map(|b| (b.id, b.hex));
+    let Some((fid, fhex)) = field else { return };
+    let planes: Vec<UnitKind> = st.planes_at(fid).iter().map(|id| st.units[id].kind).collect();
+    let has = |k: UnitKind| planes.iter().filter(|x| **x == k).count();
+    let want = [(UnitKind::Fighter, 2), (UnitKind::ReconPlane, 1), (UnitKind::Bomber, 1), (UnitKind::GroundAttack, 1)];
+    for (k, n) in want {
+        if has(k) < n && st.players[p as usize].money > st.unit_cost(p, k) + 150 && st.check_buy_unit(p, k, fhex, 0).is_ok() {
+            exec(st, p, Command::BuyUnit { kind: k, hex: fhex, slot: 0 }, ev);
+            break;
+        }
+    }
+    if !at_war {
+        return;
+    }
+    // вылеты: разведка к врагу, удары по видимому
+    let view = perceived(st, p);
+    let planes: Vec<u32> = st.units.values().filter(|u| u.owner == p && u.kind.def().air && !u.attacked).map(|u| u.id).collect();
+    for id in planes {
+        let Some(u) = st.units.get(&id).cloned() else { continue };
+        let Some(base) = st.base_hex(&u) else { continue };
+        let r = st.air_radius(&u);
+        let target: Option<(Hex, u8)> = match u.kind {
+            UnitKind::ReconPlane => st.enemies_of(p).iter().map(|e| st.players[*e as usize].city_hall).filter(|h| st.map.dist(*h, base) <= r).min_by_key(|h| st.map.dist(*h, base)).map(|h| (h, 0)),
+            UnitKind::Bomber => view
+                .buildings
+                .values()
+                .filter(|b| st.at_war(p, b.owner) && st.map.dist(b.hex, base) <= r && !b.kind.is_city())
+                .min_by_key(|b| (!matches!(b.kind, BuildingKind::MilitaryFactory | BuildingKind::SteelMill | BuildingKind::Refinery | BuildingKind::MissileSilo), st.map.dist(b.hex, base), b.id))
+                .map(|b| (b.hex, b.slot)),
+            UnitKind::GroundAttack => view.units.values().filter(|t| t.aboard.is_none() && st.at_war(p, t.owner) && st.map.dist(t.hex, base) <= r).min_by_key(|t| (t.hp, t.id)).map(|t| (t.hex, t.slot)),
+            _ => None,
+        };
+        if let Some((h, k)) = target {
+            // не лететь на верную гибель
+            if st.air_threat(p, h).chance < 0.6 {
+                exec(st, p, Command::AirMission { unit: id, hex: h, slot: k, force: false }, ev);
+            }
+        }
+    }
+}
+
+/// Хозяйство армии и жилья: модернизация на базах, перестройка домов, геологоразведка.
+fn upkeep_army(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
+    let ids: Vec<u32> = st.units.values().filter(|u| u.owner == p).map(|u| u.id).collect();
+    for id in ids {
+        if st.players[p as usize].stock.equipment > 30 && st.check_modernize(p, id).is_ok() {
+            exec(st, p, Command::Modernize { unit: id }, ev);
+        }
+    }
+    if st.players[p as usize].knows(crate::tech::Tech::Geology) && st.turn % 4 == 0 {
+        if let Some(id) = st.units.values().filter(|u| u.owner == p && u.aboard.is_none() && !u.kind.def().naval && !u.attacked && u.moves > 0).map(|u| u.id).max() {
+            exec(st, p, Command::Survey { unit: id }, ev);
+        }
+    }
+    // перестройка жилья, когда есть деньги
+    if st.players[p as usize].money > 400 {
+        let homes: Vec<(Hex, u8, BuildingKind)> = st.buildings.values().filter(|b| b.owner == p && matches!(b.kind, BuildingKind::Barracks | BuildingKind::Housing)).map(|b| (b.hex, b.slot, b.kind)).collect();
+        for (h, s, k) in homes {
+            for to in GameState::upgrades(k) {
+                if st.check_upgrade(p, h, s as usize, *to).is_ok() && st.players[p as usize].money > 400 {
+                    exec(st, p, Command::Upgrade { hex: h, slot: s, to: *to }, ev);
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Логистика: склады там, где товары пропадают, и железная дорога к городам.
@@ -258,7 +351,8 @@ fn diplomacy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
     // разведка: следить за сильнейшим соседом; при сильной сети — красть технологии
     if let Some(rival) = (0..n).filter(|&e| e != p && !st.players[e as usize].defeated).max_by_key(|&e| (strength(st, e), std::cmp::Reverse(e))) {
         let want = if pers == Aggressor || !st.enemies_of(p).is_empty() { 2 } else { 1 };
-        if st.players[p as usize].money > 200 && st.players[p as usize].intel_budget.get(&rival).copied().unwrap_or(0) != want {
+        let want = if st.turn < 20 || st.players[p as usize].money < 250 { 0 } else { want };
+        if st.players[p as usize].intel_budget.get(&rival).copied().unwrap_or(0) != want {
             exec(st, p, Command::SetIntel { target: rival, budget: want }, ev);
         }
         if st.check_steal_tech(p, rival).is_ok() {
@@ -453,15 +547,43 @@ fn market(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
 /// Выбрать исследование: сначала экономика и армия, ядерное оружие — не трогаем.
 fn research(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
     use crate::tech::Tech::*;
-    if st.players[p as usize].research.is_some() {
-        return;
-    }
     let order = [
-        WaterSupply, MilitaryScience, OilDrilling, Urbanization, Fortification, Refining, HighRise, Motorization, Services, AntiTank, Armor, Rocketry, AtomicPhysics, NuclearPower, MissileDefense, NuclearWeapons, Electronics,
-        Photovoltaics,
+        WaterSupply, MilitaryScience, OilDrilling, PowerSystems, Urbanization, HigherEducation, Fortification, Refining, Aviation, Geology, HighRise, Motorization, Services, AntiTank, MilitaryAviation, Armor, InfantryWeapons,
+        Rocketry, SpecialForces, Marines, AtomicPhysics, NuclearPower, IndustrialHousing, MissileDefense, Electronics, JetAviation, ModernArmor, NavalMissiles, TacticalMissiles, EnergySaving, WindPower, Photovoltaics,
     ];
-    if let Some(t) = order.into_iter().find(|t| st.can_research(p, *t)) {
-        exec(st, p, Command::SetResearch { tech: t }, ev);
+    // все свободные направления науки — заняты
+    for _ in 0..5 {
+        if st.researching(p).len() >= st.research_slots(p) {
+            break;
+        }
+        let busy = st.researching(p);
+        let Some(t) = order.into_iter().chain(crate::tech::Tech::ALL).find(|t| st.can_research(p, *t) && !busy.contains(t)) else { break };
+        if !exec(st, p, Command::SetResearch { tech: t }, ev) {
+            break;
+        }
+    }
+    // доктрина — по характеру
+    if st.players[p as usize].doctrine.is_none() && st.players[p as usize].knows(MilitaryScience) {
+        use crate::army::Doctrine;
+        let d = match st.players[p as usize].personality {
+            crate::war::Personality::Aggressor => Doctrine::Blitzkrieg,
+            crate::war::Personality::Isolationist => Doctrine::DeepDefense,
+            crate::war::Personality::Trader => Doctrine::AirPower,
+            crate::war::Personality::Alliance => Doctrine::MassMobilization,
+        };
+        exec(st, p, Command::SetDoctrine { doctrine: d }, ev);
+    }
+    // национальные проекты: бомба — для сдерживания, космос — для престижа
+    use crate::research::Project;
+    let threat = st.players.iter().any(|o| o.id != p && !o.defeated && o.knows(NuclearWeapons));
+    let money = st.players[p as usize].money;
+    if st.players[p as usize].project.is_none() {
+        let want_bomb = threat || st.players[p as usize].personality == crate::war::Personality::Aggressor || st.year() > 1960;
+        if want_bomb && money > 900 && st.check_project(p, Project::AtomicBomb).is_ok() {
+            exec(st, p, Command::StartProject { project: Project::AtomicBomb }, ev);
+        } else if money > 1400 && st.check_project(p, Project::SpaceProgram).is_ok() {
+            exec(st, p, Command::StartProject { project: Project::SpaceProgram }, ev);
+        }
     }
 }
 
@@ -746,6 +868,16 @@ fn pick_unit(st: &GameState, view: &GameState, p: PlayerId, have: usize) -> Unit
     if enemy_armor > mine(UnitKind::AntiTank) && knows(UnitKind::AntiTank) {
         return UnitKind::AntiTank;
     }
+    let enemy_planes = view.units.values().filter(|u| u.owner != p && st.at_war(p, u.owner) && u.kind.def().air).count();
+    if enemy_planes > mine(UnitKind::AaGun) * 2 && knows(UnitKind::AaGun) {
+        return UnitKind::AaGun;
+    }
+    if pl.doctrine == Some(crate::army::Doctrine::MassMobilization) && have % 3 == 0 && knows(UnitKind::Reservists) {
+        return UnitKind::Reservists;
+    }
+    if knows(UnitKind::RocketArtillery) && have % 7 == 6 && pl.fuel >= 6 {
+        return UnitKind::RocketArtillery;
+    }
     let fuel = pl.fuel;
     match (st.turn as usize + have) % 5 {
         0 | 3 if knows(UnitKind::Tank) && fuel >= 8 => UnitKind::Tank,
@@ -795,7 +927,7 @@ fn military(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
     }
 
     // действия
-    let ids: Vec<u32> = st.units.values().filter(|u| u.owner == p).map(|u| u.id).collect();
+    let ids: Vec<u32> = st.units.values().filter(|u| u.owner == p && !u.kind.def().air).map(|u| u.id).collect();
     let defenders = 1 + ids.len() / 4;
     // цель наступления — только противник, с которым готовы воевать
     let war_target = st

@@ -56,6 +56,7 @@ impl GameState {
             return match t.terrain {
                 Terrain::Water => Some(2.0),
                 Terrain::Ocean if d.deep => Some(2.0),
+                _ if self.river_boat(u.kind, h) => Some(3.0),
                 _ => None,
             };
         }

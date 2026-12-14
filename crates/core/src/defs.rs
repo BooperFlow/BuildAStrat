@@ -15,6 +15,16 @@ pub enum Terrain {
     Water,
     /// Глубокий океан — только для крупных кораблей.
     Ocean,
+    /// Болото: вязко, танки вязнут, хорошо обороняться; строить — после осушения.
+    Swamp,
+    /// Джунгли: медленно, сильная оборона.
+    Jungle,
+    /// Тундра: холодно, полей нет.
+    Tundra,
+    /// Степь: ровно и плодородно.
+    Steppe,
+    /// Полярные льды — непроходимы.
+    Ice,
 }
 
 impl Terrain {
@@ -31,27 +41,54 @@ impl Terrain {
             Terrain::Mountains => "Горы",
             Terrain::Water => "Мелководье",
             Terrain::Ocean => "Океан",
+            Terrain::Swamp => "Болото",
+            Terrain::Jungle => "Джунгли",
+            Terrain::Tundra => "Тундра",
+            Terrain::Steppe => "Степь",
+            Terrain::Ice => "Льды",
         }
     }
 
     /// Стоимость входа в полу-очках движения; `None` — непроходимо.
     pub fn move_cost(self) -> Option<i32> {
         match self {
-            Terrain::Plains | Terrain::Desert => Some(2),
-            Terrain::Forest | Terrain::Hills => Some(4),
-            Terrain::Mountains | Terrain::Water | Terrain::Ocean => None,
+            Terrain::Plains | Terrain::Desert | Terrain::Steppe => Some(2),
+            Terrain::Forest | Terrain::Hills | Terrain::Tundra => Some(4),
+            Terrain::Swamp | Terrain::Jungle => Some(6),
+            Terrain::Mountains | Terrain::Water | Terrain::Ocean | Terrain::Ice => None,
         }
     }
 
     pub fn buildable(self) -> bool {
-        !matches!(self, Terrain::Mountains | Terrain::Water | Terrain::Ocean)
+        !matches!(self, Terrain::Mountains | Terrain::Water | Terrain::Ocean | Terrain::Swamp | Terrain::Ice)
     }
 
     pub fn defense_bonus(self) -> i32 {
         match self {
-            Terrain::Forest | Terrain::Hills => 2,
+            Terrain::Forest | Terrain::Hills | Terrain::Swamp => 2,
+            Terrain::Jungle => 3,
             _ => 0,
         }
+    }
+
+    /// Высота (для прямой видимости): горы закрывают обзор, с холмов видно дальше.
+    pub fn elevation(self) -> i32 {
+        match self {
+            Terrain::Water | Terrain::Ocean => 0,
+            Terrain::Mountains => 3,
+            Terrain::Hills => 2,
+            _ => 1,
+        }
+    }
+
+    /// Пересечённая местность: танкам трудно.
+    pub fn rough(self) -> bool {
+        matches!(self, Terrain::Forest | Terrain::Hills | Terrain::Swamp | Terrain::Jungle)
+    }
+
+    /// Суровый климат: без снабжения войска изнашиваются.
+    pub fn harsh(self) -> bool {
+        matches!(self, Terrain::Desert | Terrain::Tundra | Terrain::Jungle | Terrain::Swamp)
     }
 }
 

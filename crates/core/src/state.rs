@@ -41,9 +41,9 @@ fn unset() -> i64 {
     -1
 }
 pub const BUILDING_RADIUS: i32 = 1;
-pub const MAX_PLAYERS: usize = 4;
+pub const MAX_PLAYERS: usize = 8;
 
-pub const PLAYER_COLORS: [[u8; 3]; MAX_PLAYERS] = [[45, 120, 230], [215, 55, 50], [40, 175, 85], [225, 175, 30]];
+pub const PLAYER_COLORS: [[u8; 3]; MAX_PLAYERS] = [[45, 120, 230], [215, 55, 50], [40, 175, 85], [225, 175, 30], [150, 70, 200], [30, 170, 180], [230, 110, 30], [120, 120, 120]];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlayerSetup {
@@ -66,16 +66,20 @@ pub enum MapSize {
     Small,
     Medium,
     Large,
+    Huge,
+    Giant,
 }
 
 impl MapSize {
-    pub const ALL: [MapSize; 3] = [MapSize::Small, MapSize::Medium, MapSize::Large];
+    pub const ALL: [MapSize; 5] = [MapSize::Small, MapSize::Medium, MapSize::Large, MapSize::Huge, MapSize::Giant];
 
     pub fn dims(self) -> (i32, i32) {
         match self {
             MapSize::Small => (26, 18),
             MapSize::Medium => (34, 24),
             MapSize::Large => (44, 30),
+            MapSize::Huge => (60, 40),
+            MapSize::Giant => (80, 50),
         }
     }
 
@@ -84,6 +88,8 @@ impl MapSize {
             MapSize::Small => "Маленькая",
             MapSize::Medium => "Средняя",
             MapSize::Large => "Большая",
+            MapSize::Huge => "Огромная",
+            MapSize::Giant => "Гигантская",
         }
     }
 }
@@ -288,6 +294,9 @@ pub struct Building {
     /// Город: местный склад (товары ждут отправки в столицу).
     #[serde(default)]
     pub store: Stock,
+    /// Город: название.
+    #[serde(default)]
+    pub name: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -452,6 +461,12 @@ pub struct GameState {
     /// Реванш: ключ «обиженный-обидчик» → до какого хода есть повод для войны.
     #[serde(default)]
     pub revanche: BTreeMap<String, u32>,
+    /// Разведанные недра каждого игрока (битовая маска по клеткам).
+    #[serde(default)]
+    pub surveyed: Vec<Vec<u64>>,
+    /// Зерно мира (названия городов).
+    #[serde(default)]
+    pub seed: u64,
 }
 
 /// Предложение обмена между игроками: что отдаёт предлагающий и что хочет взамен.
@@ -562,6 +577,8 @@ impl GameState {
             ultimatums: BTreeMap::new(),
             guarantees: BTreeSet::new(),
             revanche: BTreeMap::new(),
+            surveyed: Vec::new(),
+            seed: cfg.seed,
         };
         for (i, setup) in cfg.players.iter().take(n).enumerate() {
             let p = i as PlayerId;
@@ -615,7 +632,9 @@ impl GameState {
                 neutral: false,
             });
             let id = st.alloc_id();
-            st.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex, slot: 0, hp: BuildingKind::CityHall.def().hp, pop: START_POPULATION, loyalty: 100, store: Stock::default() });
+            st.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex, slot: 0, hp: BuildingKind::CityHall.def().hp, pop: START_POPULATION, loyalty: 100, store: Stock::default(), name: crate::terrain::city_name(cfg.seed, id) });
+            // недра вокруг столицы известны с начала
+            st.survey_area(p, hex, CITY_RADIUS);
             let t = st.map.get_mut(hex).expect("start on map");
             t.slots = [Slot::Building(id); 6];
             t.infra |= Infra::Road.bit();
@@ -738,10 +757,11 @@ impl GameState {
                 let n = self.map.canon(n);
                 let Some(t) = self.map.get(n) else { continue };
                 let tc = if d.naval {
-                    // корабли: мелководье, океан — только крупные
+                    // корабли: мелководье, океан — только крупные; катера — и по рекам
                     match t.terrain {
                         Terrain::Water => 2,
                         Terrain::Ocean if d.deep => 2,
+                        _ if self.river_boat(u.kind, n) => 3,
                         _ => continue,
                     }
                 } else {
@@ -798,7 +818,9 @@ impl GameState {
             }
         }
         let t = self.map.get(hex).ok_or("За пределами карты")?;
-        if !t.terrain.buildable() {
+        // нефтяная платформа на шельфе
+        let offshore = kind == BuildingKind::OilWell && t.terrain == Terrain::Water && t.oil && self.players[player as usize].knows(Tech::Geology);
+        if !t.terrain.buildable() && !offshore {
             return Err(format!("Нельзя строить: {}", t.terrain.name()));
         }
         if t.fallout > 0 {
@@ -822,9 +844,12 @@ impl GameState {
         match d.req {
             Requirement::NearWater if !self.map.near_water(hex) => return Err("Нужен водоём рядом".into()),
             Requirement::OnOil if !t.oil => return Err("Нужно месторождение нефти".into()),
-            Requirement::OnDeposit if t.deposit.is_none() => return Err("Нужна залежь: железо, уголь или уран".into()),
+            Requirement::OnDeposit if t.deposit.is_none() || (t.hidden && !self.surveyed_by(player, hex)) => return Err("Нужна залежь: железо, уголь или уран".into()),
+            Requirement::OnOil if t.hidden && !self.surveyed_by(player, hex) => return Err("Нужно месторождение нефти".into()),
             Requirement::Coastal if !self.map.coastal(hex) => return Err("Только на побережье".into()),
-            Requirement::Fertile if !(t.terrain == crate::defs::Terrain::Plains || t.river) => return Err("Нужна плодородная земля: равнина или река".into()),
+            Requirement::Fertile if !(matches!(t.terrain, Terrain::Plains | Terrain::Steppe) || t.river || (t.terrain == Terrain::Desert && t.has(Infra::WaterPipe))) => {
+                return Err("Нужна плодородная земля: равнина, степь, река или пустыня с водопроводом (орошение)".into())
+            }
             Requirement::River if !t.river => return Err("Только на реке".into()),
             Requirement::Windy if !(t.terrain == Terrain::Hills || self.map.coastal(hex)) => return Err("Нужен ветер: холмы или побережье".into()),
             Requirement::Downtown if !self.buildings.values().any(|b| b.owner == player && b.kind.is_city() && self.map.dist(b.hex, hex) <= 1) => {
@@ -884,7 +909,9 @@ impl GameState {
             return Err(format!("Нужно исследование «{}»", kind.tech().def().name));
         }
         let t = self.map.get(hex).ok_or("За пределами карты")?;
-        if !t.terrain.buildable() {
+        // нефтепровод — и по мелководью к шельфовым вышкам
+        let shelf = kind == Infra::OilPipe && t.terrain == Terrain::Water && self.players[player as usize].knows(Tech::Geology);
+        if !t.terrain.buildable() && !shelf {
             return Err(format!("Нельзя прокладывать: {}", t.terrain.name()));
         }
         if t.fallout > 0 {
@@ -1169,7 +1196,7 @@ impl GameState {
         if owner == player && city {
             return Err("Нельзя атаковать свой город".into());
         }
-        if self.map.dist(u.hex, hex) > u.kind.def().range {
+        if self.map.dist(u.hex, hex) > self.effective_range(u) {
             return Err("Цель вне досягаемости".into());
         }
         if self.fog && !self.map.index(hex).is_some_and(|i| self.visible_set(player)[i]) {
@@ -1300,7 +1327,8 @@ impl GameState {
             | Command::ClaimTile { hex }
             | Command::ReleaseTile { hex }
             | Command::Disembark { hex, .. }
-            | Command::MoveCapital { hex } => *hex = c(*hex),
+            | Command::MoveCapital { hex }
+            | Command::Drain { hex } => *hex = c(*hex),
             Command::LaunchNuke { target, .. } => *target = c(*target),
             _ => {}
         }
@@ -1316,7 +1344,7 @@ impl GameState {
                 self.players[player as usize].money -= kind.def().cost;
                 self.players[player as usize].stock.add(Material::Steel, -kind.def().steel);
                 let id = self.alloc_id();
-                self.buildings.insert(id, Building { id, kind, owner: player, hex, slot, hp: kind.def().hp, pop: 0, loyalty: 100, store: Stock::default() });
+                self.buildings.insert(id, Building { id, kind, owner: player, hex, slot, hp: kind.def().hp, pop: 0, loyalty: 100, store: Stock::default(), name: String::new() });
                 self.map.get_mut(hex).unwrap().slots[slot as usize] = Slot::Building(id);
                 self.recompute_territory();
                 if kind == BuildingKind::Skyscraper {
@@ -1486,6 +1514,8 @@ impl GameState {
             Command::Guarantee { target } => self.guarantee(player, target)?,
             Command::SetNeutral { on } => self.set_neutral(player, on)?,
             Command::Message { to, ref text } => self.message(player, to, text)?,
+            Command::Survey { unit } => self.survey(player, unit)?,
+            Command::Drain { hex } => self.drain(player, hex)?,
             Command::Upgrade { hex, slot, to } => {
                 let (id, money, steel) = self.check_upgrade(player, hex, slot as usize, to)?;
                 let pl = &mut self.players[player as usize];
@@ -1709,7 +1739,7 @@ impl GameState {
             return vec![true; n];
         }
         let mut v = vec![false; n];
-        let mut mark = |h: Hex, r: i32| {
+        let mark = |v: &mut Vec<bool>, h: Hex, r: i32| {
             for x in h.range(r) {
                 if let Some(i) = self.map.index(x) {
                     v[i] = true;
@@ -1717,19 +1747,25 @@ impl GameState {
             }
         };
         for b in self.buildings.values().filter(|b| b.owner == p) {
-            mark(b.hex, match b.kind {
+            mark(&mut v, b.hex, match b.kind {
                 BuildingKind::CityHall => CITY_RADIUS + 1,
                 BuildingKind::Town => TOWN_RADIUS + 1,
                 _ => 2,
             });
         }
         for u in self.units.values().filter(|u| u.owner == p && !u.kind.def().air) {
-            // с холмов видно дальше
+            // с холмов видно дальше, горы и холмы закрывают обзор
             let high = self.map.get(u.hex).is_some_and(|t| t.terrain == Terrain::Hills);
-            mark(u.hex, u.kind.def().sight + i32::from(high));
+            for x in u.hex.range(u.kind.def().sight + i32::from(high)) {
+                if let Some(i) = self.map.index(x) {
+                    if !v[i] && self.line_of_sight(u.hex, x) {
+                        v[i] = true;
+                    }
+                }
+            }
         }
         for r in self.recon.iter().filter(|r| r.0 == p) {
-            mark(r.1, 2);
+            mark(&mut v, r.1, 2);
         }
         v
     }
@@ -1853,9 +1889,22 @@ impl GameState {
             }
         }
         v.ultimatums.retain(|k, _| k.split('-').any(|x| x == p.to_string()));
-        for t in v.map.tiles.iter_mut() {
+        let surveyed: Vec<bool> = (0..v.map.tiles.len()).map(|i| v.surveyed.get(p as usize).and_then(|e| e.get(i / 64)).is_some_and(|w| w >> (i % 64) & 1 == 1)).collect();
+        for (i, t) in v.map.tiles.iter_mut().enumerate() {
             if t.mines.is_some_and(|o| o != p) {
                 t.mines = None;
+            }
+            // неразведанные недра не видны
+            if t.hidden && !surveyed[i] {
+                t.deposit = None;
+                if t.terrain.is_water() {
+                    t.oil = false;
+                }
+            }
+        }
+        for (i, e) in v.surveyed.iter_mut().enumerate() {
+            if i != p as usize {
+                e.clear();
             }
         }
         v.recon.retain(|r| r.0 == p);
@@ -1955,6 +2004,10 @@ impl GameState {
         self.seed_memory();
         for p in 0..self.players.len() as PlayerId {
             self.sync_city_pops(p);
+        }
+        let seed = self.seed;
+        for b in self.buildings.values_mut().filter(|b| b.kind.is_city() && b.name.is_empty()) {
+            b.name = crate::terrain::city_name(seed, b.id);
         }
         self.update_explored();
         self.ready.resize(self.players.len(), false);
@@ -2300,7 +2353,7 @@ mod tests {
         let ch = st.players[0].city_hall;
         let base_hex = ch.neighbor(1).neighbor(1);
         let id = st.alloc_id();
-        st.buildings.insert(id, Building { id, kind: BuildingKind::MilitaryBase, owner: 0, hex: base_hex, slot: 0, hp: 20, pop: 0, loyalty: 100, store: Stock::default() });
+        st.buildings.insert(id, Building { id, kind: BuildingKind::MilitaryBase, owner: 0, hex: base_hex, slot: 0, hp: 20, pop: 0, loyalty: 100, store: Stock::default(), name: String::new() });
         st.map.get_mut(base_hex).unwrap().slots[0] = Slot::Building(id);
         let on = st.spawn_unit(UnitKind::Infantry, 0, base_hex, 2, true);
         let next = base_hex.neighbor(0);

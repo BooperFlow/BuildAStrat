@@ -40,11 +40,17 @@ pub struct Tile {
     /// Мины: чьи (видны только хозяину).
     #[serde(default)]
     pub mines: Option<u8>,
+    /// Залежь (или шельфовая нефть) скрыта: видна только после геологоразведки.
+    #[serde(default)]
+    pub hidden: bool,
+    /// Следы войны: ходов до восстановления (воронки, руины).
+    #[serde(default)]
+    pub scar: u8,
 }
 
 impl Tile {
     pub fn new(terrain: Terrain, oil: bool) -> Self {
-        Tile { terrain, oil, infra: 0, slots: [Slot::Empty; 6], owner: None, infra_owner: None, fallout: 0, deposit: None, river: false, mined: 0, mines: None }
+        Tile { terrain, oil, infra: 0, slots: [Slot::Empty; 6], owner: None, infra_owner: None, fallout: 0, deposit: None, river: false, mined: 0, mines: None, hidden: false, scar: 0 }
     }
 
     /// Владелец коммуникаций в клетке.
@@ -111,11 +117,13 @@ pub struct MapGen {
     pub forest: u8,
     pub desert: u8,
     pub oil: u8,
+    /// Климатические пояса: льды и тундра у полюсов, джунгли у экватора, степи, болота.
+    pub climate: bool,
 }
 
 impl Default for MapGen {
     fn default() -> Self {
-        MapGen { world: WorldType::Standard, globe: true, water: 1, relief: 1, forest: 1, desert: 1, oil: 1 }
+        MapGen { world: WorldType::Standard, globe: true, water: 1, relief: 1, forest: 1, desert: 1, oil: 1, climate: true }
     }
 }
 
@@ -196,9 +204,22 @@ impl Map {
 
     /// Разбросать залежи (для новых карт и старых сохранений без них).
     pub fn scatter_deposits(&mut self, seed: u64) {
+        self.scatter_deposits_ex(seed, false)
+    }
+
+    /// `geology` — часть залежей скрыта, запасы разные, есть нефть на шельфе.
+    pub fn scatter_deposits_ex(&mut self, seed: u64, geology: bool) {
         let mut rng = Rng::new(seed ^ 0xD3_9051_7A11);
         for i in 0..self.tiles.len() {
             let t = &mut self.tiles[i];
+            if geology && t.terrain == Terrain::Water && !t.oil {
+                // нефть на шельфе — только для геологоразведки
+                if rng.f32() < 0.035 {
+                    t.oil = true;
+                    t.hidden = true;
+                }
+                continue;
+            }
             if !t.terrain.buildable() || t.oil || t.deposit.is_some() {
                 let _ = rng.f32();
                 continue;
@@ -219,6 +240,13 @@ impl Map {
             } else {
                 None
             };
+            if geology {
+                if let Some(d) = t.deposit {
+                    // запасы у залежей разные, треть — не видна без разведки
+                    t.mined = (rng.f32() * 0.6 * d.capacity() as f32) as u16;
+                    t.hidden = rng.f32() < 0.35;
+                }
+            }
         }
     }
 
@@ -297,11 +325,12 @@ impl Map {
         let (water_t, hills_t, mount_t) = (pct(&elev, water_p), pct(&elev, hills_p), pct(&elev, mount_p));
         let (desert_t, forest_t) = (pct(&wet, lv(gen.desert, 0.05, 0.15, 0.30)), pct(&wet, lv(gen.forest, 0.85, 0.68, 0.48)));
         let oil_mul = lv(gen.oil, 0.4, 1.0, 2.0);
+        let wet_mid = pct(&wet, 0.5);
 
         let mut tiles = Vec::with_capacity(n);
         for i in 0..n {
             let (e, m) = (elev[i], wet[i]);
-            let terrain = if e < water_t {
+            let mut terrain = if e < water_t {
                 Terrain::Water
             } else if e > mount_t {
                 Terrain::Mountains
@@ -314,6 +343,26 @@ impl Map {
             } else {
                 Terrain::Plains
             };
+            // климатические пояса по широте
+            if gen.climate && !terrain.is_water() && terrain != Terrain::Mountains {
+                let row = i as i32 / width;
+                let lat = (row as f32 / (height - 1) as f32 - 0.5).abs() * 2.0;
+                terrain = if lat > 0.9 {
+                    Terrain::Ice
+                } else if lat > 0.74 {
+                    if terrain == Terrain::Forest || terrain == Terrain::Hills { terrain } else { Terrain::Tundra }
+                } else if lat < 0.2 && (terrain == Terrain::Forest || (terrain == Terrain::Plains && m > wet_mid)) {
+                    Terrain::Jungle
+                } else if lat < 0.2 && terrain == Terrain::Plains {
+                    Terrain::Desert
+                } else if (0.35..0.7).contains(&lat) && terrain == Terrain::Plains && m < wet_mid && rng.f32() < 0.6 {
+                    Terrain::Steppe
+                } else if terrain == Terrain::Plains && e < water_t + 0.025 && m > wet_mid {
+                    Terrain::Swamp
+                } else {
+                    terrain
+                };
+            }
             let oil_chance = if terrain == Terrain::Desert { 0.18 } else { 0.04 } * oil_mul;
             let oil = terrain.buildable() && rng.f32() < oil_chance;
             tiles.push(Tile::new(terrain, oil));
@@ -355,7 +404,7 @@ impl Map {
                 cur = nx;
             }
         }
-        map.scatter_deposits(seed);
+        map.scatter_deposits_ex(seed, true);
 
         // Стартовые позиции — по эллипсу вокруг центра.
         let mut starts = Vec::new();
@@ -365,9 +414,12 @@ impl Map {
             let col = (cx + a.cos() * width as f32 * 0.32).round() as i32;
             let row = (cy + a.sin() * height as f32 * 0.30).round() as i32;
             let hex = Hex::from_offset(col.clamp(2, width - 3), row.clamp(2, height - 3));
-            for h in hex.range(1) {
+            for h in hex.range(2) {
                 if let Some(t) = map.get_mut(h) {
-                    *t = Tile::new(Terrain::Plains, false);
+                    // у столицы — обжитая земля без льдов, болот и джунглей
+                    if hex.distance(h) <= 1 || matches!(t.terrain, Terrain::Ice | Terrain::Swamp | Terrain::Jungle | Terrain::Tundra) {
+                        *t = Tile::new(Terrain::Plains, false);
+                    }
                 }
             }
             // Гарантированный водоём и нефть рядом со стартом.
