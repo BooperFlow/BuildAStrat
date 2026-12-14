@@ -116,6 +116,7 @@ impl App {
             self.draw_minimap(st, fr);
         }
         self.draw_end_turn(st, fr);
+        self.draw_attention(st, fr);
         self.draw_selection(st, fr);
         self.draw_notes();
         self.draw_tech_done(st, fr);
@@ -138,7 +139,7 @@ impl App {
             return;
         }
         // большие окна на маленьком экране — уменьшаем, чтобы влезли целиком
-        let modal = self.friendly_confirm.is_some() || self.show_tech || self.show_diplo || self.paused || self.handover.is_some() || st.winner.is_some() || self.show_help;
+        let modal = self.friendly_confirm.is_some() || self.show_tech || self.show_diplo || self.paused || self.handover.is_some() || st.is_over() || self.show_help;
         if modal && compact() {
             if portrait() {
                 // дерево — в две колонки по эпохам; остальные окна — узкие
@@ -154,6 +155,7 @@ impl App {
         if let Some(cmd) = &self.friendly_confirm {
             match cmd {
                 Command::LaunchNuke { target, .. } => self.draw_nuke_confirm(st, *target, fr),
+                _ if self.confirm_reason.is_some() => self.draw_war_confirm(st, cmd, fr),
                 _ => self.draw_friendly_confirm(st, cmd, fr),
             }
             return;
@@ -171,11 +173,90 @@ impl App {
             self.draw_pause(fr);
         } else if let Some(p) = self.handover {
             self.draw_handover(st, p, fr);
-        } else if let Some(w) = st.winner {
-            self.draw_victory(st, w, fr);
+        } else if st.is_over() {
+            self.draw_victory(st, st.winner, fr);
         }
         if self.show_help {
             self.draw_help(fr);
+        }
+    }
+
+    // ---------- «требует внимания» ----------
+
+    /// Что требует внимания игрока: список-подсказка с переходом к объекту.
+    fn attention_items(&self, st: &GameState) -> Vec<(String, Color, Action)> {
+        let Some(v) = self.backend.viewer() else { return vec![] };
+        let me = &st.players[v as usize];
+        let mut out: Vec<(String, Color, Action)> = Vec::new();
+        let at = |h: buildastrat_core::Hex| crate::view::hex_center(h);
+        if me.research.is_none() && Tech::ALL.iter().any(|t| st.can_research(v, *t)) {
+            out.push(("Не выбрано исследование".into(), SCIENCE, Action::Tech(true)));
+        }
+        let incoming = st.proposals.iter().any(|(_, to)| *to == v) || st.trades.keys().any(|k| k.ends_with(&format!("-{v}"))) || st.peace_offers.keys().any(|k| k.ends_with(&format!("-{v}"))) || st.pact_offers.iter().any(|(_, to)| *to == v);
+        if incoming {
+            out.push(("Вам сделали предложение — дипломатия".into(), ALLY, Action::Diplomacy(true)));
+        }
+        if let Some(e) = self.econ.as_ref().map(|e| &e.2) {
+            let net = e.food_prod - e.food_need;
+            if net < 0 && me.stock.food + net * 3 < 0 {
+                out.push((format!("Скоро голод: еды на {} х.", (me.stock.food / -net).max(0)), BAD, Action::Tab(0)));
+            }
+            let mut idle: Vec<(&str, u32, buildastrat_core::Hex, &str)> = st
+                .buildings
+                .values()
+                .filter(|b| b.owner == v)
+                .filter_map(|b| e.status.get(&b.id).filter(|s| !s.active).map(|s| (b.kind.def().name, b.id, b.hex, s.reason.unwrap_or("?"))))
+                .collect();
+            idle.sort_by_key(|x| x.1);
+            let more = idle.len().saturating_sub(5);
+            for (name, id, h, why) in idle.into_iter().take(5) {
+                out.push((format!("{name}: {why}"), FUEL, Action::Focus(Selection::Building(id), at(h))));
+            }
+            if more > 0 {
+                out.push((format!("…и ещё простаивающих зданий: {more}"), TEXT_DIM, Action::Dropdown(None)));
+            }
+        }
+        if !st.is_realtime() && self.my_turn_in(st) {
+            let ready: Vec<&buildastrat_core::Unit> = st.units.values().filter(|u| u.owner == v && u.aboard.is_none() && u.moves > 0 && !u.attacked && u.moves == u.kind.def().moves).collect();
+            if let Some(u) = ready.first() {
+                out.push((format!("Юниты без приказа: {}", ready.len()), TEXT, Action::Focus(Selection::Unit(u.id), at(u.hex))));
+            }
+        }
+        if st.victory.realistic {
+            if me.will < 30 && !st.enemies_of(v).is_empty() {
+                out.push((format!("Воля {}% — капитуляция близко, подумайте о мире", me.will), BAD, Action::Diplomacy(true)));
+            }
+            if let Some(h) = me.old_capital {
+                out.push(("Мэрия разрушена — её можно восстановить".into(), GILT, Action::Focus(Selection::Tile(h), at(h))));
+            }
+            for (k, p) in &st.pacts {
+                if let Some(u) = p.until {
+                    if k.split('-').any(|x| x == v.to_string()) {
+                        out.push((format!("Пакт денонсирован: истекает на ходу {u}"), BAD, Action::Diplomacy(true)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn draw_attention(&self, st: &GameState, fr: &mut Frame) {
+        let items = self.attention_items(st);
+        if items.is_empty() {
+            return;
+        }
+        let label = format!("Требует внимания: {} {}", items.len(), if self.dropdown == Some((254, 4)) { "▴" } else { "▾" });
+        let w = self.gfx.text_w(&label, 13, true) + 28.0;
+        let r = Rect::new(uw() - w - 10.0, top_h() + 8.0, w, 30.0);
+        fr.rects.push(r);
+        let open = self.dropdown == Some((254, 4));
+        if self.gfx.button_sized(r, &label, true, 13) {
+            fr.actions.push(Action::Dropdown(if open { None } else { Some((254, 4)) }));
+        }
+        draw_circle(r.x + 4.0, r.y + 4.0, 5.0, if items.iter().any(|i| i.1 == BAD) { BAD } else { GILT });
+        if open {
+            fr.overlay = Some((r, items.into_iter().map(|(l, _, a)| (l, true, a)).collect()));
+            self.draw_dropdown(fr);
         }
     }
 
@@ -236,10 +317,10 @@ impl App {
             );
             item(Res::Food, food.to_string(), format!("({})", signed(fd)), if starving { BAD } else { col(fd) }, &ftip);
             item(Res::Power, format!("{}/{}", e.power_used, e.power_prod), String::new(), TEXT, "Энергия: потребление / выработка\nРаспределяется по ЛЭП");
-            if !compact() {
+            if !compact() && (e.water_prod > 0 || e.water_used > 0) {
                 item(Res::Water, format!("{}/{}", e.water_used, e.water_prod), String::new(), TEXT, "Вода: потребление / подача\nРаспределяется по водопроводу");
             }
-            if !compact() {
+            if !compact() && (e.crude_prod > 0 || e.crude_used > 0) {
                 item(Res::Crude, format!("{}/{}", e.crude_used, e.crude_prod), String::new(), TEXT, "Сырая нефть: переработка / добыча\nИдёт по нефтепроводу");
             }
             let g = e.pop_growth;
@@ -267,9 +348,12 @@ impl App {
             );
             item(Res::Steel, format!("{} · {}", s.steel, s.equipment), format!("({}/{})", signed(md(M::Steel)), signed(md(M::Equipment))), TEXT_DIM, &tip);
         }
-        if p.nukes > 0 {
-            item(Res::Fuel, format!("☢ {}", p.nukes), String::new(), BAD, "Ядерные ракеты на складе\nУдар: «Войска» → «Ядерный удар»");
+        if p.nukes > 0 || !p.assembling.is_empty() {
+            let extra = if p.assembling.is_empty() { String::new() } else { format!("(+{} в сборке)", p.assembling.len()) };
+            item(Res::Fuel, format!("☢ {}", p.nukes), extra, TEXT_DIM, "Ядерные ракеты на складе\nСборка занимает несколько ходов\nУдар: «Войска» → «Ядерный удар»");
         }
+        drop(item);
+        let left_end = x;
 
         // справа: ход и текущий игрок
         let cur = p;
@@ -286,7 +370,10 @@ impl App {
             fr.actions.push(Action::Help);
         }
         // дипломатия (значок, если есть предложения нам)
-        let incoming = st.proposals.iter().any(|(_, to)| *to == v) || st.trades.keys().any(|k| k.ends_with(&format!("-{v}")));
+        let incoming = st.proposals.iter().any(|(_, to)| *to == v)
+            || st.trades.keys().any(|k| k.ends_with(&format!("-{v}")))
+            || st.peace_offers.keys().any(|k| k.ends_with(&format!("-{v}")))
+            || st.pact_offers.iter().any(|(_, to)| *to == v);
         let dr = Rect::new(sw - 172.0, 6.0 + ry, 124.0, 26.0);
         if self.gfx.button(dr, "Дипломатия", true) {
             fr.actions.push(Action::Diplomacy(true));
@@ -299,9 +386,10 @@ impl App {
         let (label, frac) = match p.research {
             Some(t) => {
                 let d = t.def();
-                let left = (d.cost - p.science).max(0);
+                let cost = st.research_cost(v, t);
+                let left = (cost - p.science).max(0);
                 let turns = if sci > 0 { (left + sci - 1) / sci } else { 99 };
-                (format!("{} · {} х.", d.name, turns), p.science as f32 / d.cost as f32)
+                (format!("{} · {} х.", d.name, turns), p.science as f32 / cost as f32)
             }
             None => ("Выберите исследование".to_string(), 0.0),
         };
@@ -319,7 +407,7 @@ impl App {
                 fr.actions.push(Action::Tech(true));
             }
         }
-        let t = format!("ХОД {}", st.turn);
+        let t = format!("ХОД {} · {} г.", st.turn, st.year());
         let mut rx = rr.x - 14.0;
         // узкий экран: «ход / игрок» не влезает — пропускаем (видно в паузе)
         if rx - self.gfx.text_w(&cur.name, 16, true) - 36.0 - self.gfx.text_w(&t, 16, true) < 4.0 {
@@ -333,7 +421,36 @@ impl App {
         draw_rectangle_lines(rx, 12.0 + ry, 12.0, 12.0, 1.0, GILT);
         rx -= 16.0 + self.gfx.text_w(&t, 16, true);
         self.gfx.text(&t, rx, y + ry, 16, GILT, true);
-        let _ = rx;
+        // воля к сопротивлению и столица (реалистичные правила)
+        if st.victory.realistic && !compact() && left_end + self.gfx.text_w("Воля 100% !", 15, true) + 30.0 < rx {
+            let will = p.will;
+            let wc = if will >= 60 { GOOD } else if will >= 30 { GILT } else { BAD };
+            let cap = if p.temp_since.is_some() { " !" } else { "" };
+            let label = format!("Воля {will}%{cap}");
+            let mut x = left_end;
+            let start = x;
+            draw_rectangle(x, 11.0, 4.0, 16.0, alpha(wc, 0.9));
+            draw_triangle(vec2(x + 4.0, 11.0), vec2(x + 15.0, 15.0), vec2(x + 4.0, 19.0), wc);
+            x += 20.0;
+            self.gfx.text(&label, x, y, 15, wc, true);
+            x += self.gfx.text_w(&label, 15, true) + 18.0;
+            if Rect::new(start, 0.0, x - start, 38.0).contains(mouse()) {
+                let mut tip = vec![
+                    (format!("Воля к сопротивлению: {will}%"), wc),
+                    ("На нуле держава капитулирует: города и постройки уходят победителю.".to_string(), TEXT),
+                    ("Падает: потеря мэрии −35, города −15, отряда −2, голод −5,".to_string(), TEXT_DIM),
+                    ("ядерный удар −20, оккупация, нехватка снаряжения, усталость от войны.".to_string(), TEXT_DIM),
+                    ("Растёт: победы в бою, мирное время (+3 в ход), низкие налоги.".to_string(), TEXT_DIM),
+                ];
+                if p.temp_since.is_some() && !st.building_at(p.city_hall, 0).is_some_and(|b| b.owner == v && b.kind.is_city()) {
+                    tip.push(("Правительство в изгнании: городов нет, воюют партизаны. Колонисты могут основать новую столицу.".into(), BAD));
+                } else if let Some(since) = p.temp_since {
+                    tip.push((format!("Столица временная с хода {since}: постоянной станет через {} х. или после восстановления мэрии", (since + buildastrat_core::war::TEMP_CAPITAL_TURNS).saturating_sub(st.turn)), GILT));
+                }
+                fr.tooltip = tip;
+            }
+        }
+
     }
 
     // ---------- магазин (слева снизу) ----------
@@ -358,10 +475,24 @@ impl App {
         let me = &st.players[v as usize];
         let bs = |ks: &[BuildingKind]| ks.iter().map(|k| Item::B(*k)).collect::<Vec<_>>();
         let items: Vec<Item> = match self.shop_tab {
-            0 => bs(&[B::Housing, B::Farm, B::Fishery, B::Office, B::ResearchLab]),
-            1 => bs(&[B::HydroPlant, B::SolarPlant, B::PowerPlant, B::NuclearPlant]),
+            0 => {
+                let mut v = vec![Item::Head("Жильё и услуги")];
+                v.extend(bs(&[B::Housing, B::Skyscraper, B::Office, B::ResearchLab]));
+                v.push(Item::Head("Продовольствие"));
+                v.extend(bs(&[B::Farm, B::Fishery]));
+                v
+            }
+            1 => bs(&[B::HydroPlant, B::CoalPlant, B::SolarPlant, B::PowerPlant, B::NuclearPlant]),
             2 => bs(&[B::Mine, B::SteelMill, B::MilitaryFactory, B::OilWell, B::Refinery, B::WaterPump]),
-            3 => bs(&[B::MilitaryBase, B::SupplyDepot, B::Shipyard, B::Port, B::MissileSilo]),
+            3 => {
+                let mut v = vec![Item::Head("Армия")];
+                v.extend(bs(&[B::MilitaryBase, B::SupplyDepot, B::Bunker]));
+                v.push(Item::Head("Верфи и порты"));
+                v.extend(bs(&[B::Shipyard, B::Port]));
+                v.push(Item::Head("Ракеты"));
+                v.extend(bs(&[B::MissileSilo, B::Abm]));
+                v
+            }
             4 => {
                 let mut v = vec![Item::Head("Сухопутные")];
                 v.extend(UnitKind::SHOP.iter().filter(|k| !k.def().naval).map(|k| Item::U(*k)));
@@ -396,6 +527,36 @@ impl App {
             };
             t.filter(|t| !me.knows(*t))
         };
+        // разделы сворачиваются: по щелчку на заголовке, а если всё не влезает —
+        // все, кроме первого, свёрнуты сами (щелчок раскрывает)
+        let avail_h = if compact() { Self::compact_bottom() - top_h() - 8.0 } else { uh() - top_h() - 20.0 } - 108.0;
+        let all_rows = items.iter().filter(|i| !matches!(i, Item::Head(_))).count();
+        let n_heads = items.len() - all_rows;
+        let crowded = all_rows as f32 * 30.0 + n_heads as f32 * 22.0 > avail_h;
+        let mut first = true;
+        let mut hide = false;
+        let mut shown: Vec<(Item, bool)> = Vec::new();
+        for it in items {
+            if let Item::Head(t) = it {
+                let default = crowded && !first;
+                first = false;
+                hide = default != self.collapsed.contains(t);
+                shown.push((it, hide));
+            } else if !hide {
+                shown.push((it, false));
+            }
+        }
+        let items: Vec<Item> = shown.iter().map(|(i, _)| match i {
+            Item::B(k) => Item::B(*k),
+            Item::I(k) => Item::I(*k),
+            Item::Dozer => Item::Dozer,
+            Item::U(k) => Item::U(*k),
+            Item::NukeBuy => Item::NukeBuy,
+            Item::NukeStrike => Item::NukeStrike,
+            Item::Head(t) => Item::Head(t),
+            Item::Market(m) => Item::Market(*m),
+        }).collect();
+        let folded: Vec<bool> = shown.iter().map(|(_, h)| *h).collect();
         let rows = items.iter().filter(|i| !matches!(i, Item::Head(_))).count();
         let heads = items.len() - rows;
         let row_h: f32 = if rows > 9 { 35.0 } else { 42.0 };
@@ -428,10 +589,17 @@ impl App {
             }
         }
         let mut y = r.y + top;
-        for it in items.iter() {
+        for (idx, it) in items.iter().enumerate() {
             if let Item::Head(title) = it {
-                self.gfx.text(title, r.x + 14.0, y + 16.0, 13, GILT_DIM, true);
-                draw_line(r.x + 20.0 + self.gfx.text_w(title, 13, true), y + 11.0, r.x + w - 14.0, y + 11.0, 1.0, alpha(GILT_DIM, 0.5));
+                let fold = folded[idx];
+                let label = format!("{} {title}", if fold { "▸" } else { "▾" });
+                let hr = Rect::new(r.x + 10.0, y, w - 20.0, head_h);
+                let hov = hr.contains(mouse());
+                self.gfx.text(&label, r.x + 14.0, y + 16.0, 13, if hov { GILT } else { GILT_DIM }, true);
+                draw_line(r.x + 20.0 + self.gfx.text_w(&label, 13, true), y + 11.0, r.x + w - 14.0, y + 11.0, 1.0, alpha(GILT_DIM, 0.5));
+                if clicked(hr) {
+                    fr.actions.push(Action::Collapse(title));
+                }
                 y += head_h;
                 continue;
             }
@@ -441,11 +609,13 @@ impl App {
                 // строка рынка: склад и две кнопки
                 let m = *m;
                 draw_rectangle(rr.x, rr.y, rr.w, rr.h, Color::new(0.07, 0.12, 0.19, 1.0));
-                let buy = GameState::market_price(m, true) * 10;
-                let sell = GameState::market_price(m, false) * 10;
+                let buy = st.market_deal(m, 10).0;
+                let sell = st.market_deal(m, -10).0.max(1);
+                let lvl = st.market_level(m);
                 let name = if m == buildastrat_core::defs::Material::Food { "Еда" } else { m.name() };
                 self.gfx.text(&format!("{name} · {}", me.stock.get(m)), rr.x + 10.0, rr.y + rr.h / 2.0 - 2.0, 14, TEXT, true);
-                self.gfx.text(&format!("10 шт: купить {buy}, продать {sell}"), rr.x + 10.0, rr.y + rr.h / 2.0 + 12.0, 11, TEXT_DIM, false);
+                let trend = if lvl > 104 { format!(" · цены {lvl}% ↑") } else if lvl < 96 { format!(" · цены {lvl}% ↓") } else { String::new() };
+                self.gfx.text(&format!("10 шт: купить {buy}, продать {sell}{trend}"), rr.x + 10.0, rr.y + rr.h / 2.0 + 12.0, 11, if lvl > 104 { BAD } else if lvl < 96 { GOOD } else { TEXT_DIM }, false);
                 let bw = 50.0;
                 let b1 = Rect::new(rr.x + rr.w - bw * 2.0 - 6.0, rr.y + 3.0, bw, rr.h - 6.0);
                 let b2 = Rect::new(rr.x + rr.w - bw - 2.0, rr.y + 3.0, bw, rr.h - 6.0);
@@ -461,6 +631,9 @@ impl App {
                     fr.tooltip = vec![
                         (format!("{} на мировом рынке", m.name()), GILT),
                         (format!("Купить 10 — {buy} денег, продать 10 — {sell} денег"), TEXT),
+                        (format!("Цены сейчас: {}% от обычных", lvl), TEXT),
+                        ("Живой рынок: крупная покупка поднимает цену, распродажа роняет;".into(), TEXT_DIM),
+                        ("за несколько ходов цены возвращаются к обычным.".into(), TEXT_DIM),
                         ("Рынок покупает дешевле, чем продаёт. Сделка выполняется вместе с ходом.".into(), TEXT_DIM),
                     ];
                 }
@@ -481,6 +654,7 @@ impl App {
                         Requirement::OnDeposit => tip.push(("Требует: залежь (железо, уголь, уран)".into(), TEXT)),
                         Requirement::Coastal => tip.push(("Требует: побережье моря".into(), WATER)),
                         Requirement::Fertile => tip.push(("Требует: равнина или река".into(), GOOD)),
+                        Requirement::Downtown => tip.push(("Требует: центр города — рядом с мэрией или городом".into(), GILT)),
                         Requirement::None => {}
                     }
                     if d.workers > 0 {
@@ -508,8 +682,19 @@ impl App {
                     buildastrat_core::state::NUKE_COST,
                     vec![
                         ("Ядерная ракета".into(), GILT),
-                        (format!("{} денег и {} топлива; нужна работающая шахта", buildastrat_core::state::NUKE_COST, buildastrat_core::state::NUKE_FUEL), TEXT),
-                        (format!("На складе: {}", me.nukes), TEXT_DIM),
+                        (
+                            format!(
+                                "{} денег, {} топлива, {} урана, {} стали; нужна работающая шахта",
+                                buildastrat_core::state::NUKE_COST,
+                                buildastrat_core::state::NUKE_FUEL,
+                                buildastrat_core::state::NUKE_URANIUM,
+                                buildastrat_core::state::NUKE_STEEL
+                            ),
+                            TEXT,
+                        ),
+                        (format!("Сборка — {} хода", buildastrat_core::state::NUKE_ASSEMBLY), TEXT),
+                        (format!("На складе: {}, в сборке: {}", me.nukes, me.assembling.len()), TEXT_DIM),
+                        ("Удар по державе с ракетами — ответный удар по вашей столице".into(), BAD),
                     ],
                 ),
                 Item::NukeStrike => (
@@ -527,7 +712,10 @@ impl App {
                     let d = k.def();
                     let mut tip = vec![(d.name.to_string(), GILT)];
                     tip.extend(self.gfx.wrap(d.desc, 14, 300.0).into_iter().map(|l| (l, TEXT)));
-                    tip.push((format!("ОЗ {}  Атака {}  Защита {}  Дальность {}", d.hp, d.atk, d.def, d.range), TEXT));
+                    tip.push((format!("ОЗ {}  Атака {}  Бронебойность {}  Защита {}  Дальность {}", d.hp, d.atk, d.pierce, d.def, d.range), TEXT));
+                    if d.armored {
+                        tip.push(("Бронированный: пехота его почти не пробивает; в лесу, холмах и городе слабее".into(), TEXT_DIM));
+                    }
                     tip.push((format!("Ход {}  Содержание {}$/ход", fmt_moves(d.moves), d.upkeep), TEXT));
                     tip.push((if d.needs_base { "Ставится рядом с военной базой" } else { "Ставится рядом с мэрией или базой" }.into(), TEXT_DIM));
                     (Tool::Unit(*k), d.name, d.cost, tip)
@@ -598,7 +786,7 @@ impl App {
                     let mat = if d.steel > 0 { format!("{} стали", d.steel) } else { format!("{} снар.", d.equipment) };
                     self.gfx.text(&format!("Атк {} · Защ {} · Ход {} · {} чел. · {mat}", d.atk, d.def, fmt_moves(d.moves), d.recruits), rr.x + 44.0, sy, 11, TEXT_DIM, false);
                 }
-                Item::NukeBuy => self.gfx.text(&format!("на складе: {}", me.nukes), rr.x + 44.0, sy, 11, TEXT_DIM, false),
+                Item::NukeBuy => self.gfx.text(&format!("на складе: {} · в сборке: {}", me.nukes, me.assembling.len()), rr.x + 44.0, sy, 11, TEXT_DIM, false),
                 Item::NukeStrike => self.gfx.text("выбрать цель на карте", rr.x + 44.0, sy, 11, TEXT_DIM, false),
                 _ => self.gfx.text("клетка", rr.x + 44.0, sy, 11, TEXT_DIM, false),
             }
@@ -772,7 +960,7 @@ impl App {
         let (c, rad) = Self::end_turn_anchor();
         let my = self.my_turn_in(st);
         let ready_units = self.backend.viewer().map_or(0, |v| st.units.values().filter(|u| u.owner == v && u.moves > 0 && !u.attacked).count());
-        let (title, sub) = if st.winner.is_some() {
+        let (title, sub) = if st.is_over() {
             ("ИГРА ОКОНЧЕНА".to_string(), String::new())
         } else if my {
             let key = key_name(self.settings.keys.get(Bind::EndTurn));
@@ -906,7 +1094,14 @@ impl App {
                 self.gfx.text(&title, tx, r.y + 30.0, 20, GILT, true);
                 self.gfx.text(&st.players[u.owner as usize].name, tx, r.y + 48.0, 13, col, false);
                 self.bar(tx, r.y + 58.0, 150.0, u.hp, d.hp, "ОЗ");
-                self.gfx.text(&format!("Ход: {}/{}   Атака {}   Защита {}   Дал. {}", fmt_moves(u.moves), fmt_moves(d.moves), d.atk, d.def, d.range), tx, r.y + 92.0, 13, TEXT, false);
+                let rank = match u.xp {
+                    0..=1 => "",
+                    2..=4 => " · ветеран",
+                    _ => " · элита",
+                };
+                let dug = st.entrenchment(u);
+                let dig = if dug > 0 { format!(" · окоп +{dug}") } else { String::new() };
+                self.gfx.text(&format!("Ход: {}/{}   Атк {}/{}   Защ {}{rank}{dig}", fmt_moves(u.moves), fmt_moves(d.moves), d.atk, d.pierce, st.defense_value(u)), tx, r.y + 92.0, 13, TEXT, false);
                 let hint = if Some(u.owner) != viewer {
                     "Чужой юнит"
                 } else if !my_turn {
@@ -942,6 +1137,21 @@ impl App {
                         }
                     } else if st.check_sabotage(u.owner, id).is_ok() && self.gfx.button(br, "Уничтожить сети", true) {
                         fr.actions.push(Action::Cmd(Command::Sabotage { unit: id }));
+                    } else if st.players[u.owner as usize].old_capital.is_some_and(|h| st.map.dist(h, u.hex) <= 1) {
+                        let ok = st.check_rebuild_capital(u.owner);
+                        if self.gfx.button(br, "Восстановить мэрию", ok.is_ok()) {
+                            fr.actions.push(Action::Cmd(Command::RebuildCapital));
+                        }
+                        if br.contains(mouse()) {
+                            let mut tip = vec![
+                                ("Восстановить мэрию".into(), GILT),
+                                (format!("{} денег и {} стали; столица снова постоянная", buildastrat_core::war::REBUILD_COST, buildastrat_core::war::REBUILD_STEEL), TEXT),
+                            ];
+                            if let Err(e) = ok {
+                                tip.push((e, BAD));
+                            }
+                            fr.tooltip = tip;
+                        }
                     }
                     // груз транспорта: высадка
                     for (n, c) in u.cargo.iter().enumerate() {
@@ -993,6 +1203,33 @@ impl App {
                         fr.actions.push(Action::Cmd(Command::Demolish { hex: b.hex, slot: b.slot }));
                     }
                 }
+                // столица: где правительство и можно ли перенести
+                if let Some(v) = viewer.filter(|v| *v == b.owner && b.kind.is_city()) {
+                    let me = &st.players[v as usize];
+                    let br = Rect::new(r.x + r.w - 190.0, r.y + r.h - 38.0, 178.0, 28.0);
+                    if me.city_hall == b.hex {
+                        let t = if me.temp_since.is_some() { "временная столица" } else { "столица" };
+                        self.gfx.text(t, r.x + r.w - 12.0 - self.gfx.text_w(t, 13, true), r.y + r.h - 18.0, 13, GILT, true);
+                    } else if me.temp_since.is_some() && b.kind == BuildingKind::Town {
+                        let ok = st.check_move_capital(v, b.hex);
+                        if self.gfx.button(br, "Перенести столицу", ok.is_ok() && my_turn) {
+                            fr.actions.push(Action::Cmd(Command::MoveCapital { hex: b.hex }));
+                        }
+                        if br.contains(mouse()) {
+                            let mut tip = vec![("Перенести временную столицу сюда".into(), GILT), (format!("{} денег; отсчёт до постоянной начнётся заново", buildastrat_core::war::MOVE_CAPITAL_COST), TEXT)];
+                            if let Err(e) = ok {
+                                tip.push((e, BAD));
+                            }
+                            fr.tooltip = tip;
+                        }
+                    }
+                }
+                if b.kind == BuildingKind::Mine {
+                    if let Some((dep, mined)) = st.map.get(b.hex).and_then(|t| t.deposit.map(|d| (d, t.mined))) {
+                        let left = dep.capacity().saturating_sub(mined);
+                        self.gfx.text(&format!("Запасы: {left} из {}", dep.capacity()), r.x + r.w - 150.0, r.y + 30.0, 12, if left < 30 { BAD } else { TEXT_DIM }, false);
+                    }
+                }
             }
             Selection::Tile(h) => {
                 let Some(t) = st.map.get(h) else { return };
@@ -1017,6 +1254,20 @@ impl App {
                 if t.oil {
                     info.push("Месторождение нефти".to_string());
                 }
+                if let Some(dep) = t.deposit {
+                    info.push(format!("{}: запасы {} из {}", dep.name(), dep.capacity().saturating_sub(t.mined), dep.capacity()));
+                }
+                if let (Some(v), Some(i)) = (viewer, st.map.index(h)) {
+                    if self.fog_state(st, i) == 1 {
+                        match st.seen_ago(v, i) {
+                            Some(n) => info.push(format!("Вне наблюдения: так было {n} х. назад")),
+                            None => info.push("Вне наблюдения: показано последнее увиденное".into()),
+                        }
+                    }
+                    if st.players[v as usize].old_capital == Some(h) {
+                        info.push("Руины вашей мэрии".into());
+                    }
+                }
                 if st.map.near_water(h) && t.terrain.buildable() {
                     info.push("Рядом водоём (можно насос)".into());
                 }
@@ -1026,7 +1277,7 @@ impl App {
                     Some(c) => format!("Стоимость хода {}, защита +{}", fmt_moves(c), t.terrain.defense_bonus()),
                     None => "Непроходимо".into(),
                 });
-                for l in info {
+                for l in info.into_iter().take(4) {
                     self.gfx.text(&l, tx, y, 13, TEXT, false);
                     y += 18.0;
                 }
@@ -1185,7 +1436,7 @@ impl App {
 
     // ---------- оверлеи ----------
 
-    fn modal(&self, w: f32, h: f32) -> Rect {
+    pub fn modal(&self, w: f32, h: f32) -> Rect {
         draw_rectangle(0.0, 0.0, uw(), uh(), Color::new(0.0, 0.02, 0.05, 0.72));
         let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
         panel(r);
@@ -1203,13 +1454,53 @@ impl App {
         }
     }
 
-    fn draw_victory(&self, st: &GameState, w: u8, fr: &mut Frame) {
-        let r = self.modal(460.0, 200.0);
-        let pl = &st.players[w as usize];
-        self.gfx.text_c("ПОБЕДА", r.x + r.w / 2.0, r.y + 40.0, 28, GILT, true);
-        self.gfx.text_c(&pl.name, r.x + r.w / 2.0, r.y + 84.0, 26, rgb(pl.color), true);
-        self.gfx.text_c(&format!("Ходов сыграно: {}", st.turn), r.x + r.w / 2.0, r.y + 116.0, 14, TEXT_DIM, false);
-        if self.gfx.button(Rect::new(r.x + r.w / 2.0 - 100.0, r.y + 142.0, 200.0, 36.0), "В главное меню", true) {
+    fn draw_victory(&self, st: &GameState, w: Option<u8>, fr: &mut Frame) {
+        use buildastrat_core::war::VictoryReason;
+        let reason = st.outcome.as_ref().map(|o| o.reason);
+        let winners: Vec<u8> = st.outcome.as_ref().map_or(w.into_iter().collect(), |o| o.winners.clone());
+        let table = reason == Some(VictoryReason::Date);
+        let alive: Vec<u8> = (0..st.players.len() as u8).filter(|p| !st.players[*p as usize].defeated).collect();
+        let h = 230.0 + if table { alive.len() as f32 * 24.0 + 30.0 } else { 0.0 } + if winners.len() > 1 { 30.0 * (winners.len() - 1) as f32 } else { 0.0 };
+        let r = self.modal(520.0, h);
+        let viewer = self.backend.viewer();
+        let (title, col) = match reason {
+            Some(VictoryReason::NuclearWinter) => ("ЯДЕРНАЯ ЗИМА", BAD),
+            _ if viewer.is_some_and(|v| winners.contains(&v)) => ("ПОБЕДА", GILT),
+            _ if viewer.is_some() && !winners.is_empty() => ("ПОРАЖЕНИЕ", BAD),
+            _ => ("ПАРТИЯ ОКОНЧЕНА", GILT),
+        };
+        self.gfx.text_c(title, r.x + r.w / 2.0, r.y + 40.0, 28, col, true);
+        let mut y = r.y + 74.0;
+        if let Some(rs) = reason {
+            self.gfx.text_c(rs.name(), r.x + r.w / 2.0, y, 15, TEXT, false);
+            y += 32.0;
+        }
+        if winners.is_empty() {
+            for l in self.gfx.wrap("Пепел закрыл солнце, урожаи погибли. В ядерной войне не бывает победителей.", 14, r.w - 60.0) {
+                self.gfx.text_c(&l, r.x + r.w / 2.0, y, 14, TEXT_DIM, false);
+                y += 20.0;
+            }
+        }
+        for p in &winners {
+            let pl = &st.players[*p as usize];
+            self.gfx.text_c(&pl.name, r.x + r.w / 2.0, y + 6.0, 24, rgb(pl.color), true);
+            y += 30.0;
+        }
+        if table {
+            y += 8.0;
+            self.gfx.text(&format!("Очки в {} году", st.year()), r.x + 40.0, y, 14, GILT, true);
+            y += 22.0;
+            let mut rows: Vec<(i64, u8)> = st.outcome.as_ref().map_or(Vec::new(), |o| o.scores.iter().map(|(p, s)| (*s, *p)).collect());
+            rows.sort_by(|a, b| b.cmp(a));
+            for (sc, p) in rows {
+                let pl = &st.players[p as usize];
+                self.gfx.text(&pl.name, r.x + 40.0, y, 14, rgb(pl.color), true);
+                self.gfx.text(&format!("{sc}  (престиж {})", pl.prestige), r.x + 260.0, y, 14, TEXT, false);
+                y += 24.0;
+            }
+        }
+        self.gfx.text_c(&format!("Ходов сыграно: {} · {} год", st.turn, st.year()), r.x + r.w / 2.0, r.y + r.h - 70.0, 13, TEXT_DIM, false);
+        if self.gfx.button(Rect::new(r.x + r.w / 2.0 - 100.0, r.y + r.h - 52.0, 200.0, 36.0), "В главное меню", true) {
             fr.actions.push(Action::Request(Request::ToMenu));
         }
     }
@@ -1244,7 +1535,14 @@ impl App {
             ("Население: дома дают жителей; жители платят налоги, работают и идут в армию.", TEXT),
             ("Юниты лечатся только в клетке опорного пункта (с дорогой) или базы; лечение тратит снаряжение.", TEXT),
             ("Колонисты основывают новые города; сети можно тянуть и по чужой земле.", TEXT),
-            ("Цель: разрушить мэрию противника.", GOOD),
+            ("", TEXT),
+            ("Война и мир (реалистичные правила)", GILT),
+            ("Войну объявляют в окне дипломатии; нападение без объявления — с тяжёлыми последствиями.", TEXT),
+            ("Пакт о ненападении можно денонсировать: он действует ещё 3 хода. Нарушение — вероломство.", TEXT),
+            ("Потеря мэрии не конец: столица переезжает в город. Нет городов — воюют партизаны.", TEXT),
+            ("Воля к сопротивлению на нуле — капитуляция. Мир заключают по военному счёту.", TEXT),
+            ("Победа: противники капитулировали, победа коалиции, экономика или очки к концу эпохи.", GOOD),
+            ("Ядерная зима (слишком много ударов) — проигрывают все.", BAD),
         ]
         .into_iter()
         .map(|(a, c)| (a.to_string(), c))

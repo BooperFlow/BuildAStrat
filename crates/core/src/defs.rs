@@ -72,6 +72,14 @@ impl Deposit {
         }
     }
 
+    /// Запасы залежи (единиц сырья).
+    pub fn capacity(self) -> u16 {
+        match self {
+            Deposit::Iron | Deposit::Coal => 240,
+            Deposit::Uranium => 90,
+        }
+    }
+
     pub fn material(self) -> Material {
         match self {
             Deposit::Iron => Material::Ore,
@@ -242,6 +250,14 @@ pub enum BuildingKind {
     Farm,
     /// Рыбный промысел на побережье.
     Fishery,
+    /// Угольная ТЭС.
+    CoalPlant,
+    /// Небоскрёб: много жителей в центре города.
+    Skyscraper,
+    /// Система противоракетной обороны.
+    Abm,
+    /// ДОТ: укрепление для войск в клетке.
+    Bunker,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,6 +271,8 @@ pub enum Requirement {
     Coastal,
     /// Плодородная земля: равнина или клетка с рекой.
     Fertile,
+    /// Центр города: рядом с городом или мэрией.
+    Downtown,
 }
 
 #[derive(Debug)]
@@ -323,7 +341,7 @@ const BASE: BuildingDef = BuildingDef {
 
 const CITY_HALL: BuildingDef = BuildingDef {
     name: "Мэрия",
-    desc: "Центр управления: доход, немного энергии, продовольствия и стали (кустарное производство — хватит на первый завод). Строить можно в 3 клетках от мэрии. Потеря мэрии — поражение.",
+    desc: "Центр управления: доход, немного энергии, продовольствия и стали (кустарное производство — хватит на первый завод). Строить можно в 3 клетках от мэрии. Если мэрию разрушат, столица переедет в другой город, а воля к сопротивлению упадёт (в классических правилах — поражение).",
     hp: 60,
     defense: 6,
     power_out: 4,
@@ -505,13 +523,65 @@ const MISSILE_SILO: BuildingDef = BuildingDef {
 const HOUSING: BuildingDef = BuildingDef {
     name: "Жилой дом",
     desc: "Дом на 5 жителей (с энергией и водой; без них — на 2). Жители платят налоги и работают в зданиях.",
-    cost: 40,
+    cost: 60,
     power_in: 1,
     water_in: 1,
     money: 2,
     money_idle: 1,
     priority: 7,
     housing: 5,
+    ..BASE
+};
+const COAL_PLANT: BuildingDef = BuildingDef {
+    name: "Угольная ТЭС",
+    desc: "Электростанция на угле из рудников: 10 энергии за 1 уголь в ход. Дымит.",
+    cost: 80,
+    hp: 16,
+    power_out: 10,
+    priority: 2,
+    workers: 2,
+    steel: 12,
+    io: &[(Material::Coal, -1)],
+    ..BASE
+};
+const SKYSCRAPER: BuildingDef = BuildingDef {
+    name: "Небоскрёб",
+    desc: "Высотный дом на 30 жителей в центре города (рядом с мэрией или городом). Без энергии лифты стоят — вмещает лишь пятую часть.",
+    cost: 260,
+    hp: 30,
+    power_in: 5,
+    water_in: 3,
+    money: 4,
+    money_idle: 1,
+    priority: 7,
+    housing: 30,
+    steel: 45,
+    req: Requirement::Downtown,
+    tech: Some(Tech::HighRise),
+    ..BASE
+};
+const ABM: BuildingDef = BuildingDef {
+    name: "ПРО",
+    desc: "Противоракетная оборона: перехватывает ядерные ракеты, летящие в радиус 5 клеток (шанс 35%, несколько систем складываются). Неудачи копятся: каждый промах повышает шанс следующего перехвата.",
+    cost: 180,
+    hp: 20,
+    defense: 4,
+    power_in: 3,
+    priority: 4,
+    workers: 2,
+    steel: 30,
+    tech: Some(Tech::MissileDefense),
+    ..BASE
+};
+const BUNKER: BuildingDef = BuildingDef {
+    name: "ДОТ",
+    desc: "Долговременная огневая точка: свои войска в этой клетке получают +3 к защите. Можно ставить на своей дороге далеко от городов.",
+    cost: 50,
+    hp: 30,
+    defense: 8,
+    priority: 9,
+    steel: 15,
+    tech: Some(Tech::Fortification),
     ..BASE
 };
 const OFFICE: BuildingDef = BuildingDef {
@@ -606,8 +676,9 @@ const MILITARY_BASE: BuildingDef = BuildingDef {
 
 impl BuildingKind {
     /// Что продаётся в магазине.
-    pub const SHOP: [BuildingKind; 20] = [
+    pub const SHOP: [BuildingKind; 24] = [
         BuildingKind::Housing,
+        BuildingKind::Skyscraper,
         BuildingKind::Farm,
         BuildingKind::Fishery,
         BuildingKind::ResearchLab,
@@ -620,13 +691,16 @@ impl BuildingKind {
         BuildingKind::Port,
         BuildingKind::Office,
         BuildingKind::SolarPlant,
+        BuildingKind::CoalPlant,
         BuildingKind::PowerPlant,
         BuildingKind::WaterPump,
         BuildingKind::OilWell,
         BuildingKind::Refinery,
         BuildingKind::MilitaryBase,
+        BuildingKind::Bunker,
         BuildingKind::NuclearPlant,
         BuildingKind::MissileSilo,
+        BuildingKind::Abm,
     ];
 
     pub fn def(self) -> &'static BuildingDef {
@@ -653,6 +727,10 @@ impl BuildingKind {
             BuildingKind::Port => &PORT,
             BuildingKind::Farm => &FARM,
             BuildingKind::Fishery => &FISHERY,
+            BuildingKind::CoalPlant => &COAL_PLANT,
+            BuildingKind::Skyscraper => &SKYSCRAPER,
+            BuildingKind::Abm => &ABM,
+            BuildingKind::Bunker => &BUNKER,
         }
     }
 
@@ -669,6 +747,7 @@ pub enum UnitKind {
     Tank,
     Artillery,
     Settlers,
+    AntiTank,
     PatrolBoat,
     Transport,
     Destroyer,
@@ -708,6 +787,10 @@ pub struct UnitDef {
     pub capacity: usize,
     /// Скрытный: враг видит только вплотную.
     pub stealth: bool,
+    /// Бронебойность: сила удара по бронированным целям.
+    pub pierce: i32,
+    /// Бронированная цель (танки, БТР, крупные корабли).
+    pub armored: bool,
 }
 
 const LAND: UnitDef = UnitDef {
@@ -731,11 +814,13 @@ const LAND: UnitDef = UnitDef {
     steel: 0,
     capacity: 0,
     stealth: false,
+    pierce: 0,
+    armored: false,
 };
 
 const INFANTRY: UnitDef = UnitDef {
     name: "Пехота",
-    desc: "Дешёвая и универсальная. Покупается у мэрии или базы.",
+    desc: "Дешёвая и универсальная, сильна в обороне (окопы, лес, город). Танк ей почти не пробить — против брони нужны ПТО, артиллерия или свои танки.",
     cost: 30,
     hp: 10,
     atk: 4,
@@ -754,6 +839,8 @@ const INFANTRY: UnitDef = UnitDef {
     steel: 0,
     capacity: 0,
     stealth: false,
+    pierce: 1,
+    armored: false,
 };
 const APC: UnitDef = UnitDef {
     name: "БТР",
@@ -776,6 +863,8 @@ const APC: UnitDef = UnitDef {
     steel: 0,
     capacity: 0,
     stealth: false,
+    pierce: 3,
+    armored: true,
 };
 const TANK: UnitDef = UnitDef {
     name: "Танк",
@@ -798,10 +887,12 @@ const TANK: UnitDef = UnitDef {
     steel: 0,
     capacity: 0,
     stealth: false,
+    pierce: 8,
+    armored: true,
 };
 const ARTILLERY: UnitDef = UnitDef {
     name: "Артиллерия",
-    desc: "Бьёт на 2 клетки без ответного огня. Слабая защита.",
+    desc: "Бьёт на 2 клетки; отвечает огнём на обстрел своих в радиусе (контрбатарейная борьба). Слабая защита.",
     cost: 75,
     hp: 8,
     atk: 8,
@@ -820,6 +911,8 @@ const ARTILLERY: UnitDef = UnitDef {
     steel: 0,
     capacity: 0,
     stealth: false,
+    pierce: 4,
+    armored: false,
 };
 
 const SETTLERS: UnitDef = UnitDef {
@@ -843,8 +936,26 @@ const SETTLERS: UnitDef = UnitDef {
     steel: 0,
     capacity: 0,
     stealth: false,
+    pierce: 0,
+    armored: false,
 };
 
+const ANTI_TANK: UnitDef = UnitDef {
+    name: "Противотанковая пушка",
+    desc: "Дешёвое и смертельно опасное для танков орудие. Против пехоты слабое. Покупается у военной базы.",
+    cost: 50,
+    hp: 8,
+    atk: 2,
+    def: 3,
+    pierce: 11,
+    moves: 4,
+    upkeep: 1,
+    needs_base: true,
+    sight: 2,
+    tech: Some(Tech::AntiTank),
+    equipment: 4,
+    ..LAND
+};
 const PATROL_BOAT: UnitDef = UnitDef {
     name: "Катер",
     desc: "Быстрый прибрежный катер. Только мелководье.",
@@ -859,6 +970,8 @@ const PATROL_BOAT: UnitDef = UnitDef {
     naval: true,
     steel: 10,
     needs_base: true,
+    pierce: 3,
+    armored: false,
     ..LAND
 };
 const TRANSPORT: UnitDef = UnitDef {
@@ -876,6 +989,8 @@ const TRANSPORT: UnitDef = UnitDef {
     steel: 15,
     capacity: 2,
     needs_base: true,
+    pierce: 0,
+    armored: false,
     ..LAND
 };
 const DESTROYER: UnitDef = UnitDef {
@@ -896,6 +1011,8 @@ const DESTROYER: UnitDef = UnitDef {
     deep: true,
     steel: 25,
     needs_base: true,
+    pierce: 7,
+    armored: true,
     ..LAND
 };
 const SUBMARINE: UnitDef = UnitDef {
@@ -915,6 +1032,8 @@ const SUBMARINE: UnitDef = UnitDef {
     steel: 25,
     stealth: true,
     needs_base: true,
+    pierce: 9,
+    armored: false,
     ..LAND
 };
 const CRUISER: UnitDef = UnitDef {
@@ -935,12 +1054,15 @@ const CRUISER: UnitDef = UnitDef {
     deep: true,
     steel: 45,
     needs_base: true,
+    pierce: 10,
+    armored: true,
     ..LAND
 };
 
 impl UnitKind {
-    pub const SHOP: [UnitKind; 10] = [
+    pub const SHOP: [UnitKind; 11] = [
         UnitKind::Infantry,
+        UnitKind::AntiTank,
         UnitKind::Apc,
         UnitKind::Tank,
         UnitKind::Artillery,
@@ -959,6 +1081,7 @@ impl UnitKind {
             UnitKind::Tank => &TANK,
             UnitKind::Artillery => &ARTILLERY,
             UnitKind::Settlers => &SETTLERS,
+            UnitKind::AntiTank => &ANTI_TANK,
             UnitKind::PatrolBoat => &PATROL_BOAT,
             UnitKind::Transport => &TRANSPORT,
             UnitKind::Destroyer => &DESTROYER,

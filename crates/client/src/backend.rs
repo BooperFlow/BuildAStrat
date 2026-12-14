@@ -70,14 +70,14 @@ impl Backend {
     pub fn local(cfg: &GameConfig) -> Self {
         let mut state = Box::new(GameState::new(cfg));
         let ev = state.run_ai();
-        let view = Box::new(state.projected(state.current));
+        let view = Box::new(state.projected(state.current).into_view(state.current));
         Backend::Local { state, view, inbox: vec![Feedback::Events(ev)], speed: 1.0 }
     }
 
     /// Пересчитать то, что видит игрок (после прямых правок состояния).
     pub fn refresh_view(&mut self) {
         if let Backend::Local { state, view, .. } = self {
-            **view = state.projected(state.current);
+            **view = state.projected(state.current).into_view(state.current);
         }
     }
 
@@ -95,7 +95,7 @@ impl Backend {
             p.away = false;
         }
         let ev = state.run_ai();
-        let view = Box::new(state.projected(state.current));
+        let view = Box::new(state.projected(state.current).into_view(state.current));
         Backend::Local { state: Box::new(state), view, inbox: vec![Feedback::Events(ev)], speed: 1.0 }
     }
 
@@ -169,7 +169,7 @@ impl Backend {
                     }
                     Err(e) => Feedback::Error(e),
                 });
-                **view = state.projected(state.current);
+                **view = state.projected(state.current).into_view(state.current);
             }
             Backend::Net(n) => n.send(ClientMsg::Command(cmd)),
         }
@@ -212,7 +212,7 @@ impl Backend {
                         inbox.push(Feedback::Events(ev));
                     }
                     let me = state.players.iter().position(|p| !p.ai).unwrap_or(0) as u8;
-                    **view = state.projected(me);
+                    **view = state.projected(me).into_view(me);
                 }
                 std::mem::take(inbox)
             }
@@ -287,7 +287,7 @@ impl Backend {
 
 fn spawn_conn(addr: String, name: String, token: Option<String>, password: String) -> Receiver<NetIn> {
     let (tx, rx) = channel();
-    let hello = ClientMsg::Hello { name, protocol: PROTOCOL_VERSION, token };
+    let hello = ClientMsg::Hello { name, protocol: PROTOCOL_VERSION, token, rules: buildastrat_core::protocol::rules_fingerprint() };
     thread::spawn(move || {
         let stream = (|| {
             let sa = addr.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("адрес не найден")?;

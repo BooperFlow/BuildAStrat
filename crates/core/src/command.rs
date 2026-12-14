@@ -1,10 +1,11 @@
 //! Команды игрока и игровые события. Это единственный способ изменить состояние,
 //! поэтому для мультиплеера достаточно пересылать `Command` и применять их на сервере.
 
-use crate::defs::{BuildingKind, Infra, Material, UnitKind};
+use crate::defs::{BuildingKind, Infra, Material, Stock, UnitKind};
 use crate::hex::Hex;
 use crate::state::{GameState, TradeOffer};
 use crate::tech::Tech;
+use crate::war::{PeaceTerms, VictoryReason};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -62,6 +63,24 @@ pub enum Command {
     AnswerTrade { from: u8, accept: bool },
     /// Отозвать своё предложение игроку `to`.
     CancelTrade { to: u8 },
+    /// Перенести временную столицу в свой город.
+    MoveCapital { hex: Hex },
+    /// Восстановить мэрию на руинах старой столицы.
+    RebuildCapital,
+    /// Объявить войну. `force` — подтверждено нарушение пакта или перемирия.
+    DeclareWar { on: u8, force: bool },
+    /// Предложить мир на условиях.
+    ProposePeace { to: u8, terms: PeaceTerms },
+    AnswerPeace { from: u8, accept: bool },
+    /// Пакт о ненападении.
+    ProposePact { to: u8 },
+    AnswerPact { from: u8, accept: bool },
+    /// Денонсировать пакт: он действует ещё несколько ходов.
+    DenouncePact { with: u8 },
+    /// Налоги (0–2) и военная экономика.
+    SetPolicy { tax: u8, war_economy: bool },
+    /// Ленд-лиз: отправить другой державе материалы и деньги (идут несколько ходов).
+    LendLease { to: u8, give: Stock, money: i64 },
 }
 
 impl Command {
@@ -93,6 +112,13 @@ impl Command {
             Command::Disembark { .. } => "высадка".into(),
             Command::MoveTo { .. } => "передвижение".into(),
             Command::AttackUnit { .. } => "атака".into(),
+            Command::MoveCapital { .. } => "перенос столицы".into(),
+            Command::RebuildCapital => "восстановление мэрии".into(),
+            Command::DeclareWar { .. } => "объявление войны".into(),
+            Command::ProposePeace { .. } | Command::AnswerPeace { .. } => "мирные переговоры".into(),
+            Command::ProposePact { .. } | Command::AnswerPact { .. } | Command::DenouncePact { .. } => "пакт о ненападении".into(),
+            Command::SetPolicy { .. } => "экономическая политика".into(),
+            Command::LendLease { .. } => "ленд-лиз".into(),
         }
     }
 }
@@ -139,6 +165,34 @@ pub enum GameEvent {
     TradeOffered { from: u8, to: u8 },
     TradeDone { from: u8, to: u8 },
     TradeDeclined { from: u8, to: u8 },
+    /// Мэрия потеряна — столица перенесена в город.
+    CapitalMoved { player: u8, hex: Hex },
+    /// Городов не осталось: правительство в изгнании, война партизанами.
+    GovernmentInExile { player: u8 },
+    /// Столица снова постоянная.
+    CapitalRestored { player: u8, hex: Hex },
+    Capitulated { player: u8, to: Option<u8> },
+    WarDeclared { by: u8, on: u8, surprise: bool },
+    /// Союзник вступил в войну на стороне жертвы.
+    AllyJoinsWar { ally: u8, against: u8 },
+    PeaceProposed { from: u8, to: u8 },
+    PeaceSigned { a: u8, b: u8, cities: usize, money: i64 },
+    PeaceDeclined { from: u8, to: u8 },
+    PactProposed { from: u8, to: u8 },
+    PactSigned { a: u8, b: u8 },
+    PactDeclined { from: u8, to: u8 },
+    PactDenounced { by: u8, with: u8, until: u32 },
+    /// Вероломное нарушение пакта или перемирия.
+    TreatyBroken { by: u8, with: u8 },
+    NukeIntercepted { owner: u8, target: Hex },
+    NukeRetaliation { player: u8, target: Hex },
+    NuclearWinterWarning { percent: u32 },
+    /// Партия окончена: причина и победители (пусто — проиграли все).
+    GameOver { reason: VictoryReason, winners: Vec<u8> },
+    /// Ленд-лиз прибыл.
+    AidArrived { from: u8, to: u8 },
+    /// Залежь выработана.
+    DepositExhausted { player: u8, hex: Hex },
 }
 
 impl GameEvent {
@@ -159,7 +213,13 @@ impl GameEvent {
             }
             GameEvent::UnitDestroyed { owner, kind, .. } => format!("Уничтожен юнит «{}» ({})", kind.def().name, name(owner)),
             GameEvent::BuildingDestroyed { owner, kind, .. } => format!("Разрушено «{}» ({})", kind.def().name, name(owner)),
-            GameEvent::PlayerDefeated { player } => format!("{} потерял мэрию и выбывает!", name(player)),
+            GameEvent::PlayerDefeated { player } => {
+                if st.victory.realistic {
+                    format!("{} выбывает из игры", name(player))
+                } else {
+                    format!("{} потерял мэрию и выбывает!", name(player))
+                }
+            }
             GameEvent::Victory { player } => format!("Победа: {}!", name(player)),
             GameEvent::TurnEnded { player, money, fuel } => {
                 format!("{}: итог хода {} $, {} топлива", name(player), signed(*money), signed(*fuel))
@@ -182,6 +242,44 @@ impl GameEvent {
             GameEvent::TradeOffered { from, to } => format!("{} предлагает обмен игроку {}", name(from), name(to)),
             GameEvent::TradeDone { from, to } => format!("Обмен состоялся: {} и {}", name(from), name(to)),
             GameEvent::TradeDeclined { from, to } => format!("{} отклонил обмен с {}", name(to), name(from)),
+            GameEvent::CapitalMoved { player, .. } => format!("{} потерял мэрию — столица временно перенесена в другой город", name(player)),
+            GameEvent::GovernmentInExile { player } => format!("У {} не осталось городов: правительство в изгнании, война продолжается партизанами", name(player)),
+            GameEvent::CapitalRestored { player, .. } => format!("{}: столица снова постоянная", name(player)),
+            GameEvent::Capitulated { player, to: Some(to) } => format!("{} капитулирует перед {}!", name(player), name(to)),
+            GameEvent::Capitulated { player, to: None } => format!("{} капитулирует!", name(player)),
+            GameEvent::WarDeclared { by, on, surprise: true } => format!("⚔ {} напал на {} без объявления войны!", name(by), name(on)),
+            GameEvent::WarDeclared { by, on, .. } => format!("⚔ {} объявил войну {}", name(by), name(on)),
+            GameEvent::AllyJoinsWar { ally, against } => format!("{} выполняет союзный долг и вступает в войну против {}", name(ally), name(against)),
+            GameEvent::PeaceProposed { from, to } => format!("{} предлагает мир {}", name(from), name(to)),
+            GameEvent::PeaceSigned { a, b, cities, money } => {
+                let mut s = format!("Мир между {} и {}", name(a), name(b));
+                if *cities > 0 {
+                    s += &format!(": передано городов — {cities}");
+                }
+                if *money != 0 {
+                    s += &format!(", репарации {}", money.abs());
+                }
+                s
+            }
+            GameEvent::PeaceDeclined { from, to } => format!("{} отверг мир с {}", name(to), name(from)),
+            GameEvent::PactProposed { from, to } => format!("{} предлагает {} пакт о ненападении", name(from), name(to)),
+            GameEvent::PactSigned { a, b } => format!("Пакт о ненападении: {} и {}", name(a), name(b)),
+            GameEvent::PactDeclined { from, to } => format!("{} отклонил пакт с {}", name(to), name(from)),
+            GameEvent::PactDenounced { by, with, until } => format!("{} денонсировал пакт с {} (действует до хода {until})", name(by), name(with)),
+            GameEvent::TreatyBroken { by, with } => format!("Вероломство: {} нарушил договор с {}!", name(by), name(with)),
+            GameEvent::NukeIntercepted { owner, .. } => format!("ПРО {} перехватила ядерную ракету!", name(owner)),
+            GameEvent::NukeRetaliation { player, .. } => format!("☢ Ответный удар: {} запускает ракету по агрессору!", name(player)),
+            GameEvent::NuclearWinterWarning { percent } => format!("☢ Учёные предупреждают: до ядерной зимы осталось немного ({percent}% порога)"),
+            GameEvent::GameOver { reason, winners } => {
+                let names: Vec<&str> = winners.iter().map(name).collect();
+                if names.is_empty() {
+                    format!("Партия окончена: {}", reason.name())
+                } else {
+                    format!("Партия окончена ({}): {}", reason.name(), names.join(", "))
+                }
+            }
+            GameEvent::AidArrived { from, to } => format!("Ленд-лиз от {} прибыл к {}", name(from), name(to)),
+            GameEvent::DepositExhausted { player, .. } => format!("{}: залежь выработана — рудник встал", name(player)),
             GameEvent::TileCaptured { by, from, buildings, .. } => {
                 if *buildings > 0 {
                     format!("{} захватил клетку у {} вместе с постройками ({})", name(by), name(from), buildings)

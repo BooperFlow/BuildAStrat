@@ -6,7 +6,7 @@
 //! приказ «атаковать» заставляет догнать цель. Экономика считается циклами.
 
 use crate::command::GameEvent;
-use crate::defs::{BuildingKind, Infra, Terrain};
+use crate::defs::{Infra, Terrain};
 use crate::hex::Hex;
 use crate::state::*;
 use std::cmp::Reverse;
@@ -21,7 +21,9 @@ pub const BOT_SECS: f32 = 5.0;
 /// Перезарядка между выстрелами (секунд).
 pub const COOLDOWN_SECS: f32 = 2.5;
 /// Скорость: клеток в секунду на единицу (очки хода / стоимость клетки).
-pub const SPEED: f32 = 0.35;
+pub const SPEED: f32 = 0.22;
+/// Развёртывание после остановки: первый выстрел не раньше чем через столько секунд.
+pub const DEPLOY_SECS: f32 = 0.6;
 
 fn hex_xy(h: Hex) -> (f32, f32) {
     h.to_pixel(1.0)
@@ -146,11 +148,13 @@ impl GameState {
         if (owner == p || self.is_ally(owner, p)) && !force {
             return Err(NEED_CONFIRM.into());
         }
+        self.check_hostile_act(p, owner, force)?;
+        let ev = self.open_hostilities(p, owner);
         let u = self.units.get_mut(&unit).unwrap();
         u.target = Some(target);
         u.path.clear();
         u.goal = None;
-        Ok(vec![])
+        Ok(ev)
     }
 
     fn target_hex(&self, t: Target) -> Option<(Hex, PlayerId)> {
@@ -162,7 +166,7 @@ impl GameState {
 
     /// Один шаг симуляции реального времени.
     pub fn tick(&mut self, dt: f32) -> Vec<GameEvent> {
-        if !self.is_realtime() || self.winner.is_some() {
+        if !self.is_realtime() || self.is_over() {
             return Vec::new();
         }
         let dt = dt.clamp(0.0, 0.5);
@@ -179,11 +183,12 @@ impl GameState {
         if self.bot_clock >= BOT_SECS {
             self.bot_clock = 0.0;
             for p in 0..self.players.len() as PlayerId {
-                if self.is_bot(p) && !self.players[p as usize].defeated && self.winner.is_none() {
+                if self.is_bot(p) && !self.players[p as usize].defeated && !self.is_over() {
                     ev.extend(crate::ai::take_turn(self, p));
                 }
             }
         }
+        ev.extend(self.check_eliminations());
         self.update_explored_pub();
         self.version += 1;
         ev
@@ -214,6 +219,10 @@ impl GameState {
                 match self.target_hex(t) {
                     Some((th, _)) if self.map.dist(hex, th) <= range => {
                         let u = self.units.get_mut(&id).unwrap();
+                        if u.is_moving() {
+                            // остановиться и развернуться: огонь только стоя
+                            u.cooldown = u.cooldown.max(DEPLOY_SECS);
+                        }
                         u.path.clear();
                         u.goal = None;
                         continue;
@@ -253,6 +262,9 @@ impl GameState {
                     u.path.remove(0);
                 } else {
                     u.goal = None;
+                }
+                if !u.is_moving() {
+                    u.cooldown = u.cooldown.max(DEPLOY_SECS);
                 }
                 next
             } else {
@@ -338,14 +350,16 @@ impl GameState {
             }
             let u = self.units[&id].clone();
             let d = u.kind.def();
-            if d.atk <= 0 {
+            // стреляют только стоя
+            if d.atk <= 0 || u.is_moving() {
                 continue;
             }
             // явная цель в радиусе или ближайший враг
             let explicit = u.target.and_then(|t| self.target_hex(t).filter(|(h, _)| self.map.dist(u.hex, *h) <= d.range).map(|_| t));
             let target = explicit.or_else(|| {
                 let vis = &vis_all[u.owner as usize];
-                let enemy = |o: PlayerId| o != u.owner && !self.is_ally(o, u.owner);
+                // огонь — только по тем, с кем идёт война
+                let enemy = |o: PlayerId| o != u.owner && self.at_war(o, u.owner);
                 let seen = |h: Hex| self.map.index(h).is_some_and(|i| vis[i]);
                 let unit = self
                     .units
@@ -375,12 +389,14 @@ impl GameState {
             Target::Unit(tid) => {
                 let Some(tu) = self.units.get(&tid).cloned() else { return };
                 let td = tu.kind.def();
-                let dmg = damage(d.atk, td.def + bonus(tu.hex), u.hp, d.hp);
+                let _ = bonus;
+                let dmg = damage(self.strike_value(u, Some(tu.kind), tu.hex), self.defense_value(&tu), u.hp, d.hp);
                 let friendly = tu.owner == u.owner || self.is_ally(tu.owner, u.owner);
                 self.note_attack(u.owner, tu.owner);
                 ev.push(GameEvent::Attack { attacker: u.owner, unit: u.kind, target: td.name.into(), damage: dmg, retaliation: 0, hex: tu.hex, from: u.hex, friendly });
                 if tu.hp - dmg <= 0 {
                     self.remove_unit(tid);
+                    self.on_unit_lost(tu.owner, tu.kind, Some(u.owner), Some(u.id));
                     ev.push(GameEvent::UnitDestroyed { owner: tu.owner, kind: tu.kind, hex: tu.hex });
                 } else {
                     self.units.get_mut(&tid).unwrap().hp -= dmg;
@@ -389,16 +405,14 @@ impl GameState {
             Target::Building(bid) => {
                 let Some(b) = self.buildings.get(&bid).cloned() else { return };
                 let bd = b.kind.def();
-                let dmg = damage(d.atk, bd.defense, u.hp, d.hp);
+                let dmg = damage(self.strike_value(u, None, b.hex), bd.defense, u.hp, d.hp);
                 let friendly = b.owner == u.owner || self.is_ally(b.owner, u.owner);
                 self.note_attack(u.owner, b.owner);
                 ev.push(GameEvent::Attack { attacker: u.owner, unit: u.kind, target: format!("«{}»", bd.name), damage: dmg, retaliation: 0, hex: b.hex, from: u.hex, friendly });
                 if b.hp - dmg <= 0 {
                     self.remove_building(bid);
                     ev.push(GameEvent::BuildingDestroyed { owner: b.owner, kind: b.kind, hex: b.hex });
-                    if b.kind == BuildingKind::CityHall {
-                        ev.extend(self.defeat(b.owner));
-                    }
+                    ev.extend(self.on_building_lost(&b, Some(u.owner)));
                     self.recompute_territory();
                 } else {
                     self.buildings.get_mut(&bid).unwrap().hp -= dmg;
@@ -452,5 +466,42 @@ mod tests {
         assert!(st.turn > 20);
         assert!(st.units.values().all(|u| u.pos.is_some() || u.aboard.is_some()));
         println!("RTS: ход {}, атак {attacks}, победитель {:?}", st.turn, st.winner);
+    }
+
+    #[test]
+    fn units_fire_only_when_standing_and_only_at_war() {
+        let mut st = rt(vec![PlayerSetup::human("a"), PlayerSetup::human("b")]);
+        let a = *st.units.iter().find(|(_, u)| u.owner == 0).unwrap().0;
+        let b = *st.units.iter().find(|(_, u)| u.owner == 1).unwrap().0;
+        // свести двух юнитов вплотную
+        let ha = st.units[&a].hex;
+        let hb = st.map.canon(ha.neighbor(0));
+        st.map.get_mut(hb).unwrap().terrain = crate::defs::Terrain::Plains;
+        let u = st.units.get_mut(&b).unwrap();
+        u.hex = hb;
+        u.pos = Some(hb.to_pixel(1.0));
+        let hp = st.units[&b].hp;
+        for _ in 0..30 {
+            st.tick(0.2);
+        }
+        assert_eq!(st.units[&b].hp, hp, "мир — не стреляют");
+        st.exec(0, &Command::DeclareWar { on: 1, force: false }).unwrap();
+        // на ходу не стреляет
+        let far = st.map.canon(ha.neighbor(3).neighbor(3).neighbor(3));
+        let (x, y) = far.to_pixel(1.0);
+        if st.find_path(a, far).is_some() {
+            st.exec(0, &Command::MoveTo { unit: a, x, y }).unwrap();
+            st.units.get_mut(&b).unwrap().cooldown = 100.0;
+            st.tick(0.2);
+            assert!(st.units[&a].is_moving());
+            assert_eq!(st.units[&b].hp, hp, "идущий юнит не стреляет");
+            let u = st.units.get_mut(&a).unwrap();
+            u.path.clear();
+            u.goal = None;
+        }
+        for _ in 0..30 {
+            st.tick(0.2);
+        }
+        assert!(st.units.get(&b).is_none_or(|u| u.hp < hp), "остановился — стреляет");
     }
 }

@@ -401,7 +401,7 @@ fn debug_screen(shell: &mut Shell) {
             }
             shell.screen = Screen::Game(Box::new(app));
         }
-        Ok("tech") | Ok("diplo") | Ok("orders") | Ok("trade") | Ok("market") | Ok("techdone") => {
+        Ok("tech") | Ok("diplo") | Ok("orders") | Ok("trade") | Ok("market") | Ok("techdone") | Ok("peace") | Ok("declare") | Ok("over") => {
             let which = std::env::var("BUILDASTRAT_SCREEN").unwrap_or_default();
             let cfg = buildastrat_core::GameConfig {
                 players: vec![
@@ -423,6 +423,21 @@ fn debug_screen(shell: &mut Shell) {
                 o.give.food = 20;
                 o.get.steel = 5;
                 state.trades.insert("2-0".into(), o);
+                if which == "diplo" || which == "peace" || which == "over" {
+                    state.wars.insert((0, 2));
+                    state.war_score.insert("0-2".into(), 40);
+                    state.war_score.insert("2-0".into(), 12);
+                    state.peace_offers.insert("2-0".into(), buildastrat_core::war::PeaceTerms { cities: vec![], money: 60 });
+                    state.players[2].will = 64;
+                    state.relations.insert("0-2".into(), -45);
+                    state.relations.insert("0-1".into(), 30);
+                    state.players[0].will = 82;
+                }
+                if which == "over" {
+                    state.turn = 101;
+                    state.outcome = Some(buildastrat_core::war::Outcome { winners: vec![0], reason: buildastrat_core::war::VictoryReason::Date, scores: vec![(0, 812), (2, 640), (1, 455)] });
+                    state.winner = Some(0);
+                }
             }
             if which == "orders" {
                 // запланировать постройку и движение
@@ -434,7 +449,18 @@ fn debug_screen(shell: &mut Shell) {
             b.refresh_view();
             let mut app = App::new(b, shell.gfx.clone(), shell.settings.clone(), None);
             app.show_tech = which == "tech";
-            app.show_diplo = which == "diplo" || which == "trade";
+            app.show_diplo = which == "diplo" || which == "trade" || which == "peace";
+            if which == "diplo" {
+                app.dropdown = Some((2, 2));
+            }
+            if which == "peace" {
+                app.peace_with = Some(2);
+                app.peace_draft.money = 200;
+            }
+            if which == "declare" {
+                app.friendly_confirm = Some(buildastrat_core::Command::DeclareWar { on: 2, force: false });
+                app.confirm_reason = Some(buildastrat_core::war::NEED_DECLARE.into());
+            }
             if which == "trade" {
                 app.trade_with = Some(2);
                 app.trade_draft.give.ore = 10;

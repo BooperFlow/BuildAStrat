@@ -21,7 +21,7 @@ impl Client {
         let (w, r) = secure::connect(s, pw, PROTOCOL_VERSION)?;
         r.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut c = Client { w, r };
-        c.send(ClientMsg::Hello { name: name.into(), protocol: PROTOCOL_VERSION, token });
+        c.send(ClientMsg::Hello { name: name.into(), protocol: PROTOCOL_VERSION, token, rules: buildastrat_core::protocol::rules_fingerprint() });
         Ok(c)
     }
     fn send(&mut self, m: ClientMsg) {

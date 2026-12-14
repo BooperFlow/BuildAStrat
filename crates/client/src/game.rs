@@ -69,6 +69,20 @@ pub enum Action {
     Trade(Option<u8>),
     /// Изменить черновик обмена: (получаем?, товар: None — деньги, изменение).
     TradeEdit(bool, Option<buildastrat_core::defs::Material>, i64),
+    /// Открыть/закрыть окно мирных переговоров.
+    Peace(Option<u8>),
+    /// Раскрыть/закрыть выпадающее меню.
+    Dropdown(Option<(u8, u8)>),
+    /// Выбрать объект и показать его.
+    Focus(Selection, Vec2),
+    /// Свернуть/развернуть раздел магазина.
+    Collapse(&'static str),
+    /// Черновик мира: требовать/не требовать город.
+    PeaceCity(Hex),
+    /// Черновик мира: изменить репарации.
+    PeaceMoney(i64),
+    /// Спросить подтверждение команды (война, нарушение договора).
+    Confirm(Command, String),
     /// Компактная раскладка: шторка магазина и миникарта.
     ToggleShop,
     ToggleMap,
@@ -95,6 +109,8 @@ pub struct Frame {
     pub actions: Vec<Action>,
     pub rects: Vec<Rect>,
     pub tooltip: Vec<(String, Color)>,
+    /// Раскрытое выпадающее меню: кнопка-якорь и пункты (подпись, доступен, действие).
+    pub overlay: Option<(Rect, Vec<(String, bool, Action)>)>,
 }
 
 pub struct App {
@@ -135,6 +151,15 @@ pub struct App {
     /// Только что завершённое исследование и когда (для крупного уведомления).
     pub tech_done: Option<(buildastrat_core::tech::Tech, f32)>,
     pub trade_draft: buildastrat_core::TradeOffer,
+    /// Окно мирных переговоров с игроком и черновик условий.
+    pub peace_with: Option<u8>,
+    pub peace_draft: buildastrat_core::war::PeaceTerms,
+    /// Почему спрашиваем подтверждение (объявление войны, нарушение договора).
+    pub confirm_reason: Option<String>,
+    /// Раскрытое выпадающее меню: (игрок, какое меню).
+    pub dropdown: Option<(u8, u8)>,
+    /// Свёрнутые разделы магазина.
+    pub collapsed: std::collections::HashSet<&'static str>,
     /// Вспышки ядерных взрывов: (центр, время).
     pub blasts: Vec<(Vec2, f32)>,
     autosave_pending: bool,
@@ -183,6 +208,11 @@ impl App {
             trade_with: None,
             tech_done: None,
             trade_draft: Default::default(),
+            peace_with: None,
+            peace_draft: Default::default(),
+            confirm_reason: None,
+            dropdown: None,
+            collapsed: Default::default(),
             blasts: Vec::new(),
             autosave_pending: false,
             ui_rects: Vec::new(),
@@ -244,7 +274,7 @@ impl App {
 
         let mouse = umouse();
         let reconnecting = self.backend.net().is_some_and(|n| n.reconnecting);
-        let modal = blocked || reconnecting || self.friendly_confirm.is_some() || self.show_tech || self.show_diplo || self.paused || self.handover.is_some() || self.show_help || self.backend.state().is_some_and(|s| s.winner.is_some());
+        let modal = blocked || reconnecting || self.friendly_confirm.is_some() || self.show_tech || self.show_diplo || self.paused || self.handover.is_some() || self.show_help || self.backend.state().is_some_and(|s| s.is_over());
         let over_ui = modal || self.ui_rects.iter().any(|r| r.contains(mouse));
         self.update_camera(over_ui, modal);
         let cmds = if modal { Vec::new() } else { self.map_input(over_ui) };
@@ -307,6 +337,14 @@ impl App {
                 GameEvent::Famine { player, .. } if Some(*player) == viewer => Some(Sfx::Error),
                 GameEvent::TradeOffered { to, .. } if Some(*to) == viewer => Some(Sfx::Notify),
                 GameEvent::TradeDone { .. } => Some(Sfx::Build),
+                GameEvent::WarDeclared { .. } | GameEvent::AllyJoinsWar { .. } | GameEvent::TreatyBroken { .. } | GameEvent::Capitulated { .. } => Some(Sfx::Explosion),
+                GameEvent::NukeIntercepted { .. } | GameEvent::NukeRetaliation { .. } => Some(Sfx::Explosion),
+                GameEvent::PeaceSigned { .. } | GameEvent::PactSigned { .. } | GameEvent::CapitalRestored { .. } => Some(Sfx::Victory),
+                GameEvent::PeaceProposed { to, .. } | GameEvent::PactProposed { to, .. } if Some(*to) == viewer => Some(Sfx::Notify),
+                GameEvent::CapitalMoved { player, .. } | GameEvent::GovernmentInExile { player } if Some(*player) == viewer => Some(Sfx::Error),
+                GameEvent::NuclearWinterWarning { .. } => Some(Sfx::Error),
+                GameEvent::GameOver { .. } => Some(Sfx::Victory),
+                GameEvent::AidArrived { to, .. } if Some(*to) == viewer => Some(Sfx::Build),
                 _ => None,
             };
             if let Some(x) = sfx {
@@ -329,6 +367,14 @@ impl App {
                 GameEvent::OrderCancelled { player, .. } => Some(*player) == viewer,
                 GameEvent::Famine { player, .. } => Some(*player) == viewer,
                 GameEvent::TradeOffered { from, to } | GameEvent::TradeDone { from, to } | GameEvent::TradeDeclined { from, to } => Some(*from) == viewer || Some(*to) == viewer,
+                // переговоры видят только их участники; войну, мир и договоры — все
+                GameEvent::PeaceProposed { from, to }
+                | GameEvent::PeaceDeclined { from, to }
+                | GameEvent::PactProposed { from, to }
+                | GameEvent::PactDeclined { from, to }
+                | GameEvent::AidArrived { from, to } => Some(*from) == viewer || Some(*to) == viewer,
+                GameEvent::DepositExhausted { player, .. } => Some(*player) == viewer,
+                // о чужом перехвате ПРО знают все (взрыв в небе виден)
                 // в тумане не рассказываем о чужих стычках вдали
                 GameEvent::Attack { attacker, hex, .. } => Some(*attacker) == viewer || !st.fog || viewer.is_some_and(|v| st.map.index(*hex).is_some_and(|i| st.visible_set(v)[i])),
                 _ => true,
@@ -343,6 +389,11 @@ impl App {
                     GameEvent::TradeOffered { .. } | GameEvent::TradeDone { .. } => ALLY,
                     GameEvent::AllianceFormed { .. } => ALLY,
                     GameEvent::AllianceProposed { to, .. } if Some(*to) == viewer => ALLY,
+                    GameEvent::WarDeclared { .. } | GameEvent::AllyJoinsWar { .. } | GameEvent::TreatyBroken { .. } | GameEvent::NukeRetaliation { .. } | GameEvent::NuclearWinterWarning { .. } => BAD,
+                    GameEvent::Capitulated { .. } | GameEvent::GameOver { .. } | GameEvent::CapitalMoved { .. } | GameEvent::GovernmentInExile { .. } => GILT,
+                    GameEvent::PeaceSigned { .. } | GameEvent::PactSigned { .. } | GameEvent::PeaceProposed { .. } | GameEvent::PactProposed { .. } | GameEvent::AidArrived { .. } => ALLY,
+                    GameEvent::NukeIntercepted { .. } | GameEvent::CapitalRestored { .. } => GOOD,
+                    GameEvent::DepositExhausted { .. } => FUEL,
                     _ => TEXT,
                 };
                 (e.describe(st), col)
@@ -370,7 +421,7 @@ impl App {
             let cur = st.current;
             let viewer = self.backend.viewer().unwrap_or(cur);
             let look = hex_center(st.players[viewer as usize].city_hall);
-            let my_human_turn = !st.players[cur as usize].ai && (self.backend.is_local() || cur == viewer) && st.winner.is_none();
+            let my_human_turn = !st.players[cur as usize].ai && (self.backend.is_local() || cur == viewer) && !st.is_over();
             // автосохранение — в начале каждого общего хода
             let every = self.settings.autosave_every.max(1);
             let autosave = new_round && self.settings.autosave && st.turn % every == 0 && (self.backend.is_local() || self.server.is_some());
@@ -378,7 +429,7 @@ impl App {
                 play(Sfx::YourTurn);
             }
             if self.backend.is_local() {
-                if st.human_count() > 1 && st.winner.is_none() && !st.players[cur as usize].ai && !st.is_realtime() {
+                if st.human_count() > 1 && !st.is_over() && !st.players[cur as usize].ai && !st.is_realtime() {
                     self.handover = Some(cur);
                 }
                 if first || st.human_count() > 1 {
@@ -584,8 +635,15 @@ impl App {
                 } else if let Some(t) = near.filter(|t| !ids.contains(t)) {
                     let owner = st.units[&t].owner;
                     let friendly = owner == v || st.is_ally(owner, v);
+                    let hostile_err = st.check_hostile_act(v, owner, false).err();
                     for id in &ids {
-                        let cmd = Command::AttackUnit { unit: *id, target: t, force: friendly };
+                        let cmd = Command::AttackUnit { unit: *id, target: t, force: friendly || hostile_err.is_some() };
+                        if let Some(e) = &hostile_err {
+                            // одна атака открывает войну; остальные отряды — после неё
+                            self.friendly_confirm = Some(cmd);
+                            self.confirm_reason = Some(e.clone());
+                            break;
+                        }
                         if friendly && self.settings.confirm_friendly_fire {
                             self.friendly_confirm = Some(cmd);
                             break;
@@ -596,9 +654,16 @@ impl App {
                     Slot::Building(b) => st.buildings.get(b).is_some_and(|b| b.owner != v && !st.is_ally(b.owner, v)),
                     _ => false,
                 }) {
-                    let _ = b;
+                    let owner = st.buildings[&b].owner;
+                    let hostile_err = st.check_hostile_act(v, owner, false).err();
                     for id in &ids {
-                        out.push(Command::Attack { unit: *id, hex, slot: s8, force: false });
+                        let cmd = Command::Attack { unit: *id, hex, slot: s8, force: hostile_err.is_some() };
+                        if let Some(e) = &hostile_err {
+                            self.friendly_confirm = Some(cmd);
+                            self.confirm_reason = Some(e.clone());
+                            break;
+                        }
+                        out.push(cmd);
                     }
                 } else {
                     // марш группой: небольшой разнос, чтобы не слипаться
@@ -657,7 +722,10 @@ impl App {
                         // удар — всегда через подтверждение
                         self.friendly_confirm = Some(Command::LaunchNuke { target: hex, force: false });
                     }
-                    Err(e) if e == buildastrat_core::NEED_CONFIRM => self.friendly_confirm = Some(Command::LaunchNuke { target: hex, force: true }),
+                    Err(e) if buildastrat_core::war::needs_confirm(&e) => match st.check_launch(v, hex, true) {
+                        Ok(_) => self.friendly_confirm = Some(Command::LaunchNuke { target: hex, force: true }),
+                        Err(e) => notes.push(e),
+                    },
                     Err(e) => notes.push(e),
                 },
                 Tool::Unit(kind) if is_mouse_button_pressed(MouseButton::Left) => match st.check_buy_unit(v, kind, hex, slot) {
@@ -687,6 +755,14 @@ impl App {
                             }
                             Some(_) => match st.check_attack(v, uid, hex, slot, false) {
                                 Ok(()) => out.push(Command::Attack { unit: uid, hex, slot: s8, force: false }),
+                                // нападение без войны или вопреки договору — только с подтверждением
+                                Err(e) if e != buildastrat_core::NEED_CONFIRM && buildastrat_core::war::needs_confirm(&e) => match st.check_attack(v, uid, hex, slot, true) {
+                                    Ok(()) => {
+                                        self.friendly_confirm = Some(Command::Attack { unit: uid, hex, slot: s8, force: true });
+                                        self.confirm_reason = Some(e);
+                                    }
+                                    Err(e) => notes.push(e),
+                                },
                                 // свои: проверить, возможна ли атака вообще, и спросить
                                 Err(e) if e == buildastrat_core::NEED_CONFIRM => match st.check_attack(v, uid, hex, slot, true) {
                                     Ok(()) => {
@@ -728,6 +804,7 @@ impl App {
         if is_key_pressed(KeyCode::Escape) {
             if self.friendly_confirm.is_some() {
                 self.friendly_confirm = None;
+                self.confirm_reason = None;
             } else if self.show_tech || self.show_diplo {
                 self.show_tech = false;
                 self.show_diplo = false;
@@ -822,7 +899,37 @@ impl App {
             Action::Speed(v) => self.backend.set_speed(v),
             Action::Diplomacy(v) => {
                 self.show_diplo = v;
+                self.dropdown = None;
                 self.trade_with = None;
+                self.peace_with = None;
+            }
+            Action::Peace(p) => {
+                self.peace_with = p;
+                self.peace_draft = Default::default();
+            }
+            Action::PeaceCity(h) => {
+                let c = &mut self.peace_draft.cities;
+                if let Some(i) = c.iter().position(|x| *x == h) {
+                    c.remove(i);
+                } else {
+                    c.push(h);
+                }
+            }
+            Action::PeaceMoney(d) => self.peace_draft.money += d,
+            Action::Dropdown(d) => self.dropdown = d,
+            Action::Focus(sel, p) => {
+                self.selection = sel;
+                self.view.pos = p;
+                self.clamp_view();
+            }
+            Action::Collapse(k) => {
+                if !self.collapsed.remove(k) {
+                    self.collapsed.insert(k);
+                }
+            }
+            Action::Confirm(cmd, why) => {
+                self.friendly_confirm = Some(cmd);
+                self.confirm_reason = Some(why);
             }
             Action::Trade(p) => {
                 self.trade_with = p;
@@ -840,6 +947,7 @@ impl App {
                 }
             }
             Action::FriendlyFire(yes) => {
+                self.confirm_reason = None;
                 if let Some(cmd) = self.friendly_confirm.take() {
                     if yes {
                         if matches!(cmd, Command::LaunchNuke { .. }) {

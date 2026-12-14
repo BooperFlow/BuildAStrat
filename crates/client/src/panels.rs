@@ -32,7 +32,11 @@ impl App {
         fr.rects.push(r);
         panel(r);
         self.gfx.text("ДЕРЕВО ИССЛЕДОВАНИЙ", r.x + 24.0, r.y + 36.0, 22, GILT, true);
-        let sub = if r.h > r.w { format!("Наука: +{sci} в ход · НИИ дают больше всего") } else { format!("Наука: +{sci} в ход · НИИ дают больше всего · выберите доступную технологию") };
+        let sub = if r.h > r.w {
+            format!("{} г. · наука +{sci} в ход", st.year())
+        } else {
+            format!("Сейчас {} г. · наука +{sci} в ход · опережать время дорого, догонять — дешевле", st.year())
+        };
         self.gfx.text(&sub, r.x + 24.0, r.y + 58.0, 13, TEXT_DIM, false);
         if self.gfx.button(Rect::new(r.x + r.w - 130.0, r.y + 14.0, 110.0, 30.0), "Закрыть", true) {
             fr.actions.push(Action::Tech(false));
@@ -114,16 +118,17 @@ impl App {
             let tc = if known || avail || current { TEXT } else { TEXT_DIM };
             self.gfx.text(d.name, n.x + 10.0, n.y + 20.0, 14, tc, true);
             self.gfx.text(&d.year.to_string(), n.x + n.w - 40.0, n.y + 38.0, 11, GILT_DIM, false);
+            let cost = st.research_cost(v, t);
             let status = if known {
                 "изучено".to_string()
             } else {
-                let left = if current { (d.cost - me.science).max(0) } else { d.cost };
+                let left = if current { (cost - me.science).max(0) } else { cost };
                 let turns = if sci > 0 { (left + sci - 1) / sci } else { 99 };
-                format!("{} очков · ~{turns} х.", d.cost)
+                format!("{cost} очков · ~{turns} х.")
             };
             self.gfx.text(&status, n.x + 10.0, n.y + 38.0, 11, if known { GILT } else { TEXT_DIM }, false);
             if current {
-                let f = (me.science as f32 / d.cost as f32).clamp(0.0, 1.0);
+                let f = (me.science as f32 / cost as f32).clamp(0.0, 1.0);
                 draw_rectangle(n.x + 2.0, n.y + n.h - 5.0, (n.w - 4.0) * f, 3.0, SCIENCE);
             }
             // что открывает
@@ -160,6 +165,17 @@ impl App {
                     let names: Vec<&str> = d.requires.iter().map(|r| r.def().name).collect();
                     tip.push((format!("Требует: {}", names.join(", ")), TEXT_DIM));
                 }
+                if !known {
+                    let ahead = d.year.saturating_sub(st.year());
+                    let others = st.players.iter().filter(|o| o.id != v && !o.defeated && o.knows(t)).count();
+                    tip.push((format!("Цена: {cost} (обычная {})", d.cost), TEXT));
+                    if ahead > 0 {
+                        tip.push((format!("Опережение времени на {ahead} лет: дороже (+10% за год, до ×3)"), BAD));
+                    }
+                    if others > 0 {
+                        tip.push((format!("Уже известна {others} державам: дешевле (−20% за каждую)"), GOOD));
+                    }
+                }
                 if avail && !current {
                     tip.push(("Нажмите, чтобы исследовать".into(), SCIENCE));
                 }
@@ -178,81 +194,385 @@ impl App {
             self.draw_trade(st, v, p, fr);
             return;
         }
+        if let Some(p) = self.peace_with {
+            self.draw_peace(st, v, p, fr);
+            return;
+        }
+        let realistic = st.victory.realistic;
         let others: Vec<u8> = (0..st.players.len() as u8).filter(|p| *p != v).collect();
-        // узкий экран: кнопки — второй строкой под именем
+        // узкий экран: кнопки — в две строки под именем
         let nr = narrow();
-        let row_h = if nr { 100.0 } else { 64.0 };
-        let w = if nr { uw() - 16.0 } else { 780.0 };
-        let h = if nr { 130.0 } else { 110.0 } + others.len() as f32 * row_h + 40.0;
+        let row_h = if nr { 120.0 } else { 104.0 };
+        let w = if nr { uw() - 16.0 } else { 900.0 };
+        let policy_h = if realistic { 48.0 } else { 0.0 };
+        let h = (if nr { 120.0 } else { 100.0 } + policy_h + others.len() as f32 * row_h + 40.0).min(uh() - 16.0);
         draw_rectangle(-500.0, -500.0, uw() + 1000.0, uh() + 1000.0, Color::new(0.0, 0.02, 0.05, 0.75));
         let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
         fr.rects.push(r);
         panel(r);
         self.gfx.text("ДИПЛОМАТИЯ", r.x + 24.0, r.y + 38.0, 22, GILT, true);
-        let mut y = r.y + 62.0;
-        for l in self.gfx.wrap("Союз только отмечает союзников; атака на союзника — с предупреждением.", 13, r.w - 48.0) {
-            self.gfx.text(&l, r.x + 24.0, y, 13, TEXT_DIM, false);
-            y += 17.0;
+        let me = &st.players[v as usize];
+        let mut y = r.y + 50.0;
+        if realistic {
+            self.gfx.text(&format!("Доверие к вам: {} · воля {}%", me.trust, me.will), r.x + r.w - 24.0 - self.gfx.text_w(&format!("Доверие к вам: {} · воля {}%", me.trust, me.will), 13, false), r.y + 34.0, 13, TEXT_DIM, false);
+            // политика: налоги и военная экономика (на узком экране — выпадающее меню)
+            y += 6.0;
+            let names = ["низкие", "обычные", "высокие"];
+            if nr {
+                let br = Rect::new(r.x + 24.0, y + 4.0, r.w - 48.0, 32.0);
+                let open = self.dropdown == Some((255, 3));
+                let label = format!("Налоги: {}{} {}", names[me.tax.min(2) as usize], if me.war_economy { " · военная экономика" } else { "" }, if open { "▴" } else { "▾" });
+                if self.gfx.button(br, &label, true) {
+                    fr.actions.push(Action::Dropdown(if open { None } else { Some((255, 3)) }));
+                }
+                if open {
+                    let mut items: Vec<(String, bool, Action)> = names
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| (format!("Налоги {n}"), me.tax != i as u8, Action::Cmd(Command::SetPolicy { tax: i as u8, war_economy: me.war_economy })))
+                        .collect();
+                    items.push((if me.war_economy { "Выключить военную экономику".into() } else { "Военная экономика".into() }, true, Action::Cmd(Command::SetPolicy { tax: me.tax, war_economy: !me.war_economy })));
+                    fr.overlay = Some((br, items));
+                }
+            } else {
+                self.gfx.text("Налоги:", r.x + 24.0, y + 22.0, 14, TEXT, true);
+                let bw = 100.0;
+                for (i, n) in names.iter().enumerate() {
+                    let br = Rect::new(r.x + 90.0 + i as f32 * (bw + 6.0), y + 4.0, bw, 30.0);
+                    let on = me.tax == i as u8;
+                    if self.gfx.button(br, &if on { format!("● {n}") } else { n.to_string() }, !on) {
+                        fr.actions.push(Action::Cmd(Command::SetPolicy { tax: i as u8, war_economy: me.war_economy }));
+                    }
+                    if br.contains(umouse()) {
+                        fr.tooltip = vec![
+                            ("Налоги".into(), GILT),
+                            ("Низкие: 75% налогов, население растёт быстрее, воля +1 в ход".into(), TEXT),
+                            ("Обычные: 100%".into(), TEXT),
+                            ("Высокие: 130% налогов, рост вдвое медленнее, воля −1 в ход".into(), TEXT),
+                        ];
+                    }
+                }
+                let we = Rect::new(r.x + 90.0 + 3.0 * (bw + 6.0) + 10.0, y + 4.0, 210.0, 30.0);
+                if self.gfx.button(we, if me.war_economy { "● Военная экономика" } else { "Военная экономика" }, true) {
+                    fr.actions.push(Action::Cmd(Command::SetPolicy { tax: me.tax, war_economy: !me.war_economy }));
+                }
+                if we.contains(umouse()) {
+                    fr.tooltip = vec![
+                        ("Военная экономика".into(), GILT),
+                        ("Военные заводы дают в полтора раза больше снаряжения;".into(), GOOD),
+                        ("налоги −20%, рост вдвое медленнее, воля −1 в ход.".into(), BAD),
+                    ];
+                }
+            }
+            y += policy_h;
         }
         y += 4.0;
         for p in others {
-            let pl = &st.players[p as usize];
-            let rr = Rect::new(r.x + 20.0, y, r.w - 40.0, row_h - 8.0);
-            draw_rectangle(rr.x, rr.y, rr.w, rr.h, Color::new(0.07, 0.12, 0.19, 1.0));
-            draw_rectangle(rr.x + 12.0, rr.y + 18.0, 20.0, 20.0, rgb(pl.color));
-            self.gfx.text(&pl.name, rr.x + 44.0, rr.y + 24.0, 16, TEXT, true);
-            let kind = if pl.ai { "компьютер" } else if pl.away { "человек (не в сети)" } else { "человек" };
-            self.gfx.text(kind, rr.x + 44.0, rr.y + 44.0, 12, TEXT_DIM, false);
-            let ally = st.is_ally(v, p);
-            let incoming = st.proposals.contains(&(p, v));
-            let outgoing = st.proposals.contains(&(v, p));
-            let (status, col) = if pl.defeated {
-                ("выбыл", TEXT_DIM)
-            } else if ally {
-                ("союзник", ALLY)
-            } else if incoming {
-                ("предлагает союз", ALLY)
-            } else if outgoing {
-                ("ждёт ответа", GILT)
-            } else {
-                ("нейтралитет", TEXT)
-            };
-            if nr {
-                self.gfx.text(status, rr.x + rr.w - 12.0 - self.gfx.text_w(status, 13, true), rr.y + 24.0, 13, col, true);
-            } else {
-                self.gfx.text(status, rr.x + 210.0, rr.y + 34.0, 13, col, true);
+            if y + row_h > r.y + r.h - 50.0 {
+                break;
             }
-            if !pl.defeated {
-                let (b1, b2, b0) = if nr {
-                    let bw = (rr.w - 48.0) / 3.0;
-                    (Rect::new(rr.x + 24.0 + bw, rr.y + 54.0, bw, 34.0), Rect::new(rr.x + 36.0 + bw * 2.0, rr.y + 54.0, bw, 34.0), Rect::new(rr.x + 12.0, rr.y + 54.0, bw, 34.0))
-                } else {
-                    (Rect::new(rr.x + rr.w - 300.0, rr.y + 12.0, 140.0, 32.0), Rect::new(rr.x + rr.w - 150.0, rr.y + 12.0, 140.0, 32.0), Rect::new(rr.x + rr.w - 420.0, rr.y + 12.0, 110.0, 32.0))
-                };
-                // обмен: входящее предложение подсвечено
-                let incoming_trade = st.trades.contains_key(&format!("{p}-{v}"));
-                if self.gfx.button(b0, if incoming_trade { "Обмен ●" } else { "Обмен" }, true) {
-                    fr.actions.push(Action::Trade(Some(p)));
-                }
-                if ally {
-                    if self.gfx.button(b2, "Разорвать", true) {
-                        fr.actions.push(Action::Cmd(Command::BreakAlliance { with: p }));
-                    }
-                } else if incoming {
-                    if self.gfx.button(b1, "Принять", true) {
-                        fr.actions.push(Action::Cmd(Command::AnswerAlliance { from: p, accept: true }));
-                    }
-                    if self.gfx.button(b2, "Отклонить", true) {
-                        fr.actions.push(Action::Cmd(Command::AnswerAlliance { from: p, accept: false }));
-                    }
-                } else if self.gfx.button(b2, "Предложить союз", !outgoing) {
-                    fr.actions.push(Action::Cmd(Command::ProposeAlliance { to: p }));
-                }
-            }
+            self.draw_diplo_row(st, v, p, Rect::new(r.x + 16.0, y, r.w - 32.0, row_h - 8.0), nr, fr);
             y += row_h;
         }
         if self.gfx.button(Rect::new(r.x + r.w / 2.0 - 80.0, r.y + r.h - 46.0, 160.0, 32.0), "Закрыть", true) {
             fr.actions.push(Action::Diplomacy(false));
+        }
+        self.draw_dropdown(fr);
+    }
+
+    /// Строка дипломатии: статус, отношения и кнопки для одной державы.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_diplo_row(&self, st: &GameState, v: u8, p: u8, rr: Rect, nr: bool, fr: &mut Frame) {
+        let realistic = st.victory.realistic;
+        let pl = &st.players[p as usize];
+        draw_rectangle(rr.x, rr.y, rr.w, rr.h, Color::new(0.07, 0.12, 0.19, 1.0));
+        draw_rectangle(rr.x + 12.0, rr.y + 14.0, 20.0, 20.0, rgb(pl.color));
+        self.gfx.text(&pl.name, rr.x + 44.0, rr.y + 22.0, 16, TEXT, true);
+        let kind = if pl.ai {
+            if realistic { format!("компьютер, {}", pl.personality.name()) } else { "компьютер".into() }
+        } else if pl.away {
+            "человек (не в сети)".into()
+        } else {
+            "человек".into()
+        };
+        self.gfx.text(&kind, rr.x + 44.0, rr.y + 40.0, 12, TEXT_DIM, false);
+        let ally = st.is_ally(v, p);
+        let war = realistic && st.at_war(v, p);
+        let truce = st.truce_until(v, p);
+        let pact = st.pact(v, p);
+        let incoming = st.proposals.contains(&(p, v));
+        let outgoing = st.proposals.contains(&(v, p));
+        let (status, col) = if pl.defeated {
+            (if pl.capitulated { "капитулировал".to_string() } else { "выбыл".to_string() }, TEXT_DIM)
+        } else if ally {
+            ("союзник".into(), ALLY)
+        } else if war {
+            ("ВОЙНА".into(), BAD)
+        } else if let Some(t) = truce {
+            (format!("перемирие до хода {t}"), GILT)
+        } else if let Some(pc) = pact {
+            match pc.until {
+                Some(u) => (format!("пакт денонсирован, до хода {u}"), GILT),
+                None => ("пакт о ненападении".into(), GOOD),
+            }
+        } else if incoming {
+            ("предлагает союз".into(), ALLY)
+        } else if outgoing {
+            ("ждёт ответа на союз".into(), GILT)
+        } else {
+            (if realistic { "мир".into() } else { "нейтралитет".into() }, TEXT)
+        };
+        let sx = if nr { rr.x + rr.w - 12.0 - self.gfx.text_w(&status, 14, true) } else { rr.x + 250.0 };
+        self.gfx.text(&status, sx, rr.y + 22.0, 14, col, true);
+        if realistic && !pl.defeated {
+            let rel = st.relation(v, p);
+            let rc = if rel > 15 { GOOD } else if rel < -15 { BAD } else { TEXT };
+            let info = format!(
+                "отношения {}{rel} · доверие {} · воля {}% · счёт {}:{}",
+                if rel > 0 { "+" } else { "" },
+                pl.trust,
+                pl.will,
+                st.score_vs(v, p),
+                st.score_vs(p, v)
+            );
+            let ix = if nr { rr.x + 44.0 } else { rr.x + 250.0 };
+            let iy = if nr { rr.y + 58.0 } else { rr.y + 42.0 };
+            self.gfx.text(&info, ix, iy, 12, rc, false);
+            if Rect::new(ix, iy - 14.0, self.gfx.text_w(&info, 12, false), 18.0).contains(umouse()) {
+                fr.tooltip = vec![
+                    ("Отношения (−100…100)".into(), GILT),
+                    ("Растут от торговли, договоров, общего врага; падают от войны и ударов.".into(), TEXT),
+                    ("Старые обиды забываются медленно.".into(), TEXT_DIM),
+                    ("Доверие (0–100): падает от нарушенных договоров и нападений без объявления.".into(), TEXT),
+                    ("Счёт войны: ваши успехи против их успехов — от него зависят условия мира.".into(), TEXT),
+                ];
+            }
+        }
+        if pl.defeated {
+            return;
+        }
+        // кнопки: обмен и два выпадающих меню, чтобы строка не разрасталась
+        let by = if nr { rr.y + 70.0 } else { rr.y + 58.0 };
+        let bw = ((rr.w - 40.0) / 3.0).min(260.0);
+        let b0 = Rect::new(rr.x + 12.0, by, bw, 34.0);
+        let incoming_trade = st.trades.contains_key(&format!("{p}-{v}"));
+        if self.gfx.button(b0, if incoming_trade { "Обмен ●" } else if realistic { "Обмен / ленд-лиз" } else { "Обмен" }, !war) {
+            fr.actions.push(Action::Trade(Some(p)));
+        }
+        // пункты меню «Договоры»
+        let mut treaties: Vec<(String, bool, Action)> = Vec::new();
+        if !war {
+            if ally {
+                treaties.push(("Разорвать союз".into(), true, Action::Cmd(Command::BreakAlliance { with: p })));
+            } else if incoming {
+                treaties.push(("Принять союз".into(), true, Action::Cmd(Command::AnswerAlliance { from: p, accept: true })));
+                treaties.push(("Отклонить союз".into(), true, Action::Cmd(Command::AnswerAlliance { from: p, accept: false })));
+            } else {
+                treaties.push((if outgoing { "Союз: ждём ответа".into() } else { "Предложить союз".into() }, !outgoing, Action::Cmd(Command::ProposeAlliance { to: p })));
+            }
+        }
+        let pact_in = st.pact_offers.contains(&(p, v));
+        let pact_out = st.pact_offers.contains(&(v, p));
+        if realistic && !war {
+            match pact {
+                Some(pc) if pc.until.is_none() => treaties.push(("Денонсировать пакт (ещё 3 хода)".into(), true, Action::Cmd(Command::DenouncePact { with: p }))),
+                Some(_) => {}
+                None if pact_in => {
+                    treaties.push(("Принять пакт о ненападении".into(), true, Action::Cmd(Command::AnswerPact { from: p, accept: true })));
+                    treaties.push(("Отклонить пакт".into(), true, Action::Cmd(Command::AnswerPact { from: p, accept: false })));
+                }
+                None if !ally => treaties.push((if pact_out { "Пакт: ждём ответа".into() } else { "Пакт о ненападении".into() }, !pact_out, Action::Cmd(Command::ProposePact { to: p }))),
+                None => {}
+            }
+        }
+        let t_badge = incoming || pact_in;
+        // пункты меню «Война и мир»
+        let mut warpeace: Vec<(String, bool, Action)> = Vec::new();
+        let peace_in = st.peace_offers.get(&format!("{p}-{v}")).cloned();
+        if realistic {
+            if war {
+                if let Some(t) = &peace_in {
+                    let mut parts = Vec::new();
+                    if !t.cities.is_empty() {
+                        parts.push(format!("городов {}", t.cities.len()));
+                    }
+                    if t.money > 0 {
+                        parts.push(format!("репарации {}", t.money));
+                    }
+                    if t.money < 0 {
+                        parts.push(format!("вам заплатят {}", -t.money));
+                    }
+                    let terms = if parts.is_empty() { "без условий".to_string() } else { parts.join(", ") };
+                    warpeace.push((format!("Принять мир: {terms}"), true, Action::Cmd(Command::AnswerPeace { from: p, accept: true })));
+                    warpeace.push(("Отвергнуть мир".into(), true, Action::Cmd(Command::AnswerPeace { from: p, accept: false })));
+                }
+                warpeace.push(("Предложить мир…".into(), true, Action::Peace(Some(p))));
+            } else if !ally {
+                let act = match st.check_declare_war(v, p, false) {
+                    Ok(()) => Some(Action::Confirm(Command::DeclareWar { on: p, force: false }, buildastrat_core::war::NEED_DECLARE.into())),
+                    Err(e) if e == buildastrat_core::war::NEED_BREAK => Some(Action::Confirm(Command::DeclareWar { on: p, force: true }, e)),
+                    Err(_) => None,
+                };
+                let ok = act.is_some();
+                warpeace.push(("Объявить войну".into(), ok, act.unwrap_or(Action::Diplomacy(true))));
+            }
+        }
+        let w_badge = peace_in.is_some();
+        let menus = [(1u8, "Договоры", treaties, t_badge), (2u8, "Война и мир", warpeace, w_badge)];
+        let mut i = 0usize;
+        for (id, title, items, badge) in menus {
+            if items.is_empty() {
+                continue;
+            }
+            let br = Rect::new(rr.x + 20.0 + (i + 1) as f32 * (bw + 8.0), by, bw, 34.0);
+            let open = self.dropdown == Some((p, id));
+            let label = format!("{title}{} {}", if badge { " ●" } else { "" }, if open { "▴" } else { "▾" });
+            if self.gfx.button(br, &label, true) {
+                fr.actions.push(Action::Dropdown(if open { None } else { Some((p, id)) }));
+            }
+            if open {
+                fr.overlay = Some((br, items));
+            }
+            i += 1;
+        }
+    }
+
+    /// Раскрытое выпадающее меню: рисуется поверх всего окна.
+    pub fn draw_dropdown(&self, fr: &mut Frame) {
+        let Some((anchor, items)) = fr.overlay.take() else { return };
+        let w = items.iter().map(|(l, ..)| self.gfx.text_w(l, 14, true) + 32.0).fold(anchor.w, f32::max).min(uw() - 16.0);
+        let h = items.len() as f32 * 38.0 + 8.0;
+        let x = anchor.x.min(uw() - w - 8.0);
+        let y = if anchor.y + anchor.h + h > uh() - 8.0 { anchor.y - h - 2.0 } else { anchor.y + anchor.h + 2.0 };
+        let r = Rect::new(x, y, w, h);
+        draw_rectangle(r.x + 4.0, r.y + 4.0, r.w, r.h, Color::new(0.0, 0.0, 0.0, 0.4));
+        panel(r);
+        fr.rects.push(r);
+        let mut clicked = false;
+        for (k, (label, enabled, act)) in items.into_iter().enumerate() {
+            if self.gfx.button(Rect::new(r.x + 4.0, r.y + 4.0 + k as f32 * 38.0, r.w - 8.0, 34.0), &label, enabled) {
+                fr.actions.push(act);
+                clicked = true;
+            }
+        }
+        // щелчок мимо или выбор — меню закрывается
+        if clicked || (left_click() && !r.contains(umouse()) && !anchor.contains(umouse())) {
+            fr.actions.push(Action::Dropdown(None));
+        }
+    }
+
+    /// Окно мирных переговоров: какие города и репарации требовать.
+    fn draw_peace(&self, st: &GameState, v: u8, p: u8, fr: &mut Frame) {
+        let nr = narrow();
+        let w = if nr { uw() - 16.0 } else { 640.0 };
+        let towns: Vec<buildastrat_core::Hex> = {
+            let seat = st.players[p as usize].city_hall;
+            let mut t: Vec<_> = st.buildings.values().filter(|b| b.owner == p && b.kind == BuildingKind::Town && b.hex != seat).map(|b| b.hex).collect();
+            t.sort();
+            t
+        };
+        let h = 330.0 + towns.len().min(6) as f32 * 36.0;
+        draw_rectangle(-500.0, -500.0, uw() + 1000.0, uh() + 1000.0, Color::new(0.0, 0.02, 0.05, 0.75));
+        let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
+        fr.rects.push(r);
+        panel(r);
+        let pl = &st.players[p as usize];
+        self.gfx.text(&format!("МИРНЫЕ ПЕРЕГОВОРЫ: {}", pl.name.to_uppercase()), r.x + 24.0, r.y + 38.0, 20, GILT, true);
+        let edge = (st.score_vs(v, p) - st.score_vs(p, v)).max(0);
+        let d = &self.peace_draft;
+        let mut y = r.y + 64.0;
+        for l in self.gfx.wrap(&format!("Военный перевес: {edge}. Город стоит 25 очков, каждые 10 денег репараций — 1 очко. Мир без условий можно предложить всегда."), 13, r.w - 48.0) {
+            self.gfx.text(&l, r.x + 24.0, y, 13, TEXT_DIM, false);
+            y += 18.0;
+        }
+        y += 8.0;
+        self.gfx.text("Требовать города:", r.x + 24.0, y + 14.0, 14, TEXT, true);
+        y += 24.0;
+        if towns.is_empty() {
+            self.gfx.text("у противника нет городов, кроме столицы", r.x + 24.0, y + 16.0, 13, TEXT_DIM, false);
+            y += 30.0;
+        }
+        for (i, h) in towns.iter().take(6).enumerate() {
+            let on = d.cities.contains(h);
+            let br = Rect::new(r.x + 24.0, y + i as f32 * 36.0, r.w - 48.0, 30.0);
+            let (c, rr) = h.to_offset();
+            if self.gfx.button(br, &format!("{} Город ({c}, {rr})", if on { "☑" } else { "☐" }), true) {
+                fr.actions.push(Action::PeaceCity(*h));
+            }
+        }
+        y += towns.len().min(6) as f32 * 36.0 + 8.0;
+        let money_text = if d.money >= 0 { format!("Репарации с них: {}", d.money) } else { format!("Вы платите: {}", -d.money) };
+        self.gfx.text(&money_text, r.x + 24.0, y + 20.0, 14, if d.money >= 0 { GILT } else { BAD }, true);
+        for (k, (dlt, l)) in [(-100i64, "−100"), (-10, "−10"), (10, "+10"), (100, "+100")].iter().enumerate() {
+            let br = Rect::new(r.x + r.w - 24.0 - (4 - k) as f32 * 62.0, y, 58.0, 30.0);
+            if self.gfx.button(br, l, true) {
+                fr.actions.push(Action::PeaceMoney(*dlt));
+            }
+        }
+        y += 44.0;
+        let check = st.check_peace(v, p, d);
+        let (txt, col) = match &check {
+            Ok(()) => (format!("Цена требований: {} из {edge}", d.value()), GOOD),
+            Err(e) => (e.clone(), BAD),
+        };
+        for l in self.gfx.wrap(&txt, 13, r.w - 48.0) {
+            self.gfx.text(&l, r.x + 24.0, y, 13, col, false);
+            y += 18.0;
+        }
+        let by = r.y + r.h - 52.0;
+        let bw = if nr { (r.w - 64.0) / 2.0 } else { 200.0 };
+        if self.gfx.button(Rect::new(r.x + 24.0, by, bw, 36.0), "Назад", true) {
+            fr.actions.push(Action::Peace(None));
+        }
+        if self.gfx.button(Rect::new(r.x + r.w - 24.0 - bw, by, bw, 36.0), "Предложить мир", check.is_ok()) {
+            fr.actions.push(Action::Cmd(Command::ProposePeace { to: p, terms: d.clone() }));
+            fr.actions.push(Action::Peace(None));
+        }
+    }
+
+    /// Подтверждение: объявление войны, нападение без объявления, нарушение договора.
+    pub fn draw_war_confirm(&self, st: &GameState, cmd: &Command, fr: &mut Frame) {
+        let Some(v) = self.backend.viewer() else { return };
+        let reason = self.confirm_reason.clone().unwrap_or_default();
+        let target = match *cmd {
+            Command::DeclareWar { on, .. } => Some(on),
+            Command::Attack { hex, slot, .. } => st.target_owner(hex, slot as usize),
+            Command::AttackUnit { target, .. } => st.units.get(&target).map(|u| u.owner),
+            _ => None,
+        };
+        let breach = reason == buildastrat_core::war::NEED_BREAK;
+        let declare = matches!(cmd, Command::DeclareWar { .. });
+        let name = target.and_then(|t| st.players.get(t as usize)).map_or("?".to_string(), |p| p.name.clone());
+        let r = self.modal(600.0, 380.0);
+        let title = if breach { "НАРУШЕНИЕ ДОГОВОРА" } else if declare { "ОБЪЯВЛЕНИЕ ВОЙНЫ" } else { "НАПАДЕНИЕ БЕЗ ОБЪЯВЛЕНИЯ ВОЙНЫ" };
+        self.gfx.text_c(title, r.x + r.w / 2.0, r.y + 38.0, 20, BAD, true);
+        let mut lines: Vec<(String, Color)> = vec![(if declare { format!("Вы объявляете войну державе {name}.") } else { format!("Вы нападаете на {name}, с которой у вас мир.") }, TEXT)];
+        let cb = target.is_some_and(|t| st.casus_belli(v, t));
+        if breach {
+            lines.push(("Это вероломство: доверие к вам рухнет, договоры с вами".into(), BAD));
+            lines.push(("долго не будут подписывать, жертва сплотится (воля +20),".into(), BAD));
+            lines.push(("а её союзники вступят в войну. Зато удар будет внезапным.".into(), BAD));
+            lines.push(("Честный путь: денонсировать пакт и подождать 3 хода.".into(), TEXT_DIM));
+        } else if !declare {
+            lines.push(("Внезапное нападение: доверие к вам упадёт, другие".into(), BAD));
+            lines.push(("державы осудят его, воля жертвы вырастет.".into(), BAD));
+            lines.push(("Честнее сначала объявить войну в окне дипломатии.".into(), TEXT_DIM));
+        } else if cb {
+            lines.push(("Повод для войны есть: они нападали на вас или союзников.".into(), GOOD));
+        } else {
+            lines.push(("Повода для войны нет: воля вашего народа −5, доверие −5.".into(), BAD));
+        }
+        lines.push(("Союзники противника вступят в войну на его стороне.".into(), TEXT_DIM));
+        let mut y = r.y + 76.0;
+        for (l, c) in lines {
+            self.gfx.text_c(&l, r.x + r.w / 2.0, y, 14, c, false);
+            y += 24.0;
+        }
+        if self.gfx.button(Rect::new(r.x + 40.0, r.y + r.h - 54.0, 220.0, 36.0), "Отмена", true) {
+            fr.actions.push(Action::FriendlyFire(false));
+        }
+        if self.gfx.button(Rect::new(r.x + r.w - 260.0, r.y + r.h - 54.0, 220.0, 36.0), if declare { "Объявить войну" } else { "Напасть" }, true) {
+            fr.actions.push(Action::FriendlyFire(true));
         }
     }
 
@@ -261,19 +581,27 @@ impl App {
         let Some(v) = self.backend.viewer() else { return };
         let blast = st.nuke_blast(v, target);
         draw_rectangle(0.0, 0.0, uw(), uh(), Color::new(0.1, 0.0, 0.0, 0.55));
-        let r = Rect::new((uw() - 520.0) / 2.0, (uh() - 300.0) / 2.0, 520.0, 300.0);
+        let r = Rect::new((uw() - 600.0) / 2.0, (uh() - 360.0) / 2.0, 600.0, 360.0);
         fr.rects.push(r);
         panel(r);
         trefoil(vec2(r.x + r.w / 2.0, r.y + 52.0), 26.0, Color::new(0.95, 0.85, 0.1, 1.0), BLACK);
         self.gfx.text_c("ЯДЕРНЫЙ УДАР", r.x + r.w / 2.0, r.y + 102.0, 22, BAD, true);
         let mut y = r.y + 140.0;
+        let abm = st.abm_cover(v, target).map(|(o, n)| format!("Цель прикрыта ПРО ({n} сист.): шанс перехвата {:.0}%", st.intercept_chance(o, n) * 100.0));
+        let retaliation = st.players.iter().any(|o| o.id != v && !o.defeated && (o.nukes > 0 || !o.assembling.is_empty()) && !st.is_ally(o.id, v));
         for (l, c) in [
             (format!("Под ударом: {} клеток, юнитов {}, построек {}", blast.hexes.len(), blast.units, blast.buildings), TEXT),
             ("Всё в радиусе 1 будет уничтожено, земля заражена на 8 ходов".to_string(), TEXT_DIM),
             (if blast.hits_friends { "ВНИМАНИЕ: пострадают ваши или союзные объекты!".to_string() } else { String::new() }, BAD),
+            (abm.unwrap_or_default(), GILT),
+            (if retaliation { "У других держав есть ракеты — возможен ответный удар по вашей столице".to_string() } else { String::new() }, BAD),
+            (if st.victory.nuclear_winter { "Мир осудит удар. Слишком много ударов — ядерная зима для всех".to_string() } else { String::new() }, TEXT_DIM),
         ] {
+            if l.is_empty() {
+                continue;
+            }
             self.gfx.text_c(&l, r.x + r.w / 2.0, y, 14, c, c == BAD);
-            y += 24.0;
+            y += 22.0;
         }
         if self.gfx.button(Rect::new(r.x + 40.0, r.y + r.h - 54.0, 200.0, 36.0), "Отмена", true) {
             fr.actions.push(Action::FriendlyFire(false));
@@ -383,6 +711,22 @@ impl App {
         if self.gfx.button(Rect::new(r.x + r.w - 24.0 - bw, by, bw, 36.0), "Предложить", !d.is_empty()) {
             fr.actions.push(Action::Cmd(Command::OfferTrade { to: p, offer: *d }));
             fr.actions.push(Action::Trade(None));
+        }
+        // ленд-лиз: отдать без встречного платежа (идёт несколько ходов)
+        let aid = d.get == Default::default() && d.get_money == 0 && (d.give_money > 0 || d.give != Default::default());
+        if st.victory.realistic {
+            let lr = if nr { Rect::new(r.x + 24.0, by - 44.0, r.w - 48.0, 36.0) } else { Rect::new(r.x + r.w / 2.0 - 110.0, by, 220.0, 36.0) };
+            if self.gfx.button(lr, "Отправить ленд-лизом", aid && st.check_lend_lease(v, p, &d.give, d.give_money).is_ok()) {
+                fr.actions.push(Action::Cmd(Command::LendLease { to: p, give: d.give, money: d.give_money }));
+                fr.actions.push(Action::Trade(None));
+            }
+            if lr.contains(umouse()) {
+                if let Ok(t) = st.check_lend_lease(v, p, &d.give, d.give_money) {
+                    fr.tooltip = vec![("Ленд-лиз".into(), GILT), ("Помощь без вступления в войну: отданное придёт".into(), TEXT), (format!("к получателю на ходу {t}. Отношения улучшатся."), TEXT)];
+                } else {
+                    fr.tooltip = vec![("Ленд-лиз".into(), GILT), ("Заполните только «Вы отдаёте» — это и уйдёт в помощь".into(), TEXT_DIM)];
+                }
+            }
         }
     }
 }

@@ -154,7 +154,7 @@ pub fn list() -> Vec<SaveInfo> {
                 saved_at: f.saved_at,
                 players: f.state.players.iter().map(|p| (p.name.clone(), p.ai, p.color)).collect(),
                 network: f.network,
-                finished: f.state.winner.is_some(),
+                finished: f.state.is_over(),
                 game_version: f.game_version,
                 error: None,
                 path,

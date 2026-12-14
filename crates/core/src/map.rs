@@ -34,11 +34,14 @@ pub struct Tile {
     /// По клетке течёт река.
     #[serde(default)]
     pub river: bool,
+    /// Сколько уже добыто из залежи (запасы конечны).
+    #[serde(default)]
+    pub mined: u16,
 }
 
 impl Tile {
     pub fn new(terrain: Terrain, oil: bool) -> Self {
-        Tile { terrain, oil, infra: 0, slots: [Slot::Empty; 6], owner: None, infra_owner: None, fallout: 0, deposit: None, river: false }
+        Tile { terrain, oil, infra: 0, slots: [Slot::Empty; 6], owner: None, infra_owner: None, fallout: 0, deposit: None, river: false, mined: 0 }
     }
 
     /// Владелец коммуникаций в клетке.

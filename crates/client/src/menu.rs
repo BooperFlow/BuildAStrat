@@ -57,6 +57,12 @@ pub struct Menu {
     world_back: Page,
     /// Режим: пошаговый (false) или реальное время (true).
     realtime: bool,
+    /// Условия победы: 0 — реалистичные до 2000 г., 1 — без даты, 2 — до 1950 г., 3 — классика.
+    victory: usize,
+    /// Экономическая победа.
+    economic: bool,
+    /// Раскрытые разделы настройки мира: мир, правила, природа.
+    world_open: [bool; 3],
     /// Предпросмотр: ключ настроек и сгенерированная карта.
     preview: Option<(String, Map)>,
     saves: Vec<SaveInfo>,
@@ -116,11 +122,28 @@ impl Menu {
             gen: Default::default(),
             world_back: Page::Single,
             realtime: false,
+            victory: 0,
+            economic: false,
+            world_open: [true, true, !narrow()],
             preview: None,
             saves: saves::list(),
             scroll: 0.0,
             confirm_delete: None,
             error: None,
+        }
+    }
+
+    /// Условия победы из настроек меню.
+    pub fn victory_rules(&self) -> buildastrat_core::war::VictoryRules {
+        use buildastrat_core::war::VictoryRules;
+        let end_year = match self.victory {
+            0 => Some(2000),
+            2 => Some(1950),
+            _ => None,
+        };
+        match self.victory {
+            3 => VictoryRules::classic(),
+            _ => VictoryRules { end_year, economic: self.economic, ..VictoryRules::realistic() },
         }
     }
 
@@ -323,7 +346,7 @@ impl Menu {
             }
             let seed = self.seed.parse().unwrap_or_else(|_| random_seed());
             let mode = if self.realtime { buildastrat_core::GameMode::RealTime } else { buildastrat_core::GameMode::TurnBased };
-            return Some(MenuOut::Local(GameConfig { fog: self.fog, gen: self.gen, mode, ..GameConfig::new(MapSize::ALL[self.map_idx], seed, setups) }));
+            return Some(MenuOut::Local(GameConfig { fog: self.fog, gen: self.gen, mode, victory: self.victory_rules(), ..GameConfig::new(MapSize::ALL[self.map_idx], seed, setups) }));
         }
         if players < 2 {
             g.text("Нужно хотя бы 2 участника", r.x + r.w - 228.0, by - 10.0, 13, BAD, false);
@@ -406,6 +429,7 @@ impl Menu {
                         gen: self.gen,
                         autosave: None,
                         mode: if self.realtime { buildastrat_core::GameMode::RealTime } else { buildastrat_core::GameMode::TurnBased },
+                        victory: self.victory_rules(),
                     }));
                 }
                 _ => self.error("Неверный порт"),
@@ -481,7 +505,7 @@ impl Menu {
     fn world_page(&mut self, g: &Gfx) -> Option<MenuOut> {
         use buildastrat_core::map::{MapGen, WorldType};
         let nr = narrow();
-        let (w, h) = if nr { (uw() - 16.0, 980.0) } else { (980.0_f32.min(uw() - 20.0), 680.0) };
+        let (w, h) = if nr { (uw() - 16.0, (uh() - 16.0).min(1080.0)) } else { (980.0_f32.min(uw() - 20.0), 770.0_f32.min(uh() - 16.0)) };
         let r = Rect::new((uw() - w) / 2.0, (uh() - h) / 2.0, w, h);
         panel(r);
         g.text("НАСТРОЙКА МИРА", r.x + 28.0, r.y + 42.0, 22, GILT, true);
@@ -490,49 +514,94 @@ impl Menu {
         let cx = if nr { r.x + w - 28.0 - 220.0 } else { r.x + 230.0 };
         let fw = if nr { 220.0 } else { 260.0 };
         let mut y = r.y + 70.0;
-        g.text("Тип мира", lx, y + 22.0, 15, TEXT, false);
-        let names: Vec<&str> = WorldType::ALL.iter().map(|t| t.name()).collect();
-        let mut wi = WorldType::ALL.iter().position(|t| *t == self.gen.world).unwrap_or(0);
-        if g.choice(Rect::new(cx, y, fw, 34.0), &mut wi, &names) {
-            self.gen.world = WorldType::ALL[wi];
-        }
-        y += 40.0;
-        for l in g.wrap(self.gen.world.desc(), 12, w - 56.0) {
-            g.text(&l, lx, y + 12.0, 12, TEXT_DIM, false);
-            y += 16.0;
-        }
-        y += 10.0;
-        g.text("Режим игры", lx, y + 22.0, 15, TEXT, false);
-        let mut mi = usize::from(self.realtime);
-        if g.choice(Rect::new(cx, y, fw, 34.0), &mut mi, &["Пошаговый", "Реальное время (RTS)"]) {
-            self.realtime = mi == 1;
-        }
-        y += 40.0;
-        g.text(if nr { "Глобус" } else { "Глобус (замкнут по горизонтали)" }, lx, y + 22.0, 15, TEXT, false);
-        g.toggle(Rect::new(cx + fw - 52.0, y + 4.0, 52.0, 26.0), &mut self.gen.globe);
-        y += 40.0;
-        g.text("Размер", lx, y + 22.0, 15, TEXT, false);
-        let sizes: Vec<&str> = MapSize::ALL.iter().map(|m| m.name()).collect();
-        g.choice(Rect::new(cx, y, fw, 34.0), &mut self.map_idx, &sizes);
-        y += 46.0;
-        g.text("Зерно", lx, y + 22.0, 15, TEXT, false);
-        g.text_field(Rect::new(cx, y, fw - 110.0, 34.0), &mut self.seed, 10, &mut self.focus, 9, digit_char);
-        if g.button(Rect::new(cx + fw - 100.0, y, 100.0, 34.0), "Случайно", true) {
-            self.seed = random_seed().to_string();
-        }
-        y += 50.0;
-        let gen = &mut self.gen;
-        for (label, v) in [("Вода", &mut gen.water), ("Рельеф (холмы, горы)", &mut gen.relief), ("Леса", &mut gen.forest), ("Пустыни", &mut gen.desert), ("Нефть", &mut gen.oil)] {
-            g.text(label, lx, y + 22.0, 15, TEXT, false);
-            let mut i = *v as usize;
-            if g.choice(Rect::new(cx, y, fw, 34.0), &mut i, &MapGen::LEVELS) {
-                *v = i as u8;
+        // разделы сворачиваются: на узком экране «Природа» свёрнута сразу
+        let section = |g: &Gfx, y: &mut f32, title: &str, open: &mut bool| {
+            let hr = Rect::new(lx - 6.0, *y, if nr { w - 44.0 } else { 480.0 }, 30.0);
+            let hov = hr.contains(umouse());
+            draw_rectangle(hr.x, hr.y, hr.w, hr.h, if hov { PANEL_HI } else { Color::new(0.07, 0.12, 0.19, 1.0) });
+            g.text(&format!("{} {title}", if *open { "▾" } else { "▸" }), lx, *y + 21.0, 16, GILT, true);
+            if uclick(hr) {
+                *open = !*open;
+                crate::audio::play(crate::audio::Sfx::Click);
             }
-            y += 44.0;
+            *y += 36.0;
+        };
+        let mut open = self.world_open;
+        section(g, &mut y, "Мир", &mut open[0]);
+        if open[0] {
+            g.text("Тип мира", lx, y + 22.0, 15, TEXT, false);
+            let names: Vec<&str> = WorldType::ALL.iter().map(|t| t.name()).collect();
+            let mut wi = WorldType::ALL.iter().position(|t| *t == self.gen.world).unwrap_or(0);
+            if g.choice(Rect::new(cx, y, fw, 34.0), &mut wi, &names) {
+                self.gen.world = WorldType::ALL[wi];
+            }
+            y += 40.0;
+            for l in g.wrap(self.gen.world.desc(), 12, if nr { w - 56.0 } else { 470.0 }) {
+                g.text(&l, lx, y + 12.0, 12, TEXT_DIM, false);
+                y += 16.0;
+            }
+            y += 6.0;
+            g.text("Размер", lx, y + 22.0, 15, TEXT, false);
+            let sizes: Vec<&str> = MapSize::ALL.iter().map(|m| m.name()).collect();
+            g.choice(Rect::new(cx, y, fw, 34.0), &mut self.map_idx, &sizes);
+            y += 40.0;
+            g.text(if nr { "Глобус" } else { "Глобус (замкнут по горизонтали)" }, lx, y + 22.0, 15, TEXT, false);
+            g.toggle(Rect::new(cx + fw - 52.0, y + 4.0, 52.0, 26.0), &mut self.gen.globe);
+            y += 40.0;
+            g.text("Зерно", lx, y + 22.0, 15, TEXT, false);
+            g.text_field(Rect::new(cx, y, fw - 110.0, 34.0), &mut self.seed, 10, &mut self.focus, 9, digit_char);
+            if g.button(Rect::new(cx + fw - 100.0, y, 100.0, 34.0), "Случайно", true) {
+                self.seed = random_seed().to_string();
+            }
+            y += 46.0;
         }
-        if g.button(Rect::new(lx, y + 4.0, 200.0, 32.0), "Сбросить", true) {
-            self.gen = MapGen::default();
+        section(g, &mut y, "Правила", &mut open[1]);
+        if open[1] {
+            g.text("Режим игры", lx, y + 22.0, 15, TEXT, false);
+            let mut mi = usize::from(self.realtime);
+            if g.choice(Rect::new(cx, y, fw, 34.0), &mut mi, &["Пошаговый", "Реальное время (RTS)"]) {
+                self.realtime = mi == 1;
+            }
+            y += 40.0;
+            g.text("Победа", lx, y + 22.0, 15, TEXT, false);
+            g.choice(Rect::new(cx, y, fw, 34.0), &mut self.victory, &["Реализм, до 2000 г.", "Реализм, без даты", "Реализм, до 1950 г.", "Классика (мэрия)"]);
+            y += 40.0;
+            let vdesc = if self.victory == 3 {
+                "Потеря мэрии — поражение; война без объявления."
+            } else {
+                "Капитуляция, перенос столицы, войну объявляют, мир по военному счёту, коалиции, ядерная зима; к концу эпохи — победа по очкам."
+            };
+            for l in g.wrap(vdesc, 12, if nr { w - 56.0 } else { 470.0 }).into_iter().take(3) {
+                g.text(&l, lx, y + 12.0, 12, TEXT_DIM, false);
+                y += 16.0;
+            }
+            if self.victory != 3 {
+                y += 4.0;
+                g.text(if nr { "Экон. победа" } else { "Экономическая победа" }, lx, y + 22.0, 15, TEXT, false);
+                g.toggle(Rect::new(cx + fw - 52.0, y + 4.0, 52.0, 26.0), &mut self.economic);
+                y += 36.0;
+            }
+            y += 6.0;
         }
+        section(g, &mut y, "Природа", &mut open[2]);
+        if open[2] {
+            let gen = &mut self.gen;
+            for (label, v) in [("Вода", &mut gen.water), ("Рельеф (холмы, горы)", &mut gen.relief), ("Леса", &mut gen.forest), ("Пустыни", &mut gen.desert), ("Нефть", &mut gen.oil)] {
+                g.text(label, lx, y + 22.0, 15, TEXT, false);
+                let mut i = *v as usize;
+                if g.choice(Rect::new(cx, y, fw, 34.0), &mut i, &MapGen::LEVELS) {
+                    *v = i as u8;
+                }
+                y += 40.0;
+            }
+            if g.button(Rect::new(lx, y + 4.0, 200.0, 32.0), "Сбросить", true) {
+                self.gen = MapGen::default();
+            }
+            y += 40.0;
+        }
+        self.world_open = open;
+        // на узком экране предпросмотр — под разделами
+        let y = y - 48.0;
 
         // предпросмотр
         let pr = if nr { Rect::new(lx, y + 48.0, w - 56.0, (r.y + h - 100.0 - (y + 48.0)).max(120.0)) } else { Rect::new(r.x + 530.0, r.y + 70.0, w - 560.0, h - 150.0) };

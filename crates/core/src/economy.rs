@@ -9,6 +9,9 @@ use crate::defs::Infra;
 use crate::state::{GameState, PlayerId};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
+/// Сколько сырья рудник добывает за ход.
+pub const MINE_OUTPUT: i64 = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BuildingStatus {
     pub active: bool,
@@ -38,6 +41,11 @@ pub struct EconomyReport {
     pub workers_used: i64,
     /// Налоги с жителей (входят в income).
     pub taxes: i64,
+    /// Доход от зданий (входит в income).
+    pub buildings_income: i64,
+    /// Содержание армии: по юнитам и надбавка за её размер (входят в upkeep).
+    pub army_upkeep: i64,
+    pub army_size_upkeep: i64,
     /// Изменение населения в конце хода.
     pub pop_growth: i64,
     /// Изменение запасов материалов за ход.
@@ -121,6 +129,7 @@ impl GameState {
         let wc = self.network_components(Infra::WaterPipe, player);
         let oc = self.network_components(Infra::OilPipe, player);
 
+        let war_economy = self.players[player as usize].war_economy;
         let mut bs: Vec<_> = self.buildings.values().filter(|b| b.owner == player).collect();
         bs.sort_by_key(|b| (b.kind.def().priority, b.id));
         let idx: Vec<usize> = bs.iter().map(|b| self.map.index(b.hex).unwrap_or(0)).collect();
@@ -160,6 +169,8 @@ impl GameState {
                     Some("Нет топлива")
                 } else if workers < d.workers {
                     Some("Нет рабочих")
+                } else if b.kind == crate::defs::BuildingKind::Mine && self.map.get(b.hex).and_then(|t| t.deposit.map(|d| t.mined >= d.capacity())).unwrap_or(false) {
+                    Some("Залежь выработана")
                 } else if let Some((m, _)) = d.io.iter().find(|(m, v)| *v < 0 && stock.get(*m) < -v) {
                     Some(match m {
                         crate::defs::Material::Ore => "Нет руды",
@@ -198,17 +209,20 @@ impl GameState {
         for (k, b) in bs.iter().enumerate() {
             let d = b.kind.def();
             rep.workers_needed += d.workers;
-            // вместимость: дом без энергии/воды — 40%
-            rep.pop_capacity += if active[k] { d.housing } else if connected[k] { d.housing * 2 / 5 } else { 0 };
+            // вместимость: дом без энергии/воды — 40%, небоскрёб без лифтов — 20%
+            let idle_pct = if b.kind == crate::defs::BuildingKind::Skyscraper { 20 } else { 40 };
+            rep.pop_capacity += if active[k] { d.housing } else if connected[k] { d.housing * idle_pct / 100 } else { 0 };
             if active[k] {
                 rep.workers_used += d.workers;
                 for (m, v) in d.io.iter() {
+                    // военная экономика: заводы выпускают больше снаряжения
+                    let v = if *m == crate::defs::Material::Equipment && *v > 0 && war_economy { v * 3 / 2 } else { *v };
                     *rep.materials.entry(*m).or_default() += v;
                 }
                 // рудник добывает то, что лежит в клетке
                 if b.kind == crate::defs::BuildingKind::Mine {
                     if let Some(dep) = self.map.get(b.hex).and_then(|t| t.deposit) {
-                        *rep.materials.entry(dep.material()).or_default() += 3;
+                        *rep.materials.entry(dep.material()).or_default() += MINE_OUTPUT;
                     }
                 }
                 rep.power_prod += d.power_out;
@@ -220,15 +234,23 @@ impl GameState {
                 rep.fuel_prod += d.fuel_out;
                 rep.fuel_used += d.fuel_in;
                 rep.income += d.money;
+                rep.buildings_income += d.money;
                 rep.science += d.science;
             } else if connected[k] {
                 rep.income += d.money_idle;
+                rep.buildings_income += d.money_idle;
             }
             rep.status.insert(b.id, BuildingStatus { active: active[k], reason: reason[k] });
         }
         let pop = self.players[player as usize].population.max(0);
         rep.population = pop;
-        rep.taxes = pop;
+        // налоги: низкие 75%, обычные 100%, высокие 130%; военная экономика −20%
+        let tax = self.players[player as usize].tax;
+        let mut taxes = pop * [75, 100, 130][tax.min(2) as usize] / 100;
+        if war_economy {
+            taxes = taxes * 4 / 5;
+        }
+        rep.taxes = taxes;
         rep.income += rep.taxes;
         rep.pop_growth = if pop < rep.pop_capacity {
             ((rep.pop_capacity - pop + 3) / 4).max(1)
@@ -250,7 +272,20 @@ impl GameState {
         if self.players[player as usize].knows(crate::tech::Tech::Electronics) {
             rep.science = rep.science * 3 / 2;
         }
-        rep.upkeep = self.units.values().filter(|u| u.owner == player).map(|u| u.kind.def().upkeep).sum();
+        // высокие налоги и военная экономика тормозят рост, низкие — ускоряют
+        if rep.pop_growth > 0 {
+            if tax == 2 || war_economy {
+                rep.pop_growth = (rep.pop_growth + 1) / 2;
+            } else if tax == 0 {
+                rep.pop_growth += 1;
+            }
+        }
+        // содержание армии растёт быстрее её размера: большая армия разоряет
+        let army: Vec<_> = self.units.values().filter(|u| u.owner == player).collect();
+        let n = army.len() as i64;
+        rep.army_upkeep = army.iter().map(|u| u.kind.def().upkeep).sum();
+        rep.army_size_upkeep = n * n / 20;
+        rep.upkeep = rep.army_upkeep + rep.army_size_upkeep;
         rep
     }
 }

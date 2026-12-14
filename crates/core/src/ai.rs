@@ -31,11 +31,256 @@ pub fn take_turn(st: &mut GameState, p: PlayerId) -> Vec<GameEvent> {
     trades(st, p, &mut ev);
     market(st, p, &mut ev);
     research(st, p, &mut ev);
+    diplomacy(st, p, &mut ev);
+    policy(st, p, &mut ev);
+    nuclear(st, p, &mut ev);
     military(st, p, &mut ev);
     settle(st, p, &mut ev);
     economy(st, p, &mut ev);
     exec(st, p, Command::EndTurn, &mut ev);
     ev
+}
+
+/// Что бот знает о мире: под туманом войны — только увиденное и запомненное.
+fn perceived(st: &GameState, p: PlayerId) -> GameState {
+    if st.fog {
+        st.view_for(p)
+    } else {
+        st.clone()
+    }
+}
+
+/// Оценка силы чужой армии по тому, что видно (и чуть с запасом на невидимое).
+fn estimate(view: &GameState, e: PlayerId) -> i64 {
+    let seen = strength(view, e);
+    if view.fog {
+        seen * 5 / 4 + 20
+    } else {
+        seen
+    }
+}
+
+/// Принимает ли бот `me` союз с `from`.
+pub(crate) fn accepts_alliance(st: &GameState, me: PlayerId, from: PlayerId) -> bool {
+    use crate::war::Personality::*;
+    let attacked = st.hostility.get(&format!("{from}-{me}")).is_some_and(|&t| st.turn.saturating_sub(t) < 10);
+    if attacked || st.at_war(me, from) && st.victory.realistic {
+        return false;
+    }
+    if !st.victory.realistic {
+        return true;
+    }
+    let rel = st.relation(me, from);
+    let trust = st.players[from as usize].trust;
+    let common_enemy = st.enemies_of(me).iter().any(|e| st.at_war(from, *e));
+    match st.players[me as usize].personality {
+        Alliance => rel >= 0 && trust >= 25,
+        Trader => rel >= 10 && trust >= 35,
+        Aggressor => (rel >= 10 || common_enemy) && trust >= 20,
+        Isolationist => common_enemy && rel >= 20 && trust >= 40,
+    }
+}
+
+/// Принимает ли бот пакт о ненападении.
+pub(crate) fn accepts_pact(st: &GameState, me: PlayerId, from: PlayerId) -> bool {
+    use crate::war::Personality::*;
+    let rel = st.relation(me, from);
+    let trust = st.players[from as usize].trust;
+    if trust < 25 || rel < -20 {
+        return false;
+    }
+    match st.players[me as usize].personality {
+        // агрессор не связывает себе руки с тем, на кого собирается напасть
+        Aggressor => strength(st, me) * 2 < strength(st, from) * 3,
+        _ => true,
+    }
+}
+
+/// Принимает ли бот мир на условиях `terms`.
+pub(crate) fn accepts_peace(st: &GameState, me: PlayerId, from: PlayerId, terms: &crate::war::PeaceTerms) -> bool {
+    let will = st.players[me as usize].will;
+    let edge = st.score_vs(from, me) - st.score_vs(me, from);
+    if terms.money < 0 || (terms.value() == 0 && edge >= 0) {
+        return true; // нам платят или противник сам просит белый мир
+    }
+    if will < 40 {
+        return true;
+    }
+    if terms.value() == 0 {
+        return will < 70 || strength(st, me) < strength(st, from);
+    }
+    // требования по силам и мы проигрываем
+    will < 60 && edge > 0 && strength(st, me) < strength(st, from)
+}
+
+/// Хочет ли бот начать войну с `e`.
+fn wants_war(st: &GameState, view: &GameState, p: PlayerId, e: PlayerId) -> bool {
+    use crate::war::Personality::*;
+    if e == p || st.is_ally(p, e) || st.at_war(p, e) || st.players[e as usize].defeated {
+        return false;
+    }
+    let army = st.units.values().filter(|u| u.owner == p && u.kind.def().atk > 0).count();
+    if st.turn < PEACE_TURNS || army < 6 {
+        return st.casus_belli(p, e) && army >= 3;
+    }
+    let me = strength(st, p);
+    let them = estimate(view, e);
+    let pers = st.players[p as usize].personality;
+    let ratio = match pers {
+        Aggressor => 4,
+        Alliance => 5,
+        Trader | Isolationist => 6,
+    };
+    let strong = me * 3 >= them * ratio;
+    if st.bound_by_treaty(p, e) {
+        // договор нарушает только агрессор с подавляющим перевесом
+        return pers == Aggressor && me >= them * 2 && st.truce_until(p, e).is_none();
+    }
+    strong || (st.casus_belli(p, e) && me >= them)
+}
+
+/// Дипломатия: договоры, объявление войны, мир.
+fn diplomacy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
+    use crate::war::Personality::*;
+    if !st.victory.realistic {
+        return;
+    }
+    let view = perceived(st, p);
+    let n = st.players.len() as PlayerId;
+    let pers = st.players[p as usize].personality;
+    // мир: воля на исходе или война затянулась без перевеса
+    for e in st.enemies_of(p) {
+        let will = st.players[p as usize].will;
+        let edge = st.score_vs(p, e) - st.score_vs(e, p);
+        let tired = will < 35 || (st.players[p as usize].will < 60 && edge.abs() < 20 && st.turn % 6 == p as u32 % 6);
+        if !tired && edge < 60 {
+            continue;
+        }
+        if st.peace_offers.contains_key(&format!("{p}-{e}")) {
+            continue;
+        }
+        // требовать по силам: город при большом перевесе, иначе деньги
+        let mut terms = crate::war::PeaceTerms::default();
+        if edge >= 25 {
+            let seat = st.players[e as usize].city_hall;
+            if let Some(h) = st.buildings.values().filter(|b| b.owner == e && b.kind == BuildingKind::Town && b.hex != seat).map(|b| b.hex).min() {
+                terms.cities.push(h);
+            }
+        }
+        let left = edge - terms.value();
+        if left >= 5 {
+            terms.money = (left * 10).min(st.players[e as usize].money.max(0));
+        }
+        if st.check_peace(p, e, &terms).is_err() {
+            terms = crate::war::PeaceTerms::default();
+        }
+        exec(st, p, Command::ProposePeace { to: e, terms }, ev);
+    }
+    // ответить на предложения мира от людей
+    let offers: Vec<PlayerId> = st.peace_offers.keys().filter_map(|k| k.split_once('-')).filter(|(_, b)| b.parse::<PlayerId>().ok() == Some(p)).filter_map(|(a, _)| a.parse().ok()).collect();
+    for from in offers {
+        let terms = st.peace_offers[&format!("{from}-{p}")].clone();
+        let accept = accepts_peace(st, p, from, &terms);
+        exec(st, p, Command::AnswerPeace { from, accept }, ev);
+    }
+    let offers: Vec<PlayerId> = st.pact_offers.iter().filter(|(_, b)| *b == p).map(|(a, _)| *a).collect();
+    for from in offers {
+        let accept = accepts_pact(st, p, from);
+        exec(st, p, Command::AnswerPact { from, accept }, ev);
+    }
+    let offers: Vec<PlayerId> = st.proposals.iter().filter(|(_, b)| *b == p).map(|(a, _)| *a).collect();
+    for from in offers {
+        let accept = accepts_alliance(st, p, from);
+        exec(st, p, Command::AnswerAlliance { from, accept }, ev);
+    }
+    // война
+    for e in 0..n {
+        if !wants_war(st, &view, p, e) {
+            continue;
+        }
+        if st.pact(p, e).is_some_and(|pc| pc.until.is_none()) && pers != Aggressor {
+            // честный выход из пакта: денонсация, война — после срока
+            exec(st, p, Command::DenouncePact { with: e }, ev);
+            continue;
+        }
+        let force = st.bound_by_treaty(p, e);
+        if exec(st, p, Command::DeclareWar { on: e, force }, ev) {
+            break; // одна новая война за раз
+        }
+    }
+    // пакты и союзы в мирное время
+    if st.turn % 5 == (p as u32) % 5 && st.turn > 3 {
+        for e in 0..n {
+            if e == p || st.players[e as usize].defeated || st.at_war(p, e) {
+                continue;
+            }
+            let rel = st.relation(p, e);
+            if st.pact(p, e).is_none() && !st.is_ally(p, e) && rel >= -10 && pers != Aggressor && !st.pact_offers.contains(&(p, e)) {
+                exec(st, p, Command::ProposePact { to: e }, ev);
+            }
+            let common = st.enemies_of(p).iter().any(|x| st.at_war(e, *x));
+            if !st.is_ally(p, e) && (rel >= 40 || (common && rel >= 10)) && matches!(pers, Alliance | Trader) && !st.proposals.contains(&(p, e)) {
+                exec(st, p, Command::ProposeAlliance { to: e }, ev);
+            }
+        }
+    }
+}
+
+/// Налоги и военная экономика.
+fn policy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
+    let at_war = !st.enemies_of(p).is_empty() && st.victory.realistic;
+    let pl = &st.players[p as usize];
+    let tax = if pl.will < 50 { 0 } else if pl.money < 30 && !at_war { 2 } else { 1 };
+    if pl.tax != tax || pl.war_economy != at_war {
+        exec(st, p, Command::SetPolicy { tax, war_economy: at_war }, ev);
+    }
+    // столица: восстановить мэрию на руинах, когда можно
+    if st.check_rebuild_capital(p).is_ok() {
+        exec(st, p, Command::RebuildCapital, ev);
+    }
+}
+
+/// Ядерная доктрина: сдерживание, ПРО при ядерном соседе, удар — только
+/// в ответ или на краю гибели.
+fn nuclear(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
+    use crate::tech::Tech;
+    let me = &st.players[p as usize];
+    let threat = st.players.iter().any(|o| o.id != p && !o.defeated && o.knows(Tech::NuclearWeapons) && !st.is_ally(o.id, p));
+    let money = me.money;
+    // ПРО у столицы и городов
+    if threat && me.knows(Tech::MissileDefense) && count(st, p, BuildingKind::Abm) < 1 + count(st, p, BuildingKind::Town).min(2) && money > 260 {
+        let seat = st.players[p as usize].city_hall;
+        try_build_where(st, p, BuildingKind::Abm, money - 60, ev, &|st, h| st.map.dist(h, seat) <= 3);
+    }
+    if !st.players[p as usize].knows(Tech::NuclearWeapons) {
+        return;
+    }
+    // сдерживание: шахта и 1–2 ракеты
+    if count(st, p, BuildingKind::MissileSilo) == 0 && st.players[p as usize].money > 400 {
+        try_build(st, p, BuildingKind::MissileSilo, st.players[p as usize].money - 100, ev);
+    }
+    let pl = &st.players[p as usize];
+    if pl.nukes as usize + pl.assembling.len() < 2 && st.check_buy_nuke(p).is_ok() && pl.money > crate::state::NUKE_COST + 150 {
+        exec(st, p, Command::BuyNuke, ev);
+    }
+    // применение: ответ на удар или последний довод при капитуляции
+    if st.players[p as usize].nukes == 0 {
+        return;
+    }
+    let desperate = st.players[p as usize].will < 25;
+    for e in st.enemies_of(p) {
+        let nuked_by = st.firsts.contains(&format!("nuked:{e}-{p}"));
+        if !(nuked_by || desperate) {
+            continue;
+        }
+        let seat = st.players[e as usize].city_hall;
+        if let Ok(b) = st.check_launch(p, seat, false) {
+            let _ = b;
+            if exec(st, p, Command::LaunchNuke { target: seat, force: false }, ev) {
+                break;
+            }
+        }
+    }
 }
 
 const NETS: [Infra; 3] = [Infra::Road, Infra::PowerLine, Infra::WaterPipe];
@@ -51,9 +296,13 @@ fn wronged_by(st: &GameState, p: PlayerId, e: PlayerId) -> bool {
 }
 
 /// Готов ли `p` воевать с `e`: в ответ на нападение или с явным перевесом и после мирного периода.
+/// В реалистичных правилах — только если война объявлена.
 fn may_attack(st: &GameState, p: PlayerId, e: PlayerId) -> bool {
     if e == p || st.is_ally(p, e) {
         return false;
+    }
+    if st.victory.realistic {
+        return st.at_war(p, e);
     }
     if wronged_by(st, p, e) {
         return true;
@@ -120,7 +369,10 @@ fn research(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
     if st.players[p as usize].research.is_some() {
         return;
     }
-    let order = [WaterSupply, MilitaryScience, OilDrilling, Urbanization, Refining, Services, Motorization, Armor, AtomicPhysics, NuclearPower, Electronics, Photovoltaics];
+    let order = [
+        WaterSupply, MilitaryScience, OilDrilling, Urbanization, Fortification, Refining, HighRise, Motorization, Services, AntiTank, Armor, Rocketry, AtomicPhysics, NuclearPower, MissileDefense, NuclearWeapons, Electronics,
+        Photovoltaics,
+    ];
     if let Some(t) = order.into_iter().find(|t| st.can_research(p, *t)) {
         exec(st, p, Command::SetResearch { tech: t }, ev);
     }
@@ -292,10 +544,13 @@ fn economy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
                 BuildingKind::Farm
             }
         } else if lacks("Нет энергии") || power_free < 2 || (count(st, p, BuildingKind::SteelMill) == 0 && mine_on(st, p, crate::defs::Deposit::Iron) > 0 && power_free < 3) {
+            let coal = rep.materials.get(&crate::defs::Material::Coal).copied().unwrap_or(0);
             if st.players[p as usize].knows(crate::tech::Tech::Photovoltaics) {
                 BuildingKind::SolarPlant
             } else if count(st, p, BuildingKind::HydroPlant) < 3 {
                 BuildingKind::HydroPlant
+            } else if coal >= 2 || st.players[p as usize].stock.coal > 30 {
+                BuildingKind::CoalPlant
             } else {
                 BuildingKind::PowerPlant
             }
@@ -387,28 +642,47 @@ fn dist_field(st: &GameState, goal: Hex) -> BTreeMap<Hex, i32> {
     d
 }
 
+/// Какой юнит купить: ответ на то, что видно у противника, и качество вместо массы.
+fn pick_unit(st: &GameState, view: &GameState, p: PlayerId, have: usize) -> UnitKind {
+    let has_base = count(st, p, BuildingKind::MilitaryBase) > 0;
+    if !has_base {
+        return UnitKind::Infantry;
+    }
+    let pl = &st.players[p as usize];
+    let knows = |k: UnitKind| k.def().tech.is_none_or(|t| pl.knows(t));
+    let mine = |k: UnitKind| st.units.values().filter(|u| u.owner == p && u.kind == k).count();
+    let enemy_armor = view.units.values().filter(|u| u.owner != p && st.at_war(p, u.owner) && u.kind.def().armored && !u.kind.def().naval).count();
+    if enemy_armor > mine(UnitKind::AntiTank) && knows(UnitKind::AntiTank) {
+        return UnitKind::AntiTank;
+    }
+    let fuel = pl.fuel;
+    match (st.turn as usize + have) % 5 {
+        0 | 3 if knows(UnitKind::Tank) && fuel >= 8 => UnitKind::Tank,
+        1 if knows(UnitKind::Artillery) => UnitKind::Artillery,
+        2 if knows(UnitKind::Apc) && fuel >= 6 => UnitKind::Apc,
+        4 if knows(UnitKind::AntiTank) && mine(UnitKind::AntiTank) * 4 < have => UnitKind::AntiTank,
+        _ => UnitKind::Infantry,
+    }
+}
+
 fn military(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
     let home = st.players[p as usize].city_hall;
+    let view = perceived(st, p);
     // закупка
     let mine = st.units.values().filter(|u| u.owner == p).count();
-    let threatened = enemy_near(st, p, home, 4).is_some();
+    let threatened = enemy_near(&view, p, home, 4).is_some();
     let rich = (st.players[p as usize].money / 300) as usize;
-    let at_war = st.players.iter().any(|e| e.id != p && !e.defeated && wronged_by(st, p, e.id));
+    let at_war = st.players.iter().any(|e| e.id != p && !e.defeated && (wronged_by(st, p, e.id) || (st.victory.realistic && st.at_war(p, e.id))));
     let rep = st.economy(p);
     let fed = rep.food_prod - rep.food_need >= 1;
-    // в мирное время армия небольшая: войска едят и требуют денег
+    // в мирное время армия небольшая: войска едят и требуют денег, а большая армия
+    // стоит всё дороже — держим содержание по средствам
     let base = 2 + st.turn as usize / 6 + rich;
-    let want = if threatened || at_war { (base + 4).min(18) } else if fed { base.min(10) } else { mine };
+    let affordable = rep.income - rep.upkeep >= 6;
+    let want = if threatened || at_war { (base + 4).min(18) } else if fed && affordable { base.min(10) } else { mine };
     let mut have = mine;
     while have < want {
-        let has_base = count(st, p, BuildingKind::MilitaryBase) > 0;
-        let fuel = st.players[p as usize].fuel;
-        let kind = match (has_base, (st.turn as usize + have) % 4) {
-            (true, 0) if fuel >= 8 => UnitKind::Tank,
-            (true, 1) => UnitKind::Artillery,
-            (true, 2) if fuel >= 6 => UnitKind::Apc,
-            _ => UnitKind::Infantry,
-        };
+        let kind = pick_unit(st, &view, p, have);
         let spawners: Vec<Hex> = st
             .buildings
             .values()
@@ -437,7 +711,15 @@ fn military(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
         .players
         .iter()
         .filter(|e| !e.defeated && may_attack(st, p, e.id))
-        .map(|e| (st.map.dist(e.city_hall, home), e.city_hall))
+        .map(|e| {
+            // столица (или временная) противника; правительство в изгнании — ближайший его отряд
+            let seat = if st.buildings.values().any(|b| b.owner == e.id && b.kind.is_city()) {
+                e.city_hall
+            } else {
+                view.units.values().filter(|u| u.owner == e.id).map(|u| (st.map.dist(u.hex, home), u.hex)).min().map_or(e.city_hall, |x| x.1)
+            };
+            (st.map.dist(seat, home), seat)
+        })
         .min()
         .map(|x| x.1);
     let mut fields: BTreeMap<Hex, BTreeMap<Hex, i32>> = BTreeMap::new();
@@ -452,6 +734,18 @@ fn military(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
         if u.kind == UnitKind::Settlers {
             continue;
         }
+        // у руин столицы нужен свой отряд, чтобы восстановить мэрию
+        if let Some(ruins) = st.players[p as usize].old_capital {
+            if n == 0 && st.map.dist(u.hex, ruins) > 1 && st.players[p as usize].money > 300 {
+                let field = fields.entry(ruins).or_insert_with(|| dist_field(st, ruins));
+                let reach = st.reachable(id);
+                let best = reach.keys().filter(|h| **h != ruins).filter_map(|h| (0..6).find(|&k| st.slot(*h, k) == Some(Slot::Empty)).map(|k| (field.get(h).copied().unwrap_or(10_000), *h, k))).min();
+                if let Some((_, h, k)) = best {
+                    exec(st, p, Command::MoveUnit { unit: id, hex: h, slot: k as u8 }, ev);
+                }
+                continue;
+            }
+        }
         let supply = st
             .buildings
             .values()
@@ -462,7 +756,7 @@ fn military(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
         let hurt = u.hp * 10 < u.kind.def().hp * 4;
         let goal = if let (true, Some(s)) = (hurt, supply) {
             s
-        } else if let Some(t) = enemy_near(st, p, home, 5).filter(|h| st.units.values().any(|e| e.hex == *h && may_attack(st, p, e.owner))) {
+        } else if let Some(t) = enemy_near(&view, p, home, 5).filter(|h| view.units.values().any(|e| e.hex == *h && may_attack(st, p, e.owner))) {
             t
         } else if n < defenders {
             home
@@ -513,7 +807,7 @@ fn attack_best(st: &mut GameState, p: PlayerId, id: u32, buildings: bool, ev: &m
                 Some(Slot::Building(b)) => st.buildings[&b].owner,
                 _ => continue,
             };
-            let intruder = matches!(st.slot(h, k), Some(Slot::Unit(t)) if st.units[&t].kind.def().atk > 0) && st.in_reach(p, h);
+            let intruder = matches!(st.slot(h, k), Some(Slot::Unit(t)) if st.units[&t].kind.def().atk > 0) && st.in_reach(p, h) && !st.victory.realistic;
             if !may_attack(st, p, owner) && !intruder {
                 continue;
             }

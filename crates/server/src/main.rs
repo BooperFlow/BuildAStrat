@@ -1,4 +1,6 @@
-//! Выделенный сервер: `buildastrat-server --port 7777 --players 2 --ai 1 --seed 42 --map medium [--no-fog] [--load save.json] [--password пароль] [--save файл] [--realtime]`
+//! Выделенный сервер: `buildastrat-server --port 7777 --players 2 --ai 1 --seed 42 --map medium [--no-fog] [--load save.json] [--password пароль] [--save файл] [--realtime] [--classic] [--end-year 2000|0] [--economic]`
+//! `--classic` — классическая победа (потеря мэрии — поражение); по умолчанию реалистичные правила:
+//! капитуляция, перенос столицы, объявление войны, мир, конец партии в `--end-year` (0 — без даты).
 //! Партия сохраняется в начале каждого хода (по умолчанию buildastrat-server-autosave.json) —
 //! продолжить: `--load buildastrat-server-autosave.json`.
 //! Трафик всегда зашифрован (Noise); с паролем в комнату не войдёт посторонний.
@@ -32,6 +34,12 @@ fn main() {
         auto_start: true,
         log: true,
         load: None,
+        victory: if std::env::args().any(|a| a == "--classic") {
+            buildastrat_core::war::VictoryRules::classic()
+        } else {
+            let end = arg("--end-year", 2000u16);
+            buildastrat_core::war::VictoryRules { end_year: (end > 0).then_some(end), economic: std::env::args().any(|a| a == "--economic"), ..buildastrat_core::war::VictoryRules::realistic() }
+        },
     };
     let mut cfg = cfg;
     if let Some(path) = std::env::args().position(|a| a == "--load").and_then(|i| std::env::args().nth(i + 1)) {

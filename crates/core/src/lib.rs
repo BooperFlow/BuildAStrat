@@ -14,6 +14,7 @@ pub mod rules;
 pub mod save;
 pub mod state;
 pub mod tech;
+pub mod war;
 
 pub use command::{Command, GameEvent};
 pub use defs::{BuildingKind, Infra, Terrain, UnitKind};

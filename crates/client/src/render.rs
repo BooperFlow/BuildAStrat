@@ -104,6 +104,25 @@ impl App {
                 draw_circle(c.x, c.y, 5.0 * z, Color::from_rgba(60, 120, 190, 255));
             }
         }
+        // руины разрушенных мэрий (статичные, без анимации)
+        for pl in &st.players {
+            let Some(rh) = pl.old_capital else { continue };
+            for &(i, h, c) in known.iter().filter(|(_, h, _)| *h == rh) {
+                if st.map.tiles[i].slots.iter().any(|x| matches!(x, Slot::Building(_))) {
+                    continue;
+                }
+                let _ = h;
+                let stone = Color::from_rgba(150, 140, 125, 255);
+                let dark = Color::from_rgba(80, 74, 66, 255);
+                for (dx, dy, r) in [(-0.35, 0.2, 0.22), (0.1, 0.3, 0.26), (0.38, 0.05, 0.18), (-0.1, -0.2, 0.2), (0.25, -0.35, 0.14)] {
+                    draw_poly(c.x + dx * s, c.y + dy * s, 5, r * s, 17.0, if r > 0.2 { stone } else { dark });
+                }
+                // обломок колонны и флаг владельца
+                draw_rectangle(c.x - 0.5 * s, c.y - 0.45 * s, 0.1 * s, 0.4 * s, Color::from_rgba(200, 192, 172, 255));
+                draw_line(c.x + 0.5 * s, c.y - 0.1 * s, c.x + 0.5 * s, c.y - 0.6 * s, 1.5, dark);
+                draw_rectangle(c.x + 0.5 * s, c.y - 0.6 * s, 0.22 * s, 0.13 * s, rgb(pl.color));
+            }
+        }
         // 3. Сетка: тонкие спицы слотов и контур гекса.
         let grid = Color::new(0.0, 0.0, 0.0, 0.16);
         for &(i, _, c) in known.iter().filter(|_| show_grid) {

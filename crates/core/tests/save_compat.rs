@@ -118,6 +118,13 @@ fn make_fixtures() {
     offer.give.food = 10;
     offer.get_money = 25;
     st.trades.insert("1-0".into(), offer);
+    // война, пакт, мир, воля, перенос столицы (с 0.11)
+    st.apply(1, &Command::DeclareWar { on: 0, force: false }).ok();
+    st.war_score.insert("1-0".into(), 30);
+    st.peace_offers.insert("1-0".into(), buildastrat_core::war::PeaceTerms { cities: vec![], money: 50 });
+    st.pacts.insert("0-2".into(), buildastrat_core::war::Pact { since: st.turn, until: None });
+    st.players[0].will = 71;
+    st.players[2].assembling.push(st.turn + 2);
     let path = dir().join(format!("v{SAVE_FORMAT}_game-{ver}_midgame.json"));
     if !path.exists() {
         std::fs::write(&path, SaveFile::new(st.clone(), ver, 0, format!("Эталон {ver}"), false).to_json()).unwrap();
@@ -147,4 +154,13 @@ fn make_fixtures() {
     if !path.exists() {
         std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
     }
+}
+
+/// Протокол и сохранения не несут ничего, что зависит от способа отрисовки:
+/// будущий 3D-клиент играет с 2D на одном сервере. Отпечаток правил стабилен.
+#[test]
+fn rules_fingerprint_is_stable_within_a_build() {
+    use buildastrat_core::protocol::rules_fingerprint;
+    assert_eq!(rules_fingerprint(), rules_fingerprint());
+    assert_ne!(rules_fingerprint(), 0);
 }

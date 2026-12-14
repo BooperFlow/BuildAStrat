@@ -44,6 +44,8 @@ pub struct ServerConfig {
     pub autosave: Option<std::path::PathBuf>,
     /// Пошаговый режим или реальное время.
     pub mode: buildastrat_core::GameMode,
+    /// Условия победы.
+    pub victory: buildastrat_core::war::VictoryRules,
 }
 
 impl Default for ServerConfig {
@@ -62,6 +64,7 @@ impl Default for ServerConfig {
             gen: Default::default(),
             autosave: None,
             mode: Default::default(),
+            victory: buildastrat_core::war::VictoryRules::realistic(),
         }
     }
 }
@@ -268,7 +271,7 @@ impl Server {
                 }
                 setups.push(PlayerSetup::ai(format!("Компьютер {}", i + 1)));
             }
-            GameState::new(&GameConfig { fog: self.cfg.fog, gen: self.cfg.gen, mode: self.cfg.mode, ..GameConfig::new(self.cfg.map, self.cfg.seed, setups) })
+            GameState::new(&GameConfig { fog: self.cfg.fog, gen: self.cfg.gen, mode: self.cfg.mode, victory: self.cfg.victory, ..GameConfig::new(self.cfg.map, self.cfg.seed, setups) })
         };
         self.tokens = (0..st.players.len()).map(|_| new_token()).collect();
         let events = st.run_ai();
@@ -440,7 +443,10 @@ fn handshake(stream: TcpStream, key: &[u8; 32], tx: Sender<Ev>) {
     let Ok((mut w, mut r)) = secure::accept(stream, key, PROTOCOL_VERSION) else { return };
     let _ = r.set_read_timeout(Some(Duration::from_secs(10)));
     match r.recv_json::<ClientMsg>() {
-        Ok(ClientMsg::Hello { name, protocol, token }) if protocol == PROTOCOL_VERSION => {
+        Ok(ClientMsg::Hello { protocol, rules, .. }) if protocol == PROTOCOL_VERSION && rules != buildastrat_core::protocol::rules_fingerprint() => {
+            send(&mut w, &ServerMsg::Rejected("Правила игры на сервере и у вас различаются — обновите игру".into()))
+        }
+        Ok(ClientMsg::Hello { name, protocol, token, .. }) if protocol == PROTOCOL_VERSION => {
             let _ = r.set_read_timeout(None);
             let name: String = name.trim().chars().filter(|c| !c.is_control()).take(24).collect();
             let name = if name.is_empty() { "Игрок".to_string() } else { name };

@@ -18,7 +18,12 @@ pub const TOWN_RADIUS: i32 = 2;
 /// Минимальное расстояние между центрами городов.
 pub const CITY_SPACING: i32 = 4;
 pub const NUKE_RANGE: i32 = 14;
-pub const NUKE_COST: i64 = 300;
+pub const NUKE_COST: i64 = 500;
+/// Сборка ракеты, ходов.
+pub const NUKE_ASSEMBLY: u32 = 3;
+/// ПРО: радиус прикрытия и шанс перехвата одной системы.
+pub const ABM_RADIUS: i32 = 5;
+pub const ABM_CHANCE: f64 = 0.35;
 pub const NUKE_FUEL: i64 = 10;
 pub const FALLOUT_TURNS: u8 = 8;
 pub const HEAL_AT_SUPPLY: i32 = 4;
@@ -26,8 +31,8 @@ pub const START_POPULATION: i64 = 6;
 pub const START_STOCK: Stock = Stock { ore: 6, coal: 3, uranium: 0, steel: 40, equipment: 15, food: 30 };
 /// Сколько жителей кормит единица продовольствия за ход.
 pub const PEOPLE_PER_FOOD: i64 = 2;
-pub const NUKE_URANIUM: i64 = 3;
-pub const NUKE_STEEL: i64 = 20;
+pub const NUKE_URANIUM: i64 = 5;
+pub const NUKE_STEEL: i64 = 40;
 /// Наценка и скидка мирового рынка, в процентах от базовой цены.
 pub const MARKET_BUY: i64 = 130;
 pub const MARKET_SELL: i64 = 70;
@@ -96,6 +101,9 @@ pub struct GameConfig {
     pub gen: MapGen,
     #[serde(default)]
     pub mode: GameMode,
+    /// Условия победы (старые миры — классика).
+    #[serde(default)]
+    pub victory: crate::war::VictoryRules,
 }
 
 /// Пошаговая игра или стратегия в реальном времени.
@@ -120,7 +128,7 @@ fn yes() -> bool {
 impl GameConfig {
     pub fn new(size: MapSize, seed: u64, players: Vec<PlayerSetup>) -> Self {
         let (width, height) = size.dims();
-        GameConfig { width, height, seed, players, fog: true, gen: MapGen::default(), mode: GameMode::TurnBased }
+        GameConfig { width, height, seed, players, fog: true, gen: MapGen::default(), mode: GameMode::TurnBased, victory: crate::war::VictoryRules::realistic() }
     }
 }
 
@@ -165,6 +173,62 @@ pub struct Player {
     /// Склад сырья и продукции.
     #[serde(default)]
     pub stock: Stock,
+    /// Воля к сопротивлению, 0–100: на нуле держава капитулирует.
+    #[serde(default = "full_will")]
+    pub will: i32,
+    /// Руины мэрии (столица перенесена во временную).
+    #[serde(default)]
+    pub old_capital: Option<Hex>,
+    /// С какого хода столица временная (None — постоянная).
+    #[serde(default)]
+    pub temp_since: Option<u32>,
+    /// Ход последнего переноса столицы.
+    #[serde(default)]
+    pub capital_moved: u32,
+    /// Ходов подряд с экономическим перевесом.
+    #[serde(default)]
+    pub econ_streak: u32,
+    /// Престиж: первенство в науке, победы, выгодный мир.
+    #[serde(default)]
+    pub prestige: i64,
+    /// Доверие других держав к слову этой (0–100).
+    #[serde(default = "half")]
+    pub trust: i32,
+    /// ПРО: сколько перехватов подряд не удалось (псевдослучайное распределение).
+    #[serde(default)]
+    pub abm_fails: u32,
+    /// Налоги: 0 — низкие, 1 — обычные, 2 — высокие.
+    #[serde(default = "one")]
+    pub tax: u8,
+    /// Военная экономика: больше снаряжения, меньше налогов и роста.
+    #[serde(default)]
+    pub war_economy: bool,
+    /// Ракеты в сборке: ход готовности каждой.
+    #[serde(default)]
+    pub assembling: Vec<u32>,
+    /// Капитулировала.
+    #[serde(default)]
+    pub capitulated: bool,
+    /// Характер компьютерного правителя.
+    #[serde(default)]
+    pub personality: crate::war::Personality,
+}
+
+fn full_will() -> i32 {
+    100
+}
+fn half() -> i32 {
+    50
+}
+fn one() -> u8 {
+    1
+}
+
+impl Unit {
+    /// Реальное время: юнит идёт (стрелять на ходу нельзя).
+    pub fn is_moving(&self) -> bool {
+        !self.path.is_empty() || self.goal.is_some()
+    }
 }
 
 impl Player {
@@ -173,7 +237,7 @@ impl Player {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Building {
     pub id: u32,
     pub kind: BuildingKind,
@@ -219,6 +283,9 @@ pub struct Unit {
     /// Секунд до следующего выстрела.
     #[serde(default)]
     pub cooldown: f32,
+    /// Боевой опыт: уничтоженные цели.
+    #[serde(default)]
+    pub xp: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -270,6 +337,48 @@ pub struct GameState {
     /// Предложения обмена: ключ «от-кому».
     #[serde(default)]
     pub trades: BTreeMap<String, TradeOffer>,
+    /// Условия победы.
+    #[serde(default)]
+    pub victory: crate::war::VictoryRules,
+    /// Итог партии (кто победил и почему).
+    #[serde(default)]
+    pub outcome: Option<crate::war::Outcome>,
+    /// Пары держав в состоянии войны (меньший номер первым).
+    #[serde(default)]
+    pub wars: BTreeSet<(PlayerId, PlayerId)>,
+    /// Военный счёт: ключ «a-b» — успехи a против b.
+    #[serde(default)]
+    pub war_score: BTreeMap<String, i64>,
+    /// Перемирия: ключ пары → до какого хода.
+    #[serde(default)]
+    pub truces: BTreeMap<String, u32>,
+    /// Предложения мира: ключ «от-кому».
+    #[serde(default)]
+    pub peace_offers: BTreeMap<String, crate::war::PeaceTerms>,
+    /// Пакты о ненападении: ключ пары.
+    #[serde(default)]
+    pub pacts: BTreeMap<String, crate::war::Pact>,
+    /// Предложения пакта: (от кого, кому).
+    #[serde(default)]
+    pub pact_offers: BTreeSet<(PlayerId, PlayerId)>,
+    /// Отношения между державами (−100…100): ключ пары.
+    #[serde(default)]
+    pub relations: BTreeMap<String, i32>,
+    /// Что каждый игрок помнит о чужом в клетках, которые сейчас не видит.
+    #[serde(default)]
+    pub seen: Vec<crate::war::SeenMemory>,
+    /// Мировой рынок: цена материала в процентах от базовой.
+    #[serde(default)]
+    pub market: BTreeMap<Material, i32>,
+    /// Достижения «первым в мире» (для престижа).
+    #[serde(default)]
+    pub firsts: BTreeSet<String>,
+    /// Счётчик для псевдослучайных бросков (ПРО).
+    #[serde(default)]
+    pub rolls: u64,
+    /// Ленд-лиз в пути.
+    #[serde(default)]
+    pub shipments: Vec<crate::war::Shipment>,
 }
 
 /// Предложение обмена между игроками: что отдаёт предлагающий и что хочет взамен.
@@ -323,6 +432,8 @@ pub struct AttackPreview {
     /// Огонь по своим.
     pub friendly: bool,
     pub target_name: String,
+    /// Кто отвечает огнём (цель, соседи по клетке, артиллерия в радиусе).
+    pub return_fire: Vec<u32>,
 }
 
 pub(crate) fn damage(atk: i32, def: i32, hp: i32, max_hp: i32) -> i32 {
@@ -357,6 +468,20 @@ impl GameState {
             bot_clock: 0.0,
             hostility: BTreeMap::new(),
             trades: BTreeMap::new(),
+            victory: cfg.victory,
+            outcome: None,
+            wars: BTreeSet::new(),
+            war_score: BTreeMap::new(),
+            truces: BTreeMap::new(),
+            peace_offers: BTreeMap::new(),
+            pacts: BTreeMap::new(),
+            pact_offers: BTreeSet::new(),
+            relations: BTreeMap::new(),
+            seen: Vec::new(),
+            market: BTreeMap::new(),
+            firsts: BTreeSet::new(),
+            rolls: cfg.seed,
+            shipments: Vec::new(),
         };
         for (i, setup) in cfg.players.iter().take(n).enumerate() {
             let p = i as PlayerId;
@@ -378,6 +503,19 @@ impl GameState {
                 nuke_turn: 0,
                 population: START_POPULATION,
                 stock: START_STOCK,
+                will: 100,
+                old_capital: None,
+                temp_since: None,
+                capital_moved: 0,
+                econ_streak: 0,
+                prestige: 0,
+                trust: 50,
+                abm_fails: 0,
+                tax: 1,
+                war_economy: false,
+                assembling: Vec::new(),
+                capitulated: false,
+                personality: crate::war::Personality::for_player(cfg.seed, i),
             });
             let id = st.alloc_id();
             st.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex, slot: 0, hp: BuildingKind::CityHall.def().hp });
@@ -431,6 +569,7 @@ impl GameState {
                 goal: None,
                 target: None,
                 cooldown: 0.0,
+                xp: 0,
             },
         );
         if !rt {
@@ -514,11 +653,25 @@ impl GameState {
                 let nc = cost + step;
                 if nc <= u.moves && out.get(&n).is_none_or(|&c| nc < c) {
                     out.insert(n, nc);
-                    heap.push(Reverse((nc, n)));
+                    // зона контроля: войдя в клетку рядом с врагом, дальше не пройти
+                    if !self.in_enemy_zoc(n, u.owner, d.naval) {
+                        heap.push(Reverse((nc, n)));
+                    }
                 }
             }
         }
         out
+    }
+
+    /// Клетка в зоне контроля врага: рядом его боевой юнит той же стихии.
+    pub fn in_enemy_zoc(&self, h: Hex, p: PlayerId, naval: bool) -> bool {
+        h.neighbors().iter().any(|n| {
+            self.map.get(*n).is_some_and(|t| {
+                t.slots.iter().any(|s| {
+                    matches!(s, Slot::Unit(id) if self.units.get(id).is_some_and(|e| e.owner != p && e.kind.def().atk > 0 && e.kind.def().naval == naval && self.at_war(p, e.owner)))
+                })
+            })
+        })
     }
 
     // ---------- проверки (используются и UI для подсказок) ----------
@@ -541,7 +694,7 @@ impl GameState {
             return Err("Радиоактивное заражение".into());
         }
         // границ нет: строить можно рядом со своими городами; опорный пункт — на своей дороге где угодно
-        let forward = kind == BuildingKind::SupplyDepot && t.has(Infra::Road) && t.infra_by() == Some(player);
+        let forward = matches!(kind, BuildingKind::SupplyDepot | BuildingKind::Bunker) && t.has(Infra::Road) && t.infra_by() == Some(player);
         if !self.in_reach(player, hex) && !forward {
             return Err(if kind == BuildingKind::SupplyDepot {
                 format!("Рядом со своим городом (мэрия — {CITY_RADIUS} клетки, город — {TOWN_RADIUS}) или на своей дороге")
@@ -561,6 +714,9 @@ impl GameState {
             Requirement::OnDeposit if t.deposit.is_none() => return Err("Нужна залежь: железо, уголь или уран".into()),
             Requirement::Coastal if !self.map.coastal(hex) => return Err("Только на побережье".into()),
             Requirement::Fertile if !(t.terrain == crate::defs::Terrain::Plains || t.river) => return Err("Нужна плодородная земля: равнина или река".into()),
+            Requirement::Downtown if !self.buildings.values().any(|b| b.owner == player && b.kind.is_city() && self.map.dist(b.hex, hex) <= 1) => {
+                return Err("Только в центре: рядом с мэрией или городом".into())
+            }
             _ => {}
         }
         if self.players[player as usize].money < d.cost {
@@ -679,51 +835,145 @@ impl GameState {
         Ok(cost)
     }
 
+    /// Сила удара юнита `a` по цели вида `kind` в клетке `at`: против брони —
+    /// бронебойность, по пехоте — обычная атака; опыт добавляет, а танкам
+    /// мешают лес, холмы и городская застройка.
+    pub fn strike_value(&self, a: &Unit, kind: Option<UnitKind>, at: Hex) -> i32 {
+        let d = a.kind.def();
+        let armored = kind.is_some_and(|k| k.def().armored);
+        let mut v = if armored { d.pierce } else { d.atk };
+        v += i32::from(a.xp >= 2) + i32::from(a.xp >= 5);
+        if d.armored && !d.naval {
+            let rough = self.map.get(at).is_some_and(|t| matches!(t.terrain, Terrain::Forest | Terrain::Hills));
+            if rough || self.near_city(at) {
+                v -= 3;
+            }
+        }
+        v.max(0)
+    }
+
+    /// Рядом город (уличные бои).
+    fn near_city(&self, h: Hex) -> bool {
+        h.range(1).any(|x| self.building_at(self.map.canon(x), 0).is_some_and(|b| b.kind.is_city()))
+    }
+
+    /// Окапывание: сухопутный юнит, простоявший на месте, защищён лучше (до +2).
+    pub fn entrenchment(&self, u: &Unit) -> i32 {
+        if u.kind.def().naval {
+            return 0;
+        }
+        (self.turn.saturating_sub(u.entered) as i32).min(2)
+    }
+
+    /// Защита юнита на его клетке: местность, река, окопы, ДОТ, город.
+    pub fn defense_value(&self, t: &Unit) -> i32 {
+        let d = t.kind.def();
+        let mut v = d.def;
+        if !d.naval {
+            v += self.map.get(t.hex).map_or(0, |x| x.terrain.defense_bonus() + i32::from(x.river));
+            v += self.entrenchment(t);
+            if self.map.get(t.hex).is_some_and(|x| x.slots.iter().any(|s| matches!(s, Slot::Building(b) if self.buildings.get(b).is_some_and(|b| b.owner == t.owner && b.kind == BuildingKind::Bunker)))) {
+                v += 3;
+            }
+            if !d.armored && self.near_city(t.hex) && self.buildings.values().any(|b| b.owner == t.owner && b.kind.is_city() && self.map.dist(b.hex, t.hex) <= 1) {
+                v += 2;
+            }
+        }
+        v
+    }
+
     /// Прогноз боя без изменения состояния (его же использует сама атака).
     pub fn preview_attack(&self, unit_id: u32, hex: Hex, slot: usize) -> Option<AttackPreview> {
         let u = self.units.get(&unit_id)?;
         let ud = u.kind.def();
         let dist = self.map.dist(u.hex, hex);
-        let bonus = |h: Hex| self.map.get(h).map_or(0, |t| t.terrain.defense_bonus() + i32::from(t.river));
-        match self.slot(hex, slot)? {
+        let (owner, mut pv) = match self.slot(hex, slot)? {
             Slot::Unit(tid) if tid != unit_id => {
                 let t = &self.units[&tid];
                 let td = t.kind.def();
-                let dmg = damage(ud.atk, td.def + bonus(hex), u.hp, ud.hp);
+                let dmg = damage(self.strike_value(u, Some(t.kind), hex), self.defense_value(t), u.hp, ud.hp);
                 let left = t.hp - dmg;
-                let ret = if left > 0 && td.range >= dist { (damage(td.atk, ud.def + bonus(u.hex), left, td.hp) + 1) / 2 } else { 0 };
-                Some(AttackPreview {
-                    damage: dmg,
-                    retaliation: ret,
-                    target_hp: left.max(0),
-                    target_max: td.hp,
-                    attacker_hp: (u.hp - ret).max(0),
-                    attacker_max: ud.hp,
-                    kills: left <= 0,
-                    dies: u.hp - ret <= 0,
-                    friendly: t.owner == u.owner || self.is_ally(t.owner, u.owner),
-                    target_name: td.name.to_string(),
-                })
+                let mut ret = 0;
+                let mut fire = Vec::new();
+                if left > 0 && td.range >= dist && td.atk > 0 {
+                    ret += (damage(self.strike_value(t, Some(u.kind), u.hex), self.defense_value(u), left, td.hp) + 1) / 2;
+                    fire.push(tid);
+                }
+                (
+                    t.owner,
+                    AttackPreview {
+                        damage: dmg,
+                        retaliation: ret,
+                        target_hp: left.max(0),
+                        target_max: td.hp,
+                        attacker_hp: u.hp,
+                        attacker_max: ud.hp,
+                        kills: left <= 0,
+                        dies: false,
+                        friendly: t.owner == u.owner || self.is_ally(t.owner, u.owner),
+                        target_name: td.name.to_string(),
+                        return_fire: fire,
+                    },
+                )
             }
             Slot::Building(bid) => {
                 let b = &self.buildings[&bid];
                 let bd = b.kind.def();
-                let dmg = damage(ud.atk, bd.defense, u.hp, ud.hp);
-                Some(AttackPreview {
-                    damage: dmg,
-                    retaliation: 0,
-                    target_hp: (b.hp - dmg).max(0),
-                    target_max: bd.hp,
-                    attacker_hp: u.hp,
-                    attacker_max: ud.hp,
-                    kills: b.hp - dmg <= 0,
-                    dies: false,
-                    friendly: b.owner == u.owner || self.is_ally(b.owner, u.owner),
-                    target_name: format!("«{}»", bd.name),
-                })
+                let dmg = damage(self.strike_value(u, None, hex), bd.defense, u.hp, ud.hp);
+                (
+                    b.owner,
+                    AttackPreview {
+                        damage: dmg,
+                        retaliation: 0,
+                        target_hp: (b.hp - dmg).max(0),
+                        target_max: bd.hp,
+                        attacker_hp: u.hp,
+                        attacker_max: ud.hp,
+                        kills: b.hp - dmg <= 0,
+                        dies: false,
+                        friendly: b.owner == u.owner || self.is_ally(b.owner, u.owner),
+                        target_name: format!("«{}»", bd.name),
+                        return_fire: Vec::new(),
+                    },
+                )
             }
-            _ => None,
+            _ => return None,
+        };
+        if !pv.friendly {
+            let target_id = match self.slot(hex, slot) {
+                Some(Slot::Unit(t)) => Some(t),
+                _ => None,
+            };
+            // соседи по клетке поддерживают огнём (как подразделения одной дивизии)
+            if let Some(t) = self.map.get(hex) {
+                for s in t.slots {
+                    let Slot::Unit(id) = s else { continue };
+                    if Some(id) == target_id {
+                        continue;
+                    }
+                    let Some(h) = self.units.get(&id).filter(|h| h.owner == owner && h.kind.def().atk > 0 && h.kind.def().range >= dist) else { continue };
+                    pv.retaliation += (damage(self.strike_value(h, Some(u.kind), u.hex), self.defense_value(u), h.hp, h.kind.def().hp) + 3) / 4;
+                    pv.return_fire.push(id);
+                }
+            }
+            // по стреляющим издалека бьёт артиллерия противника (контрбатарейная борьба)
+            if dist >= 2 {
+                let best = self
+                    .units
+                    .values()
+                    .filter(|h| h.owner == owner && h.aboard.is_none() && h.hex != hex && h.kind.def().range >= 2 && h.kind.def().atk > 0 && self.map.dist(h.hex, u.hex) <= h.kind.def().range)
+                    .map(|h| ((damage(self.strike_value(h, Some(u.kind), u.hex), self.defense_value(u), h.hp, h.kind.def().hp) + 1) / 2, h.id))
+                    .max();
+                if let Some((d, id)) = best {
+                    pv.retaliation += d;
+                    pv.return_fire.push(id);
+                }
+            }
         }
+        pv.retaliation = pv.retaliation.min(u.hp);
+        pv.attacker_hp = (u.hp - pv.retaliation).max(0);
+        pv.dies = pv.retaliation > 0 && u.hp - pv.retaliation <= 0;
+        Some(pv)
     }
 
     /// `force` — игрок подтвердил огонь по своим.
@@ -766,13 +1016,14 @@ impl GameState {
         if friendly && !force {
             return Err(NEED_CONFIRM.into());
         }
+        self.check_hostile_act(player, owner, force)?;
         Ok(())
     }
 
     // ---------- применение команд ----------
 
     pub fn apply(&mut self, player: PlayerId, cmd: &Command) -> R<Vec<GameEvent>> {
-        if self.winner.is_some() {
+        if self.is_over() {
             return Err("Игра окончена".into());
         }
         if (player as usize) >= self.players.len() || self.players[player as usize].defeated {
@@ -788,7 +1039,19 @@ impl GameState {
         // дипломатию и выбор исследования можно в любой момент
         let anytime = matches!(
             cmd,
-            Command::ProposeAlliance { .. } | Command::AnswerAlliance { .. } | Command::BreakAlliance { .. } | Command::SetResearch { .. } | Command::OfferTrade { .. } | Command::AnswerTrade { .. } | Command::CancelTrade { .. }
+            Command::ProposeAlliance { .. }
+                | Command::AnswerAlliance { .. }
+                | Command::BreakAlliance { .. }
+                | Command::SetResearch { .. }
+                | Command::OfferTrade { .. }
+                | Command::AnswerTrade { .. }
+                | Command::CancelTrade { .. }
+                | Command::ProposePeace { .. }
+                | Command::AnswerPeace { .. }
+                | Command::ProposePact { .. }
+                | Command::AnswerPact { .. }
+                | Command::DenouncePact { .. }
+                | Command::SetPolicy { .. }
         );
         if !anytime && !self.can_act(player) {
             return Err(if self.ready.get(player as usize).copied().unwrap_or(false) { "Вы уже завершили ход" } else { "Сейчас не ваш ход" }.into());
@@ -842,7 +1105,7 @@ impl GameState {
         orders.sort_by_key(|o| o.seq);
         let mut ev = Vec::new();
         for o in orders {
-            if self.winner.is_some() || self.players[o.player as usize].defeated {
+            if self.is_over() || self.players[o.player as usize].defeated {
                 continue;
             }
             match self.exec(o.player, &o.cmd) {
@@ -868,7 +1131,8 @@ impl GameState {
             | Command::Attack { hex, .. }
             | Command::ClaimTile { hex }
             | Command::ReleaseTile { hex }
-            | Command::Disembark { hex, .. } => *hex = c(*hex),
+            | Command::Disembark { hex, .. }
+            | Command::MoveCapital { hex } => *hex = c(*hex),
             Command::LaunchNuke { target, .. } => *target = c(*target),
             _ => {}
         }
@@ -887,6 +1151,9 @@ impl GameState {
                 self.buildings.insert(id, Building { id, kind, owner: player, hex, slot, hp: kind.def().hp });
                 self.map.get_mut(hex).unwrap().slots[slot as usize] = Slot::Building(id);
                 self.recompute_territory();
+                if kind == BuildingKind::Skyscraper {
+                    self.first_in_world(player, "skyscraper", 10);
+                }
                 vec![GameEvent::Built { player, kind, hex }]
             }
             Command::PlaceInfra { kind, hex } => {
@@ -973,7 +1240,10 @@ impl GameState {
             }
             Command::Attack { unit, hex, slot, force } => {
                 self.check_attack(player, unit, hex, slot as usize, force)?;
-                self.attack(unit, hex, slot as usize)
+                let owner = self.target_owner(hex, slot as usize).unwrap_or(player);
+                let mut ev = self.open_hostilities(player, owner);
+                ev.extend(self.attack(unit, hex, slot as usize));
+                ev
             }
             Command::EndTurn => self.end_turn(player),
             Command::FoundCity { unit } => self.found_city(player, unit)?,
@@ -996,10 +1266,31 @@ impl GameState {
             }
             Command::Embark { unit, transport } => self.embark(player, unit, transport)?,
             Command::Disembark { unit, hex, slot } => self.disembark(player, unit, hex, slot)?,
+            Command::MoveCapital { hex } => self.move_capital(player, hex)?,
+            Command::RebuildCapital => self.rebuild_capital(player)?,
+            Command::DeclareWar { on, force } => self.declare_war(player, on, force)?,
+            Command::ProposePeace { to, ref terms } => self.propose_peace(player, to, terms.clone())?,
+            Command::AnswerPeace { from, accept } => self.answer_peace(player, from, accept)?,
+            Command::ProposePact { to } => self.propose_pact(player, to)?,
+            Command::AnswerPact { from, accept } => self.answer_pact(player, from, accept)?,
+            Command::DenouncePact { with } => self.denounce_pact(player, with)?,
+            Command::SetPolicy { tax, war_economy } => self.set_policy(player, tax, war_economy)?,
+            Command::LendLease { to, give, money } => self.lend_lease(player, to, give, money)?,
         };
+        let mut ev = ev;
+        ev.extend(self.check_eliminations());
         self.update_explored();
         self.version += 1;
         Ok(ev)
+    }
+
+    /// Владелец того, что стоит в слоте.
+    pub fn target_owner(&self, hex: Hex, slot: usize) -> Option<PlayerId> {
+        match self.slot(hex, slot)? {
+            Slot::Unit(t) => self.units.get(&t).map(|u| u.owner),
+            Slot::Building(b) => self.buildings.get(&b).map(|b| b.owner),
+            Slot::Empty => None,
+        }
     }
 
     fn attack(&mut self, uid: u32, hex: Hex, slot: usize) -> Vec<GameEvent> {
@@ -1031,17 +1322,10 @@ impl GameState {
                 let t = self.units[&tid].clone();
                 if pv.kills {
                     self.remove_unit(tid);
+                    self.on_unit_lost(t.owner, t.kind, Some(u.owner), Some(uid));
                     ev.push(GameEvent::UnitDestroyed { owner: t.owner, kind: t.kind, hex });
                 } else {
                     self.units.get_mut(&tid).unwrap().hp = pv.target_hp;
-                }
-                if pv.retaliation > 0 {
-                    if pv.dies {
-                        self.remove_unit(uid);
-                        ev.push(GameEvent::UnitDestroyed { owner: u.owner, kind: u.kind, hex: u.hex });
-                    } else {
-                        self.units.get_mut(&uid).unwrap().hp = pv.attacker_hp;
-                    }
                 }
             }
             Slot::Building(bid) => {
@@ -1049,15 +1333,24 @@ impl GameState {
                 if pv.kills {
                     self.remove_building(bid);
                     ev.push(GameEvent::BuildingDestroyed { owner: b.owner, kind: b.kind, hex });
-                    if b.kind == BuildingKind::CityHall {
-                        ev.extend(self.defeat(b.owner));
-                    }
+                    ev.extend(self.on_building_lost(&b, Some(u.owner)));
                     self.recompute_territory();
                 } else {
                     self.buildings.get_mut(&bid).unwrap().hp = pv.target_hp;
                 }
             }
             Slot::Empty => {}
+        }
+        // ответный огонь: цель, её соседи по клетке и контрбатарейная стрельба
+        if pv.retaliation > 0 && self.units.contains_key(&uid) {
+            if pv.dies {
+                let killer = pv.return_fire.first().copied();
+                self.remove_unit(uid);
+                self.on_unit_lost(u.owner, u.kind, Some(target_owner), killer);
+                ev.push(GameEvent::UnitDestroyed { owner: u.owner, kind: u.kind, hex: u.hex });
+            } else {
+                self.units.get_mut(&uid).unwrap().hp = pv.attacker_hp;
+            }
         }
         ev
     }
@@ -1068,12 +1361,9 @@ impl GameState {
         let us: Vec<u32> = self.units.values().filter(|u| u.owner == p).map(|u| u.id).collect();
         us.into_iter().for_each(|id| self.remove_unit(id));
         self.players[p as usize].defeated = true;
+        self.wars.retain(|(a, b)| *a != p && *b != p);
         let mut ev = vec![GameEvent::PlayerDefeated { player: p }];
-        let alive: Vec<_> = self.players.iter().filter(|p| !p.defeated).map(|p| p.id).collect();
-        if alive.len() == 1 {
-            self.winner = Some(alive[0]);
-            ev.push(GameEvent::Victory { player: alive[0] });
-        }
+        ev.extend(self.check_victory());
         ev
     }
 
@@ -1225,36 +1515,40 @@ impl GameState {
                     e[i / 64] |= 1 << (i % 64);
                 }
             }
+            self.update_memory(p as PlayerId, &vis);
         }
     }
 
-    /// Копия состояния глазами игрока: без невидимых вражеских юнитов,
-    /// неразведанных вражеских зданий и чужих запасов. Её сервер и отправляет.
+    /// Копия состояния глазами игрока: без невидимых вражеских юнитов и чужих
+    /// запасов; в клетках вне наблюдения — то, что игрок запомнил («исследовано»),
+    /// в неразведанных — ничего. Её сервер и отправляет.
     pub fn view_for(&self, p: PlayerId) -> GameState {
-        let mut v = self.clone();
-        if !self.fog {
-            return v;
+        self.clone().into_view(p)
+    }
+
+    /// То же, что `view_for`, без лишней копии.
+    pub fn into_view(mut self, p: PlayerId) -> GameState {
+        if !self.fog || (p as usize) >= self.players.len() {
+            return self;
         }
         let vis = self.visible_set(p);
-        let near_mine = |h: Hex| self.units.values().any(|m| m.owner == p && self.map.dist(m.hex, h) <= 1) || self.buildings.values().any(|b| b.owner == p && self.map.dist(b.hex, h) <= 1);
-        let hidden_units: Vec<u32> = self
-            .units
-            .values()
-            .filter(|u| u.owner != p && (!self.map.index(u.hex).is_some_and(|i| vis[i]) || (u.kind.def().stealth && !near_mine(u.hex))))
-            .map(|u| u.id)
-            .collect();
+        let hidden_units: Vec<u32> = {
+            let st = &self;
+            let near_mine = |h: Hex| st.units.values().any(|m| m.owner == p && st.map.dist(m.hex, h) <= 1) || st.buildings.values().any(|b| b.owner == p && st.map.dist(b.hex, h) <= 1);
+            st.units
+                .values()
+                .filter(|u| u.owner != p && u.aboard.is_none_or(|t| st.units.get(&t).is_none_or(|t| t.owner != p)))
+                .filter(|u| !st.map.index(u.hex).is_some_and(|i| vis[i]) || (u.kind.def().stealth && !near_mine(u.hex)))
+                .map(|u| u.id)
+                .collect()
+        };
         for id in hidden_units {
-            v.remove_unit(id);
+            self.remove_unit(id);
         }
-        let hidden_b: Vec<u32> = self
-            .buildings
-            .values()
-            .filter(|b| b.owner != p && !self.map.index(b.hex).is_some_and(|i| self.is_explored(p, i)))
-            .map(|b| b.id)
-            .collect();
-        for id in hidden_b {
-            v.remove_building(id);
-        }
+        // вне наблюдения — последнее увиденное
+        self.apply_memory(p, &vis);
+        let mut v = self;
+        // чужие залежи и выработка вне наблюдения не видны точно — оставляем как есть
         for (i, pl) in v.players.iter_mut().enumerate() {
             if i != p as usize {
                 pl.money = 0;
@@ -1270,6 +1564,14 @@ impl GameState {
             }
         }
         v.orders.retain(|o| o.player == p);
+        for (i, m) in v.seen.iter_mut().enumerate() {
+            if i != p as usize {
+                *m = Default::default();
+            }
+        }
+        v.peace_offers.retain(|k, _| k.split('-').any(|x| x == p.to_string()));
+        v.pact_offers.retain(|(a, b)| *a == p || *b == p);
+        v.shipments.retain(|s| s.from == p || s.to == p);
         v
     }
 
@@ -1328,11 +1630,15 @@ impl GameState {
         }
         let max_id = self.buildings.keys().chain(self.units.keys()).copied().max().unwrap_or(0);
         self.next_id = self.next_id.max(max_id + 1);
-        // игрок без мэрии — выбыл
+        // выбыл: классика — без мэрии; реализм — ни городов, ни войск
         for p in 0..self.players.len() {
-            let has_ch = self.buildings.values().any(|b| b.owner as usize == p && b.kind == BuildingKind::CityHall);
+            let out = if self.victory.realistic {
+                !self.buildings.values().any(|b| b.owner as usize == p && b.kind.is_city()) && !self.units.values().any(|u| u.owner as usize == p)
+            } else {
+                !self.buildings.values().any(|b| b.owner as usize == p && b.kind == BuildingKind::CityHall)
+            };
             let _ = BUILDING_RADIUS;
-            if !has_ch {
+            if out {
                 self.players[p].defeated = true;
             }
         }
@@ -1345,6 +1651,10 @@ impl GameState {
         if alive.len() == 1 && self.players.len() > 1 {
             self.winner = Some(alive[0]);
         }
+        for pl in self.players.iter_mut() {
+            pl.will = pl.will.clamp(0, 100);
+            pl.tax = pl.tax.min(2);
+        }
         self.recompute_territory();
         // разведка: размеры могли устареть; у старых миров её нет — откроем видимое
         let words = self.map.tiles.len().div_ceil(64);
@@ -1352,6 +1662,7 @@ impl GameState {
         for e in self.explored.iter_mut() {
             e.resize(words, 0);
         }
+        self.seed_memory();
         self.update_explored();
         self.ready.resize(self.players.len(), false);
         // в старых мирах нет залежей — разбросать
@@ -1638,9 +1949,13 @@ mod tests {
         assert!(st.players[0].population < 60);
         // рынок
         st.players[0].money = 1000;
+        let (cost, _) = st.market_deal(Material::Food, 10);
         st.exec(0, &Command::Market { material: Material::Food, amount: 10 }).unwrap();
         assert_eq!(st.players[0].stock.food, 10);
-        assert_eq!(st.players[0].money, 1000 - GameState::market_price(Material::Food, true) * 10);
+        assert_eq!(st.players[0].money, 1000 - cost);
+        // спрос поднимает цену, потом она возвращается
+        assert!(st.market_level(Material::Food) > 100);
+        assert!(st.market_deal(Material::Food, 10).0 >= cost);
         assert!(st.exec(0, &Command::Market { material: Material::Steel, amount: -100_000 }).is_err());
         // обмен между игроками: сталь на деньги
         st.players[1].money = 500;
@@ -1875,6 +2190,9 @@ mod tests {
         }
         st.exec(0, &Command::PlaceBuilding { kind: BuildingKind::MissileSilo, hex: silo_hex, slot: 0 }).unwrap();
         st.exec(0, &Command::BuyNuke).unwrap();
+        assert!(st.check_launch(0, ch, true).unwrap_err().contains("собирается"));
+        st.players[0].assembling.clear();
+        st.players[0].nukes = 1;
         st.fog = false;
         let far = st.players[1].city_hall;
         if st.map.dist(far, silo_hex) > NUKE_RANGE {

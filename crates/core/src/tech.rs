@@ -22,6 +22,11 @@ pub enum Tech {
     Shipbuilding,
     NavalWarfare,
     HeavyNavy,
+    Fortification,
+    AntiTank,
+    HighRise,
+    Rocketry,
+    MissileDefense,
 }
 
 pub struct TechDef {
@@ -33,7 +38,7 @@ pub struct TechDef {
 }
 
 impl Tech {
-    pub const ALL: [Tech; 17] = [
+    pub const ALL: [Tech; 22] = [
         Tech::Electrification,
         Tech::WaterSupply,
         Tech::OilDrilling,
@@ -51,6 +56,11 @@ impl Tech {
         Tech::Shipbuilding,
         Tech::NavalWarfare,
         Tech::HeavyNavy,
+        Tech::Fortification,
+        Tech::AntiTank,
+        Tech::HighRise,
+        Tech::Rocketry,
+        Tech::MissileDefense,
     ];
 
     /// Известна с начала игры.
@@ -68,13 +78,18 @@ impl Tech {
             Tech::Armor => ("Бронетехника", 1940, &[Tech::Motorization], "Танки."),
             Tech::AtomicPhysics => ("Атомная физика", 1945, &[Tech::Refining, Tech::Urbanization], "Путь к атомной энергии и оружию."),
             Tech::Services => ("Сфера услуг", 1950, &[Tech::Urbanization], "Бизнес-центры."),
-            Tech::NuclearWeapons => ("Ядерное оружие", 1955, &[Tech::AtomicPhysics, Tech::Armor], "Ракетные шахты и ядерные ракеты."),
+            Tech::NuclearWeapons => ("Ядерное оружие", 1955, &[Tech::AtomicPhysics, Tech::Rocketry], "Ракетные шахты и ядерные ракеты."),
             Tech::NuclearPower => ("Атомная энергетика", 1956, &[Tech::AtomicPhysics], "АЭС: много энергии без топлива."),
             Tech::Electronics => ("Электроника", 1970, &[Tech::Services, Tech::NuclearPower], "Наука +50%."),
             Tech::Photovoltaics => ("Фотовольтаика", 1985, &[Tech::Electronics], "Солнечные станции."),
             Tech::Shipbuilding => ("Судостроение", 1906, &[Tech::Electrification], "Верфи, порты, катера и десантные корабли."),
             Tech::NavalWarfare => ("Военно-морской флот", 1916, &[Tech::Shipbuilding, Tech::MilitaryScience], "Эсминцы и подводные лодки."),
             Tech::HeavyNavy => ("Тяжёлый флот", 1938, &[Tech::NavalWarfare, Tech::Refining], "Крейсеры."),
+            Tech::Fortification => ("Фортификация", 1916, &[Tech::MilitaryScience], "ДОТы: +3 к защите своих войск в клетке."),
+            Tech::AntiTank => ("Противотанковая оборона", 1936, &[Tech::Motorization], "Противотанковые пушки."),
+            Tech::HighRise => ("Высотное строительство", 1930, &[Tech::Electrification, Tech::WaterSupply], "Небоскрёбы в центре городов."),
+            Tech::Rocketry => ("Ракетная техника", 1944, &[Tech::Motorization], "Путь к ракетам дальнего действия и ПРО."),
+            Tech::MissileDefense => ("Противоракетная оборона", 1962, &[Tech::Rocketry, Tech::Electrification], "Системы ПРО перехватывают ядерные ракеты."),
         };
         TechDef { name, year, cost: 20 + (year as i64 - 1900) * 8 / 5, requires, desc }
     }
