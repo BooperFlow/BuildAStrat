@@ -110,6 +110,9 @@ pub struct GameConfig {
     /// Условия победы (старые миры — классика).
     #[serde(default)]
     pub victory: crate::war::VictoryRules,
+    /// Месяцев в ходе: 12 — год, 6 — полгода, 3 — квартал (старые миры — год).
+    #[serde(default = "year_months")]
+    pub months: u8,
 }
 
 /// Пошаговая игра или стратегия в реальном времени.
@@ -127,6 +130,10 @@ pub enum Target {
     Building(u32),
 }
 
+pub(crate) fn year_months() -> u8 {
+    12
+}
+
 fn yes() -> bool {
     true
 }
@@ -134,7 +141,7 @@ fn yes() -> bool {
 impl GameConfig {
     pub fn new(size: MapSize, seed: u64, players: Vec<PlayerSetup>) -> Self {
         let (width, height) = size.dims();
-        GameConfig { width, height, seed, players, fog: true, gen: MapGen::default(), mode: GameMode::TurnBased, victory: crate::war::VictoryRules::realistic() }
+        GameConfig { width, height, seed, players, fog: true, gen: MapGen::default(), mode: GameMode::TurnBased, victory: crate::war::VictoryRules::realistic(), months: if cfg!(test) { 12 } else { 3 } }
     }
 }
 
@@ -182,6 +189,9 @@ pub struct Player {
     /// Воля к сопротивлению, 0–100: на нуле держава капитулирует.
     #[serde(default = "full_will")]
     pub will: i32,
+    /// Дробная часть ежеходового изменения воли (в двенадцатых).
+    #[serde(default)]
+    pub will_carry: i32,
     /// Руины мэрии (столица перенесена во временную).
     #[serde(default)]
     pub old_capital: Option<Hex>,
@@ -306,6 +316,9 @@ pub struct Building {
     /// Идёт ремонт: каждый ход +25% прочности за деньги и сталь, пока рядом нет врага.
     #[serde(default)]
     pub repairing: bool,
+    /// Идёт стройка: столько ходов до готовности (здание пока не работает).
+    #[serde(default)]
+    pub building: u8,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -368,6 +381,12 @@ pub struct GameState {
     pub buildings: BTreeMap<u32, Building>,
     pub units: BTreeMap<u32, Unit>,
     pub next_id: u32,
+    /// Месяцев в ходе (12 — год; старые миры — год).
+    #[serde(default = "year_months")]
+    pub months: u8,
+    /// Стройка без ожидания и бригад: только для модульных тестов других механик.
+    #[serde(skip)]
+    pub(crate) instant_build: bool,
     pub turn: u32,
     pub current: PlayerId,
     pub winner: Option<PlayerId>,
@@ -587,6 +606,9 @@ impl GameState {
             hostility: BTreeMap::new(),
             trades: BTreeMap::new(),
             victory: cfg.victory,
+            // в реальном времени экономика тикает сама — календарь годовой
+            months: if cfg.mode == GameMode::RealTime { 12 } else { cfg.months.clamp(1, 12) },
+            instant_build: cfg!(test),
             outcome: None,
             wars: BTreeSet::new(),
             war_score: BTreeMap::new(),
@@ -632,6 +654,7 @@ impl GameState {
                 population: START_POPULATION,
                 stock: START_STOCK,
                 will: 100,
+                will_carry: 0,
                 old_capital: None,
                 temp_since: None,
                 capital_moved: 0,
@@ -663,7 +686,7 @@ impl GameState {
                 neutral: false,
             });
             let id = st.alloc_id();
-            st.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex, slot: 0, hp: BuildingKind::CityHall.def().hp, pop: START_POPULATION, loyalty: 100, store: Stock::default(), name: crate::terrain::city_name(cfg.seed, id), rally: None, produce: None, repairing: false });
+            st.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex, slot: 0, hp: BuildingKind::CityHall.def().hp, pop: START_POPULATION, loyalty: 100, store: Stock::default(), name: crate::terrain::city_name(cfg.seed, id), rally: None, produce: None, repairing: false, building: 0 });
             // недра вокруг столицы известны с начала
             st.survey_area(p, hex, CITY_RADIUS);
             let t = st.map.get_mut(hex).expect("start on map");
@@ -890,6 +913,10 @@ impl GameState {
             }
             _ => {}
         }
+        let (busy, crews) = (self.under_construction(player), self.crews(player));
+        if busy >= crews && !self.instant_build {
+            return Err(format!("Все стройбригады заняты: идёт {busy} строек из {crews} (бригады дают мэрия и города)"));
+        }
         if self.players[player as usize].money < d.cost {
             return Err("Недостаточно денег".into());
         }
@@ -916,6 +943,9 @@ impl GameState {
         let b = self.building_at(hex, slot).ok_or("Здесь нет здания")?;
         if b.owner != player {
             return Err("Это не ваше здание".into());
+        }
+        if b.building > 0 {
+            return Err("Здание ещё строится".into());
         }
         if b.hp >= b.kind.def().hp {
             return Err("Здание не повреждено".into());
@@ -1399,7 +1429,8 @@ impl GameState {
                 self.players[player as usize].money -= kind.def().cost;
                 self.players[player as usize].stock.add(Material::Steel, -kind.def().steel);
                 let id = self.alloc_id();
-                self.buildings.insert(id, Building { id, kind, owner: player, hex, slot, hp: kind.def().hp, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None, repairing: false });
+                let building = self.construction_turns(kind);
+                self.buildings.insert(id, Building { id, kind, owner: player, hex, slot, hp: kind.def().hp, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None, repairing: false, building });
                 self.map.get_mut(hex).unwrap().slots[slot as usize] = Slot::Building(id);
                 self.recompute_territory();
                 if kind == BuildingKind::Skyscraper {
@@ -2441,7 +2472,7 @@ mod tests {
         let ch = st.players[0].city_hall;
         let base_hex = ch.neighbor(1).neighbor(1);
         let id = st.alloc_id();
-        st.buildings.insert(id, Building { id, kind: BuildingKind::MilitaryBase, owner: 0, hex: base_hex, slot: 0, hp: 20, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None, repairing: false });
+        st.buildings.insert(id, Building { id, kind: BuildingKind::MilitaryBase, owner: 0, hex: base_hex, slot: 0, hp: 20, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None, repairing: false, building: 0 });
         st.map.get_mut(base_hex).unwrap().slots[0] = Slot::Building(id);
         let on = st.spawn_unit(UnitKind::Infantry, 0, base_hex, 2, true);
         let next = base_hex.neighbor(0);

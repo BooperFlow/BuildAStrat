@@ -168,8 +168,8 @@ impl GameState {
         // склад, с которого берёт и куда кладёт здание: город или общий (None)
         let depot: Vec<Option<u32>> = home.iter().map(|h| h.filter(|c| Some(*c) != seat)).collect();
         let connected: Vec<bool> = bs.iter().zip(&idx).map(|(b, &i)| b.kind.is_city() || road[i]).collect();
-        let mut active = connected.clone();
-        let mut reason: Vec<Option<&'static str>> = connected.iter().map(|&c| (!c).then_some("Нет дороги к мэрии")).collect();
+        let mut active: Vec<bool> = connected.iter().zip(&bs).map(|(&c, b)| c && b.building == 0).collect();
+        let mut reason: Vec<Option<&'static str>> = connected.iter().zip(&bs).map(|(&c, b)| if b.building > 0 { Some("Строится") } else { (!c).then_some("Нет дороги к мэрии") }).collect();
 
         for _ in 0..64 {
             let mut power: HashMap<u32, i32> = HashMap::new();

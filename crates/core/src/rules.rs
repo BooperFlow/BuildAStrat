@@ -120,6 +120,17 @@ impl GameState {
 
     /// Итоги хода игрока: доход, топливо, население, наука.
     fn settle(&mut self, p: PlayerId) -> Vec<GameEvent> {
+        // стройки продвигаются
+        for b in self.buildings.values_mut().filter(|b| b.owner == p && b.building > 0) {
+            b.building -= 1;
+        }
+        // годовой бюджет: доходы, выпуск, еда, рост и наука — раз в год (в конце IV квартала);
+        // в остальные ходы — только перевозки и ремонт
+        if !self.budget_turn() {
+            self.dispatch(p);
+            self.repair_step(p);
+            return vec![];
+        }
         self.sync_city_pops(p);
         let rep = self.economy(p);
         let pl = &mut self.players[p as usize];
@@ -529,7 +540,7 @@ impl GameState {
         let id = self.alloc_id();
         // колонисты и есть первые жители города
         let name = crate::terrain::city_name(self.seed, id);
-        self.buildings.insert(id, Building { id, kind: BuildingKind::Town, owner: p, hex, slot: 0, hp: BuildingKind::Town.def().hp, pop: settlers, loyalty: 100, store: crate::defs::Stock::default(), name, rally: None, produce: None, repairing: false });
+        self.buildings.insert(id, Building { id, kind: BuildingKind::Town, owner: p, hex, slot: 0, hp: BuildingKind::Town.def().hp, pop: settlers, loyalty: 100, store: crate::defs::Stock::default(), name, rally: None, produce: None, repairing: false, building: 0 });
         self.survey_area(p, hex, TOWN_RADIUS);
         self.players[p as usize].population += settlers;
         let t = self.map.get_mut(hex).unwrap();

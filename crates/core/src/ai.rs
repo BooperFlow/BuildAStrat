@@ -24,6 +24,7 @@ fn exec(st: &mut GameState, p: PlayerId, cmd: Command, ev: &mut Vec<GameEvent>) 
 }
 
 /// До этого хода компьютер не начинает войну первым.
+/// Лет мира в начале: компьютер не нападает первым.
 pub const PEACE_TURNS: u32 = 30;
 
 pub fn take_turn(st: &mut GameState, p: PlayerId) -> Vec<GameEvent> {
@@ -72,10 +73,10 @@ fn air(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
     let enemy_air = st.players.iter().any(|o| o.id != p && !o.defeated && o.knows(Tech::Aviation) && !st.is_ally(o.id, p));
     let seat = st.players[p as usize].city_hall;
     let money = st.players[p as usize].money;
-    if enemy_air && count(st, p, BuildingKind::AirDefense) < 1 + st.turn as usize / 40 && money > 200 {
+    if enemy_air && count(st, p, BuildingKind::AirDefense) < 1 + st.age() as usize / 40 && money > 200 {
         try_build_where(st, p, BuildingKind::AirDefense, money - 80, ev, &|st, h| st.map.dist(h, seat) <= 2);
     }
-    if !(at_war || st.turn > 45) {
+    if !(at_war || st.age() > 45) {
         return;
     }
     if count(st, p, BuildingKind::Airfield) == 0 {
@@ -217,7 +218,7 @@ fn navy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
     }
     if count(st, p, BuildingKind::Shipyard) == 0 {
         let money = st.players[p as usize].money;
-        if (at_war || st.turn >= 30) && money > 200 && count(st, p, BuildingKind::MilitaryBase) > 0 {
+        if (at_war || st.age() >= 30) && money > 200 && count(st, p, BuildingKind::MilitaryBase) > 0 {
             try_build_by_cities(st, p, BuildingKind::Shipyard, money - 60, ev, &sea);
         }
         return;
@@ -225,7 +226,7 @@ fn navy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
     // закупка: флот не больше трети армии
     let land = st.units.values().filter(|u| u.owner == p && !u.kind.def().naval && !u.kind.def().air && u.kind.def().atk > 0).count();
     let fleet: Vec<UnitKind> = st.units.values().filter(|u| u.owner == p && u.kind.def().naval && u.kind.def().atk > 0).map(|u| u.kind).collect();
-    let want = if at_war { 2 + st.turn as usize / 30 } else { 1 + st.turn as usize / 50 }.min(6).min(1 + land / 3);
+    let want = if at_war { 2 + st.age() as usize / 30 } else { 1 + st.age() as usize / 50 }.min(6).min(1 + land / 3);
     if fleet.len() < want {
         let kind = pick_ship(st, p, &fleet);
         let yards: Vec<Hex> = st.buildings.values().filter(|b| b.owner == p && b.kind == BuildingKind::Shipyard).map(|b| b.hex).collect();
@@ -483,7 +484,7 @@ fn logistics(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
         try_build_at(st, p, BuildingKind::Warehouse, money - 40, ev, h, &|st, x| st.city_for(p, x) == Some(c));
     }
     // железная дорога к городам, когда хозяйство позволяет
-    let rich = st.players[p as usize].money > 450 && st.players[p as usize].stock.steel > 60 && st.turn > 15;
+    let rich = st.players[p as usize].money > 450 && st.players[p as usize].stock.steel > 60 && st.age() > 15;
     if !rich {
         return;
     }
@@ -599,8 +600,12 @@ fn wants_war(st: &GameState, view: &GameState, p: PlayerId, e: PlayerId) -> bool
     if e == p || st.is_ally(p, e) || st.at_war(p, e) || st.players[e as usize].defeated {
         return false;
     }
+    // войну на два фронта не начинают: сначала закончить текущую
+    if !st.enemies_of(p).is_empty() {
+        return false;
+    }
     let army = st.units.values().filter(|u| u.owner == p && u.kind.def().atk > 0).count();
-    if st.turn < PEACE_TURNS || army < 6 {
+    if st.age() < PEACE_TURNS || army < 6 {
         return st.casus_belli(p, e) && army >= 3;
     }
     let me = strength(st, p);
@@ -691,7 +696,7 @@ fn diplomacy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
     // разведка: следить за сильнейшим соседом; при сильной сети — красть технологии
     if let Some(rival) = (0..n).filter(|&e| e != p && !st.players[e as usize].defeated).max_by_key(|&e| (strength(st, e), std::cmp::Reverse(e))) {
         let want = if pers == Aggressor || !st.enemies_of(p).is_empty() { 2 } else { 1 };
-        let want = if st.turn < 20 || st.players[p as usize].money < 250 { 0 } else { want };
+        let want = if st.age() < 20 || st.players[p as usize].money < 250 { 0 } else { want };
         if st.players[p as usize].intel_budget.get(&rival).copied().unwrap_or(0) != want {
             exec(st, p, Command::SetIntel { target: rival, budget: want }, ev);
         }
@@ -700,7 +705,7 @@ fn diplomacy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
         }
     }
     // агрессор перед войной предъявляет ультиматум слабому соседу
-    if pers == Aggressor && st.turn >= PEACE_TURNS && st.turn % 7 == p as u32 % 7 {
+    if pers == Aggressor && st.age() >= PEACE_TURNS && st.turn % 7 == p as u32 % 7 {
         for e in 0..n {
             if e == p || st.players[e as usize].defeated || st.at_war(p, e) || st.is_ally(p, e) || st.ultimatums.contains_key(&format!("{p}-{e}")) {
                 continue;
@@ -829,7 +834,7 @@ fn may_attack(st: &GameState, p: PlayerId, e: PlayerId) -> bool {
         return true;
     }
     let army = st.units.values().filter(|u| u.owner == p && u.kind.def().atk > 0).count();
-    st.turn >= PEACE_TURNS && army >= 6 && strength(st, p) * 2 >= strength(st, e) * 3
+    st.age() >= PEACE_TURNS && army >= 6 && strength(st, p) * 2 >= strength(st, e) * 3
 }
 
 /// Ответить на предложения обмена: согласиться, если выгодно и предлагающий не враг.
@@ -968,7 +973,7 @@ fn settle(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
             }
         }
     }
-    if settlers.is_empty() && towns < 2 && st.players[p as usize].money > 220 && st.turn > 8 {
+    if settlers.is_empty() && towns < 2 && st.players[p as usize].money > 220 && st.age() > 8 {
         let cities: Vec<Hex> = st.buildings.values().filter(|b| b.owner == p && b.kind.is_city()).map(|b| b.hex).collect();
         let spot = cities.iter().flat_map(|h| h.range(1)).flat_map(|h| (0..6).map(move |k| (h, k))).find(|&(h, k)| st.check_buy_unit(p, UnitKind::Settlers, h, k).is_ok());
         if let Some((h, k)) = spot {
@@ -1096,8 +1101,8 @@ fn economy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
     }
     let threatened = enemy_near(st, p, home, 4).is_some();
     // запас денег на армию растёт со временем
-    let reserve = if threatened { 80 } else if st.turn > 4 { 40 } else { 0 };
-    let cap = 8 + st.turn as usize;
+    let reserve = if threatened { 80 } else if st.age() > 4 { 40 } else { 0 };
+    let cap = 8 + st.age() as usize;
     for _ in 0..4 {
         if st.buildings.values().filter(|b| b.owner == p).count() >= cap.min(40) {
             break;
@@ -1143,7 +1148,7 @@ fn economy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
             BuildingKind::SteelMill
         } else if count(st, p, BuildingKind::MilitaryFactory) == 0 && power_free >= 2 {
             BuildingKind::MilitaryFactory
-        } else if count(st, p, BuildingKind::MilitaryBase) == 0 && st.turn >= 8 && st.players[p as usize].knows(crate::tech::Tech::MilitaryScience) {
+        } else if count(st, p, BuildingKind::MilitaryBase) == 0 && st.age() >= 8 && st.players[p as usize].knows(crate::tech::Tech::MilitaryScience) {
             // без базы — только пехота: база нужна рано
             BuildingKind::MilitaryBase
         } else if knows_refining && fuel_low && count(st, p, BuildingKind::OilWell) <= count(st, p, BuildingKind::Refinery) && oil_site {
@@ -1153,15 +1158,15 @@ fn economy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
             BuildingKind::Refinery
         } else if labs >= 3 && count(st, p, BuildingKind::University) == 0 && st.players[p as usize].knows(crate::tech::Tech::HigherEducation) && power_free >= 2 {
             BuildingKind::University
-        } else if count(st, p, BuildingKind::MilitaryBase) < 2 && st.turn >= 50 && money > 400 {
+        } else if count(st, p, BuildingKind::MilitaryBase) < 2 && st.age() >= 50 && money > 400 {
             BuildingKind::MilitaryBase
-        } else if labs < 2 + st.turn as usize / 10 && power_free >= 2 {
+        } else if labs < 2 + st.age() as usize / 10 && power_free >= 2 {
             BuildingKind::ResearchLab
         } else if count(st, p, BuildingKind::MilitaryBase) > 0 && count(st, p, BuildingKind::SupplyDepot) == 0 {
             BuildingKind::SupplyDepot
         } else if houses > 0 && (lacks("Нет воды") || water_free < 1) && count(st, p, BuildingKind::WaterPump) <= houses / 6 {
             BuildingKind::WaterPump
-        } else if count(st, p, BuildingKind::MilitaryBase) == 0 && st.turn >= 4 {
+        } else if count(st, p, BuildingKind::MilitaryBase) == 0 && st.age() >= 4 {
             BuildingKind::MilitaryBase
         } else if count(st, p, BuildingKind::Office) * 3 < houses && power_free >= 3 {
             BuildingKind::Office
@@ -1301,7 +1306,7 @@ fn military(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
     let fed = rep.food_prod - rep.food_need >= 1;
     // в мирное время армия небольшая: войска едят и требуют денег, а большая армия
     // стоит всё дороже — держим содержание по средствам
-    let base = 2 + st.turn as usize / 6 + rich;
+    let base = 2 + st.age() as usize / 6 + rich;
     let affordable = rep.income - rep.upkeep >= 6;
     let want = if threatened || at_war { (base + 4).min(18) } else if fed && affordable { base.min(10) } else { mine };
     let mut have = mine;

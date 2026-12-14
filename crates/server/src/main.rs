@@ -39,6 +39,7 @@ fn main() {
         turn_secs: arg("--turn-secs", 0u32),
         teams: std::env::args().any(|a| a == "--teams"),
         hot_join: !std::env::args().any(|a| a == "--no-hotjoin"),
+        months: arg("--months", 3u8).clamp(1, 12),
         victory: if std::env::args().any(|a| a == "--classic") {
             buildastrat_core::war::VictoryRules::classic()
         } else {

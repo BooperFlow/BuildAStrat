@@ -236,7 +236,62 @@ impl GameState {
     // ---------- календарь и итог ----------
 
     pub fn year(&self) -> u32 {
-        FIRST_YEAR + self.turn
+        FIRST_YEAR + self.age()
+    }
+
+    /// Лет с начала партии.
+    /// Ходы считаются с 1: первый ход — 1900 г., I квартал (при ходе-годе age == turn).
+    pub fn age(&self) -> u32 {
+        self.turn.saturating_sub(1) * self.months.max(1) as u32 / 12 + u32::from(self.turn > 0)
+    }
+
+    /// Ходов в году: 1 (ход — год), 2 (полгода), 4 (квартал).
+    pub fn turns_per_year(&self) -> i64 {
+        (12 / self.months.max(1) as i64).max(1)
+    }
+
+    /// Ход годового бюджета: в конце года (при ходе-годе — каждый ход).
+    pub fn budget_turn(&self) -> bool {
+        self.turn as i64 % self.turns_per_year() == 0
+    }
+
+    /// Ходов до ближайшего бюджета (0 — бюджет в конце этого хода).
+    pub fn turns_to_budget(&self) -> i64 {
+        let k = self.turns_per_year();
+        (k - self.turn as i64 % k) % k
+    }
+
+    /// Дата хода для интерфейса: «1925 г.», «1925 г., II полугодие», «1925 г., III кв.».
+    pub fn date(&self) -> String {
+        let m = self.months.max(1) as u32;
+        let part = (self.turn.saturating_sub(1) * m % 12) / m;
+        const ROMAN: [&str; 12] = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"];
+        match m {
+            12.. => format!("{} г.", self.year()),
+            6 => format!("{} г., {} полугодие", self.year(), ROMAN[part as usize]),
+            3 => format!("{} г., {} кв.", self.year(), ROMAN[part as usize]),
+            _ => format!("{} г., {} мес.", self.year(), part + 1),
+        }
+    }
+
+    /// Сколько ходов строится здание: от полугода (дешёвые) до двух лет (дорогие).
+    pub fn construction_turns(&self, kind: BuildingKind) -> u8 {
+        if self.instant_build {
+            return 0;
+        }
+        let c = kind.def().cost;
+        let half_years = if c <= 45 { 1 } else if c <= 90 { 2 } else if c <= 150 { 3 } else { 4 };
+        ((half_years * self.turns_per_year() + 1) / 2).clamp(1, 16) as u8
+    }
+
+    /// Строек идёт одновременно.
+    pub fn under_construction(&self, p: PlayerId) -> usize {
+        self.buildings.values().filter(|b| b.owner == p && b.building > 0).count()
+    }
+
+    /// Стройбригад: две у мэрии и по одной у каждого города.
+    pub fn crews(&self, p: PlayerId) -> usize {
+        1 + self.buildings.values().filter(|b| b.owner == p && b.kind.is_city()).count()
     }
 
     /// Партия окончена (есть победитель или все проиграли).
@@ -421,8 +476,23 @@ impl GameState {
         if !self.victory.realistic {
             return;
         }
+        // удары по воле мягче: держава сдаётся не сразу
+        let d = if d < 0 { (d * crate::balance::econ("will_loss_pct", 60) as i32 / 100).min(-1) } else { d };
         if let Some(pl) = self.players.get_mut(p as usize) {
             pl.will = (pl.will + d).clamp(0, 100);
+        }
+    }
+
+    /// Ежеходовое изменение воли — в пересчёте на год (в коротком ходе меньше), с переносом остатка.
+    fn drift_will(&mut self, p: PlayerId, per_year: i32) {
+        let m = self.months.max(1) as i32;
+        let pl = &mut self.players[p as usize];
+        pl.will_carry += per_year * m;
+        let whole = pl.will_carry / 12;
+        pl.will_carry -= whole * 12;
+        if whole != 0 && self.victory.realistic {
+            let pl = &mut self.players[p as usize];
+            pl.will = (pl.will + whole).clamp(0, 100);
         }
     }
 
@@ -439,9 +509,10 @@ impl GameState {
     /// Юнит погиб: воля, военный счёт, опыт победителя.
     pub(crate) fn on_unit_lost(&mut self, owner: PlayerId, kind: crate::defs::UnitKind, by: Option<PlayerId>, killer: Option<u32>) {
         let d = kind.def();
-        self.change_will(owner, if d.naval { -3 } else { -2 });
+        // потери бьют по воле пропорционально длине хода: в коротком ходе боёв больше
+        self.drift_will(owner, if d.naval { -3 } else { -2 });
         if let Some(a) = by.filter(|a| *a != owner) {
-            self.change_will(a, 1);
+            self.drift_will(a, 1);
             self.add_score(a, owner, d.cost / 10);
         }
         if let Some(k) = killer.and_then(|k| self.units.get_mut(&k)) {
@@ -572,7 +643,7 @@ impl GameState {
         pl.old_capital = None;
         pl.capital_moved = turn;
         let id = self.alloc_id();
-        self.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex: h, slot: 0, hp: BuildingKind::CityHall.def().hp / 2, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None, repairing: false });
+        self.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex: h, slot: 0, hp: BuildingKind::CityHall.def().hp / 2, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None, repairing: false, building: 0 });
         let t = self.map.get_mut(h).unwrap();
         t.slots = [Slot::Building(id); 6];
         t.infra_owner = Some(p);
@@ -1058,7 +1129,7 @@ impl GameState {
             if self.players[p as usize].war_economy {
                 d -= 1;
             }
-            self.change_will(p, d);
+            self.drift_will(p, d);
             // временная столица становится постоянной
             if let Some(since) = self.players[p as usize].temp_since {
                 if turn >= since + TEMP_CAPITAL_TURNS {
@@ -1290,7 +1361,7 @@ mod tests {
         st.remove_building(hall.id);
         let ev = st.on_building_lost(&hall, Some(1));
         assert!(ev.iter().any(|e| matches!(e, GameEvent::CapitalMoved { player: 0, .. })), "{ev:?}");
-        assert!(!st.players[0].defeated && st.players[0].city_hall == spot && st.players[0].will == 65);
+        assert!(!st.players[0].defeated && st.players[0].city_hall == spot && st.players[0].will == 100 - 35 * 60 / 100); // удар по воле смягчён до 60%
         assert_eq!(st.score_vs(1, 0), 50);
         assert!(st.check_eliminations().is_empty());
         // через 15 ходов временная столица — мэрия
@@ -1418,7 +1489,7 @@ mod tests {
         let spot = st.map.canon(enemy.neighbor(1));
         let k = st.map.get(spot).unwrap().slots.iter().position(|s| *s == Slot::Empty).unwrap();
         let id = st.alloc_id();
-        st.buildings.insert(id, Building { id, kind: BuildingKind::Housing, owner: 1, hex: spot, slot: k as u8, hp: 12, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None, repairing: false });
+        st.buildings.insert(id, Building { id, kind: BuildingKind::Housing, owner: 1, hex: spot, slot: k as u8, hp: 12, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None, repairing: false, building: 0 });
         st.map.get_mut(spot).unwrap().slots[k] = Slot::Building(id);
         // а мэрию разрушили
         let hall = st.building_at(enemy, 0).unwrap().id;
@@ -1493,7 +1564,7 @@ mod tests {
             t.infra |= Infra::Road.bit() | Infra::PowerLine.bit();
             t.infra_owner = Some(p);
             let id = st.alloc_id();
-            st.buildings.insert(id, Building { id, kind: BuildingKind::MissileSilo, owner: p, hex: spot, slot: 0, hp: 25, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None, repairing: false });
+            st.buildings.insert(id, Building { id, kind: BuildingKind::MissileSilo, owner: p, hex: spot, slot: 0, hp: 25, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None, repairing: false, building: 0 });
             st.map.get_mut(spot).unwrap().slots[0] = Slot::Building(id);
         }
         if st.map.dist(a, b) <= NUKE_RANGE {
@@ -1568,5 +1639,48 @@ mod tests {
         assert!(st.economy(0).status[&mine].active);
         st.map.get_mut(iron).unwrap().mined = crate::defs::Deposit::Iron.capacity();
         assert_eq!(st.economy(0).status[&mine].reason, Some("Залежь выработана"));
+    }
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use crate::command::Command;
+    use crate::defs::BuildingKind;
+    use crate::state::*;
+
+    /// Ход — квартал: календарь, стройка занимает ходы, бригад ограниченно, наука по календарю.
+    #[test]
+    fn quarter_turns_and_construction() {
+        let mut st = GameState::new(&GameConfig { players: vec![PlayerSetup::human("a"), PlayerSetup::human("b")], months: 3, ..GameConfig::default() });
+        st.instant_build = false;
+        assert_eq!(st.turns_per_year(), 4);
+        st.turn = 1;
+        assert!(st.date().starts_with("1900 г., I кв."), "{}", st.date());
+        st.turn = 6;
+        assert_eq!(st.year(), 1901);
+        assert!(st.date().contains("II кв."), "{}", st.date());
+        st.players[0].money = 10_000;
+        st.players[0].stock.steel = 1_000;
+        let ch = st.players[0].city_hall;
+        // ферма (дешёвая) строится полгода = 2 хода; дорогое здание — дольше
+        assert_eq!(st.construction_turns(BuildingKind::Farm), 2);
+        assert!(st.construction_turns(BuildingKind::Shipyard) > 2);
+        let spots: Vec<(crate::hex::Hex, u8)> = ch.range(3).filter(|h| st.map.dist(*h, ch) >= 2).flat_map(|h| (0..6u8).map(move |k| (h, k))).filter(|&(h, k)| st.check_build(0, BuildingKind::Housing, h, k as usize).is_ok()).collect();
+        let crews = st.crews(0);
+        let mut placed = 0;
+        for (h, k) in spots.iter().copied() {
+            if st.exec(0, &Command::PlaceBuilding { kind: BuildingKind::Housing, hex: h, slot: k }).is_ok() {
+                placed += 1;
+            }
+        }
+        assert_eq!(placed, crews, "бригад {crews}");
+        let b = st.buildings.values().find(|b| b.owner == 0 && b.kind == BuildingKind::Housing).unwrap().clone();
+        assert!(b.building > 0);
+        assert_eq!(st.economy(0).status[&b.id].reason, Some("Строится"));
+        // бюджет — раз в год, в конце IV квартала
+        st.turn = 1;
+        assert!(!st.budget_turn() && st.turns_to_budget() == 3);
+        st.turn = 4;
+        assert!(st.budget_turn() && st.turns_to_budget() == 0);
     }
 }

@@ -62,6 +62,8 @@ pub struct Menu {
     victory: usize,
     /// Экономическая победа.
     economic: bool,
+    /// Длительность хода: 0 — квартал, 1 — полгода, 2 — год.
+    pace: usize,
     /// Раскрытые разделы настройки мира: мир, правила, природа.
     world_open: [bool; 3],
     /// Сеть: таймер хода (индекс в списке) и команды.
@@ -132,6 +134,7 @@ impl Menu {
             realtime: false,
             victory: 0,
             economic: false,
+            pace: 0,
             world_open: [true, true, !narrow()],
             timer: 0,
             teams: false,
@@ -143,6 +146,11 @@ impl Menu {
             confirm_delete: None,
             error: None,
         }
+    }
+
+    /// Месяцев в ходе по настройке.
+    pub fn months(&self) -> u8 {
+        [3, 6, 12][self.pace.min(2)]
     }
 
     /// Условия победы из настроек меню.
@@ -358,7 +366,7 @@ impl Menu {
             }
             let seed = self.seed.parse().unwrap_or_else(|_| random_seed());
             let mode = if self.realtime { buildastrat_core::GameMode::RealTime } else { buildastrat_core::GameMode::TurnBased };
-            return Some(MenuOut::Local(GameConfig { fog: self.fog, gen: self.gen, mode, victory: self.victory_rules(), ..GameConfig::new(MapSize::ALL[self.map_idx], seed, setups) }));
+            return Some(MenuOut::Local(GameConfig { fog: self.fog, gen: self.gen, mode, victory: self.victory_rules(), months: self.months(), ..GameConfig::new(MapSize::ALL[self.map_idx], seed, setups) }));
         }
         if players < 2 {
             g.text("Нужно хотя бы 2 участника", r.x + r.w - 228.0, by - 10.0, 13, BAD, false);
@@ -445,6 +453,7 @@ impl Menu {
                         turn_secs: [0, 60, 120, 300, 600][self.timer.min(4)],
                         teams: self.teams,
                         hot_join: true,
+                        months: self.months(),
                     }));
                 }
                 _ => self.error("Неверный порт"),
@@ -546,7 +555,7 @@ impl Menu {
     }
 
     fn world_summary(&self) -> String {
-        let mode = if self.realtime { "реальное время" } else { "пошагово" };
+        let mode = if self.realtime { "реальное время" } else { ["ход — квартал", "ход — полгода", "ход — год"][self.pace.min(2)] };
         format!("{} · {} · {mode}", self.gen.world.name(), MapSize::ALL[self.map_idx].name())
     }
 
@@ -610,6 +619,9 @@ impl Menu {
             if g.choice(Rect::new(cx, y, fw, 34.0), &mut mi, &["Пошаговый", "Реальное время (RTS)"]) {
                 self.realtime = mi == 1;
             }
+            y += 40.0;
+            g.text("Ход длится", lx, y + 22.0, 15, TEXT, false);
+            g.choice(Rect::new(cx, y, fw, 34.0), &mut self.pace, &["Квартал (долгая партия)", "Полгода", "Год (быстрая)"]);
             y += 40.0;
             g.text("Победа", lx, y + 22.0, 15, TEXT, false);
             g.choice(Rect::new(cx, y, fw, 34.0), &mut self.victory, &["Реализм, до 2000 г.", "Реализм, без даты", "Реализм, до 1950 г.", "Классика (мэрия)"]);

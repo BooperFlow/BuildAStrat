@@ -217,7 +217,7 @@ impl App {
             let mut idle: Vec<(&str, u32, buildastrat_core::Hex, &str)> = st
                 .buildings
                 .values()
-                .filter(|b| b.owner == v)
+                .filter(|b| b.owner == v && b.building == 0)
                 .filter_map(|b| e.status.get(&b.id).filter(|s| !s.active).map(|s| (b.kind.def().name, b.id, b.hex, s.reason.unwrap_or("?"))))
                 .collect();
             idle.sort_by_key(|x| x.1);
@@ -327,7 +327,7 @@ impl App {
         let col = |d: i64| if d >= 0 { GOOD } else { BAD };
         if let Some(e) = e {
             let md = e.money_delta();
-            item(Res::Money, p.money.to_string(), format!("({})", signed(md)), col(md), &format!("Деньги\nДоход за ход: +{}\nСодержание войск: −{}", e.income, e.upkeep));
+            item(Res::Money, p.money.to_string(), format!("({})", signed(md)), col(md), &format!("Деньги\nДоход за год: +{}\nСодержание войск: −{}\n{}", e.income, e.upkeep, budget_note(st)));
             let fd = e.fuel_delta();
             item(Res::Fuel, p.fuel.to_string(), format!("({})", signed(fd)), col(fd), &format!("Топливо на складе\nНПЗ: +{}, ТЭС: −{}\nТехника тратит 1 за переход", e.fuel_prod, e.fuel_used));
             let fd = e.food_prod - e.food_need;
@@ -354,7 +354,7 @@ impl App {
                 format!("({})", signed(g)),
                 col(g),
                 &format!(
-                    "Население: жители / вместимость домов и городов\nНалоги: +{} в ход (1 с жителя)\nРабочих нужно зданиям: {} (занято {})\nКаждый новый юнит — призыв жителей\nРост за ход: {}",
+                    "Население: жители / вместимость домов и городов\nНалоги: +{} в год (1 с жителя)\nРабочих нужно зданиям: {} (занято {})\nКаждый новый юнит — призыв жителей\nРост за год: {}",
                     e.taxes,
                     e.workers_needed,
                     e.workers_used,
@@ -369,7 +369,7 @@ impl App {
             let road = st.goods_in_transit(v);
             let road_total: i64 = M::ALL.iter().map(|m| road.get(*m)).sum();
             let tip = format!(
-                "Общий склад державы (выпуск за ход)\nСталь: {} ({})\nСнаряжение: {} ({})\nРуда: {} ({})\nУголь: {} ({})\nУран: {} ({})\nМест на складе: {} на товар\nВ пути из городов: {} ед.\nЗаводы городов кладут товар на местный склад;\nв столицу его везут грузовики и поезда",
+                "Общий склад державы (выпуск за год)\nСталь: {} ({})\nСнаряжение: {} ({})\nРуда: {} ({})\nУголь: {} ({})\nУран: {} ({})\nМест на складе: {} на товар\nВ пути из городов: {} ед.\nЗаводы городов кладут товар на местный склад;\nв столицу его везут грузовики и поезда",
                 s.steel, signed(md(M::Steel)), s.equipment, signed(md(M::Equipment)), s.ore, signed(md(M::Ore)), s.coal, signed(md(M::Coal)), s.uranium, signed(md(M::Uranium)),
                 st.national_cap(v), road_total
             );
@@ -429,12 +429,12 @@ impl App {
         res_icon(Res::Science, vec2(rr.x + 15.0, rr.y + 14.0), 9.0);
         self.gfx.text(&label, rr.x + 30.0, rr.y + 19.0, 13, if p.research.is_none() { SCIENCE } else { TEXT }, true);
         if hov {
-            fr.tooltip = vec![("Исследования".into(), SCIENCE), (format!("Наука: +{sci} в ход (НИИ, города)"), TEXT), ("Нажмите, чтобы открыть дерево технологий".into(), TEXT_DIM)];
+            fr.tooltip = vec![("Исследования".into(), SCIENCE), (format!("Наука: +{sci} в год (НИИ, города)"), TEXT), ("Нажмите, чтобы открыть дерево технологий".into(), TEXT_DIM)];
             if left_click() {
                 fr.actions.push(Action::Tech(true));
             }
         }
-        let t = format!("ХОД {} · {} г.", st.turn, st.year());
+        let t = format!("ХОД {} · {}", st.turn, st.date());
         let mut rx = rr.x - 14.0;
         // узкий экран: «ход / игрок» не влезает — пропускаем (видно в паузе)
         if rx - self.gfx.text_w(&cur.name, 16, true) - 36.0 - self.gfx.text_w(&t, 16, true) < 4.0 {
@@ -467,7 +467,7 @@ impl App {
                     ("На нуле держава капитулирует: города и постройки уходят победителю.".to_string(), TEXT),
                     ("Падает: потеря мэрии −35, города −15, отряда −2, голод −5,".to_string(), TEXT_DIM),
                     ("ядерный удар −20, оккупация, нехватка снаряжения, усталость от войны.".to_string(), TEXT_DIM),
-                    ("Растёт: победы в бою, мирное время (+3 в ход), низкие налоги.".to_string(), TEXT_DIM),
+                    ("Растёт: победы в бою, мирное время (+3 в год), низкие налоги.".to_string(), TEXT_DIM),
                 ];
                 if p.temp_since.is_some() && !st.building_at(p.city_hall, 0).is_some_and(|b| b.owner == v && b.kind.is_city()) {
                     tip.push(("Правительство в изгнании: городов нет, воюют партизаны. Колонисты могут основать новую столицу.".into(), BAD));
@@ -690,6 +690,12 @@ impl App {
                     let d = k.def();
                     let mut tip = vec![(d.name.to_string(), GILT)];
                     tip.extend(self.gfx.wrap(d.desc, 14, 300.0).into_iter().map(|l| (l, TEXT)));
+                    let turns = st.construction_turns(*k);
+                    tip.push((format!("Стройка: {turns} ход. (≈{} мес.)", turns as u32 * st.months as u32), COIN));
+                    if let Some(v) = self.backend.viewer() {
+                        let (busy, crews) = (st.under_construction(v), st.crews(v));
+                        tip.push((format!("Стройбригады: занято {busy} из {crews}"), if busy >= crews { BAD } else { TEXT_DIM }));
+                    }
                     for (res, val) in building_io(d) {
                         tip.push((format!("  {} {}", signed(val), res_name(res)), if val >= 0 { GOOD } else { BAD }));
                     }
@@ -709,7 +715,7 @@ impl App {
                         tip.push((format!("Рабочих: {}", d.workers), TEXT));
                     }
                     for (m, v) in d.io {
-                        tip.push((format!("  {} {} в ход", signed(*v), m.name().to_lowercase()), if *v >= 0 { GOOD } else { BAD }));
+                        tip.push((format!("  {} {} в год", signed(*v), m.name().to_lowercase()), if *v >= 0 { GOOD } else { BAD }));
                     }
                     if d.steel > 0 {
                         tip.push((format!("Стоимость: {} денег + {} стали", d.cost, d.steel), TEXT));
@@ -767,7 +773,7 @@ impl App {
                     if d.armored {
                         tip.push(("Бронированный: пехота его почти не пробивает; в лесу, холмах и городе слабее".into(), TEXT_DIM));
                     }
-                    tip.push((format!("Ход {}  Содержание {}$/ход", fmt_moves(d.moves), d.upkeep), TEXT));
+                    tip.push((format!("Ход {}  Содержание {}$/год", fmt_moves(d.moves), d.upkeep), TEXT));
                     let place = if d.air {
                         "Покупается на своём аэродроме (щёлкните по нему)"
                     } else if d.naval {
@@ -1363,7 +1369,13 @@ impl App {
                 }
                 if me_owner.is_some() {
                     if let Some(s) = self.econ.as_ref().and_then(|e| e.2.status.get(&id)) {
-                        let (mut t, c) = if s.active { ("Работает".to_string(), GOOD) } else { (format!("Простаивает: {}", s.reason.unwrap_or("?")), BAD) };
+                        let (mut t, c) = if b.building > 0 {
+                            (format!("Строится: осталось {} ход. (≈{} мес.)", b.building, b.building as u32 * st.months as u32), COIN)
+                        } else if s.active {
+                            ("Работает".to_string(), GOOD)
+                        } else {
+                            (format!("Простаивает: {}", s.reason.unwrap_or("?")), BAD)
+                        };
                         if b.repairing {
                             t += " · идёт ремонт (+25% за ход; стоит, пока рядом враг)";
                         } else if b.hp * 2 < d.hp && !b.kind.is_city() && d.housing == 0 {
@@ -1903,5 +1915,14 @@ impl App {
         if self.gfx.button(Rect::new(r.x + r.w - 240.0, r.y + r.h - 54.0, 200.0, 36.0), "Атаковать", true) {
             fr.actions.push(Action::FriendlyFire(true));
         }
+    }
+}
+
+/// Когда придёт годовой бюджет (доходы, выпуск, наука, рост).
+fn budget_note(st: &GameState) -> String {
+    match st.turns_to_budget() {
+        _ if st.turns_per_year() == 1 => "Бюджет — каждый ход".into(),
+        0 => "Годовой бюджет — в конце этого хода".into(),
+        n => format!("Годовой бюджет — в конце IV кв. (ещё {n} ход. после этого)"),
     }
 }

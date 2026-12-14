@@ -52,6 +52,8 @@ pub struct ServerConfig {
     pub teams: bool,
     /// Новый игрок может занять державу компьютера в идущей партии.
     pub hot_join: bool,
+    /// Месяцев в ходе: 3 — квартал, 6 — полгода, 12 — год.
+    pub months: u8,
 }
 
 impl Default for ServerConfig {
@@ -73,6 +75,7 @@ impl Default for ServerConfig {
             victory: buildastrat_core::war::VictoryRules::realistic(),
             turn_secs: 0,
             teams: false,
+            months: 3,
             hot_join: true,
         }
     }
@@ -380,7 +383,7 @@ impl Server {
                 }
                 setups.push(PlayerSetup::ai(format!("Компьютер {}", i + 1)));
             }
-            GameState::new(&GameConfig { fog: self.cfg.fog, gen: self.cfg.gen, mode: self.cfg.mode, victory: self.cfg.victory, ..GameConfig::new(self.cfg.map, self.cfg.seed, setups) })
+            GameState::new(&GameConfig { fog: self.cfg.fog, gen: self.cfg.gen, mode: self.cfg.mode, victory: self.cfg.victory, months: self.cfg.months, ..GameConfig::new(self.cfg.map, self.cfg.seed, setups) })
         };
         self.tokens = (0..st.players.len()).map(|_| new_token()).collect();
         // команды: по двое в союзе с начала партии

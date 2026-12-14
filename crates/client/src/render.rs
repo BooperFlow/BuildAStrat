@@ -202,7 +202,24 @@ impl App {
                         draw_poly(p.x, p.y, 6, r * 1.22, 30.0, col);
                         draw_poly(p.x, p.y, 6, r * 1.05, 30.0, Color::from_rgba(232, 226, 210, 255));
                         building_icon(b.kind, p, r * 0.78);
-                        let inactive = Some(b.owner) == viewer && econ.and_then(|e| e.status.get(&id)).is_some_and(|s| !s.active);
+                        if b.building > 0 {
+                            // стройка: леса поверх здания и сколько ходов осталось
+                            draw_poly(p.x, p.y, 6, r * 1.05, 30.0, Color::new(0.93, 0.9, 0.82, 0.55));
+                            let wood = Color::new(0.55, 0.38, 0.2, 0.95);
+                            for dx in [-0.6, 0.0, 0.6] {
+                                line(p + vec2(dx * r, -0.75 * r), p + vec2(dx * r, 0.75 * r), (r * 0.09).max(1.0), wood);
+                            }
+                            for dy in [-0.4, 0.2] {
+                                line(p + vec2(-0.75 * r, dy * r), p + vec2(0.75 * r, dy * r), (r * 0.09).max(1.0), wood);
+                            }
+                            line(p + vec2(-0.6 * r, 0.75 * r), p + vec2(0.6 * r, -0.75 * r), (r * 0.06).max(1.0), wood);
+                            if detail {
+                                let q = p + vec2(r * 0.85, -r * 0.85);
+                                draw_circle(q.x, q.y, r * 0.4, Color::new(0.95, 0.7, 0.15, 1.0));
+                                self.gfx.text_c(&b.building.to_string(), q.x, q.y + r * 0.17, ((r * 0.5) as u16).max(9), BLACK, true);
+                            }
+                        }
+                        let inactive = b.building == 0 && Some(b.owner) == viewer && econ.and_then(|e| e.status.get(&id)).is_some_and(|s| !s.active);
                         if inactive && detail {
                             let q = p + vec2(r * 0.85, -r * 0.85);
                             draw_circle(q.x, q.y, r * 0.38, BAD);

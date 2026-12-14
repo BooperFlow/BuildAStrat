@@ -69,12 +69,12 @@ impl GameState {
     }
 
     fn warehouses_of(&self, p: PlayerId, city: u32) -> i64 {
-        self.buildings.values().filter(|b| b.owner == p && b.kind == BuildingKind::Warehouse && self.city_for(p, b.hex) == Some(city)).count() as i64
+        self.buildings.values().filter(|b| b.owner == p && b.kind == BuildingKind::Warehouse && b.building == 0 && self.city_for(p, b.hex) == Some(city)).count() as i64
     }
 
     /// Ж/д вокзал в зоне города.
     pub fn has_station(&self, p: PlayerId, city: u32) -> bool {
-        self.buildings.values().any(|b| b.owner == p && b.kind == BuildingKind::RailStation && self.city_for(p, b.hex) == Some(city))
+        self.buildings.values().any(|b| b.owner == p && b.kind == BuildingKind::RailStation && b.building == 0 && self.city_for(p, b.hex) == Some(city))
     }
 
     /// Поезда из города в столицу ходят, только если вокзалы есть у обоих.

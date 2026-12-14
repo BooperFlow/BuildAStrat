@@ -172,7 +172,8 @@ impl GameState {
     pub(crate) fn start_project(&mut self, p: PlayerId, kind: Project) -> R<Vec<GameEvent>> {
         self.check_project(p, kind)?;
         let (money, steel, uranium, turns, _) = kind.cost();
-        let done_at = self.turn + turns;
+        // срок проекта — в годах: в коротком ходе ходов больше
+        let done_at = self.turn + turns * self.turns_per_year() as u32;
         let pl = &mut self.players[p as usize];
         pl.money -= money;
         pl.stock.add(Material::Steel, -steel);

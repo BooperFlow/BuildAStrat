@@ -33,9 +33,9 @@ impl App {
         panel(r);
         self.gfx.text("ДЕРЕВО ИССЛЕДОВАНИЙ", r.x + 24.0, r.y + 36.0, 22, GILT, true);
         let sub = if r.h > r.w {
-            format!("{} г. · наука +{sci} в ход", st.year())
+            format!("{} г. · наука +{sci} в год", st.year())
         } else {
-            format!("Сейчас {} г. · наука +{sci} в ход · опережать время дорого, догонять — дешевле", st.year())
+            format!("Сейчас {} г. · наука +{sci} в год · опережать время дорого, догонять — дешевле", st.year())
         };
         self.gfx.text(&sub, r.x + 24.0, r.y + 58.0, 13, TEXT_DIM, false);
         if self.gfx.button(Rect::new(r.x + r.w - 130.0, r.y + 14.0, 110.0, 30.0), "Закрыть", true) {
@@ -61,10 +61,12 @@ impl App {
                 let mut items: Vec<(String, bool, Action)> = Vec::new();
                 for p in [Project::AtomicBomb, Project::SpaceProgram] {
                     let (m, stl, u, t, _) = p.cost();
+                    let t = t as i64 * st.turns_per_year();
                     let ok = st.check_project(v, p);
                     items.push((format!("{} — {m} $, {stl} ст.{}, {t} х.", p.name(), if u > 0 { format!(", {u} ур.") } else { String::new() }), ok.is_ok(), Action::Cmd(Command::StartProject { project: p })));
                 }
                 let (m, stl, _, t, techs) = Project::Canal(buildastrat_core::Hex::new(0, 0)).cost();
+                let t = t as i64 * st.turns_per_year();
                 let can = techs.iter().all(|x| me.knows(*x)) && me.project.is_none();
                 items.push((format!("Канал… — {m} $, {stl} ст., {t} х. (выбрать место)"), can, Action::Tool(Some(crate::game::Tool::Canal))));
                 fr.overlay = Some((pr, items));
@@ -337,9 +339,9 @@ impl App {
                     if br.contains(umouse()) {
                         fr.tooltip = vec![
                             ("Налоги".into(), GILT),
-                            ("Низкие: 75% налогов, население растёт быстрее, воля +1 в ход".into(), TEXT),
+                            ("Низкие: 75% налогов, население растёт быстрее, воля +1 в год".into(), TEXT),
                             ("Обычные: 100%".into(), TEXT),
-                            ("Высокие: 130% налогов, рост вдвое медленнее, воля −1 в ход".into(), TEXT),
+                            ("Высокие: 130% налогов, рост вдвое медленнее, воля −1 в год".into(), TEXT),
                         ];
                     }
                 }
@@ -361,7 +363,7 @@ impl App {
                     fr.tooltip = vec![
                         ("Военная экономика".into(), GILT),
                         ("Военные заводы дают в полтора раза больше снаряжения;".into(), GOOD),
-                        ("налоги −20%, рост вдвое медленнее, воля −1 в ход.".into(), BAD),
+                        ("налоги −20%, рост вдвое медленнее, воля −1 в год.".into(), BAD),
                     ];
                 }
             }

@@ -57,7 +57,7 @@ impl GameState {
     /// Вместимость городов без учёта энергии (для раскладки жителей).
     fn static_capacity(&self, p: PlayerId) -> BTreeMap<u32, i64> {
         let mut cap: BTreeMap<u32, i64> = self.cities_of(p).iter().map(|c| (c.id, c.kind.def().housing)).collect();
-        for b in self.buildings.values().filter(|b| b.owner == p && !b.kind.is_city() && b.kind.def().housing > 0) {
+        for b in self.buildings.values().filter(|b| b.owner == p && !b.kind.is_city() && b.kind.def().housing > 0 && b.building == 0) {
             if let Some(c) = self.city_for(p, b.hex) {
                 *cap.entry(c).or_default() += b.kind.def().housing;
             }
@@ -194,7 +194,7 @@ impl GameState {
             let d = b.kind.def();
             let active = status.get(&b.id).is_some_and(|s| s.active);
             let idle_pct = if b.kind == BuildingKind::Skyscraper { 20 } else { 40 };
-            c.cap += if active { d.housing } else { d.housing * idle_pct / 100 };
+            c.cap += if active { d.housing } else if b.building > 0 { 0 } else { d.housing * idle_pct / 100 };
             c.jobs += d.workers;
             if active {
                 c.jobs_used += d.workers;
