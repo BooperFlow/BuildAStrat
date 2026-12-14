@@ -365,13 +365,20 @@ impl App {
                 }
                 let (a, b) = (self.hex_screen(cv.hex()), self.hex_screen(cv.next_hex()));
                 let lane_off = if cv.sea { vec2(0.0, 0.0) } else { lane(if cv.rail { Infra::Rail } else { Infra::Road }) * s };
-                let p = a + (b - a) * cv.progress.clamp(0.0, 1.0) + lane_off;
+                // машины в одной клетке не слипаются
+                let spread = vec2(((cv.id % 5) as f32 - 2.0) * 0.12, ((cv.id / 5 % 3) as f32 - 1.0) * 0.14) * s;
+                let p = a + (b - a) * cv.progress.clamp(0.0, 1.0) + lane_off + if cv.progress < 0.0 { spread } else { Vec2::ZERO };
                 let col = rgb(st.players[cv.owner as usize].color);
                 let dir = if b.x < a.x { -1.0 } else { 1.0 };
-                vehicle(if cv.sea { 2 } else if cv.rail { 1 } else { 0 }, p, dir, s, col);
+                // подложка, чтобы машина не терялась на дорогах и сетях
+                let kind = if cv.sea { 2 } else if cv.rail { 1 } else { 0 };
+                let hw = if kind == 1 { 0.44 } else { 0.32 } * s;
+                draw_rectangle(p.x - hw, p.y - 0.16 * s, hw * 2.0, 0.32 * s, Color::new(0.97, 0.95, 0.9, 0.85));
+                draw_rectangle_lines(p.x - hw, p.y - 0.16 * s, hw * 2.0, 0.32 * s, 1.5, Color::new(0.1, 0.1, 0.1, 0.8));
+                vehicle(kind, p, dir, s, col);
                 let main = buildastrat_core::defs::Material::ALL.into_iter().max_by_key(|m| cv.cargo.get(*m));
                 if let Some(m) = main.filter(|m| cv.cargo.get(*m) > 0) {
-                    let q = p + vec2(0.0, -0.24 * s);
+                    let q = p + vec2(0.0, -0.3 * s);
                     draw_circle(q.x, q.y, 0.11 * s, Color::new(0.97, 0.95, 0.9, 0.95));
                     material_icon(m, q, 0.075 * s);
                 }
@@ -742,7 +749,8 @@ impl App {
             if to.distance(from) < s * 0.3 {
                 continue;
             }
-            for (j, (m, out)) in goods.into_iter().enumerate() {
+            // выпуск везут настоящие грузовики; значками — только сырьё со склада на завод
+            for (j, (m, out)) in goods.into_iter().enumerate().filter(|(_, (_, out))| !*out) {
                 let seed = (b.id as f32 * 0.618 + j as f32 * 0.37).fract();
                 let k = if self.settings.animations { (t + seed).fract() } else { 0.35 + 0.3 * seed };
                 let (a, c) = if out { (from, to) } else { (to, from) };

@@ -362,7 +362,12 @@ fn debug_screen(shell: &mut Shell) {
                 cfg.height = h;
                 cfg.fog = false;
             }
-            let mut app = App::new(Backend::local(&cfg), shell.gfx.clone(), shell.settings.clone(), None);
+            // BUILDASTRAT_LOAD=save.json — открыть сохранение
+            let backend = match std::env::var("BUILDASTRAT_LOAD").ok().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|j| buildastrat_core::save::parse_save(&j).ok()) {
+                Some(sf) => Backend::local_state(sf.state),
+                None => Backend::local(&cfg),
+            };
+            let mut app = App::new(backend, shell.gfx.clone(), shell.settings.clone(), None);
             app.paused = std::env::var("BUILDASTRAT_SCREEN").as_deref() == Ok("pause");
             app.shop_open = std::env::var_os("BUILDASTRAT_SHOP").is_some();
             app.mm_open = std::env::var_os("BUILDASTRAT_MINIMAP").is_some();
@@ -384,6 +389,7 @@ fn debug_screen(shell: &mut Shell) {
                     let ch = st.players[0].city_hall;
                     match std::env::var("BUILDASTRAT_SELECT").as_deref() {
                         Ok("unit") => game::Selection::Unit(st.units.values().find(|u| u.owner == 0).unwrap().id),
+                        Ok("airfield") => game::Selection::Building(st.buildings.values().find(|b| b.owner == 0 && b.kind == buildastrat_core::BuildingKind::Airfield).unwrap().id),
                         _ => game::Selection::Building(st.buildings.values().find(|b| b.hex == ch).unwrap().id),
                     }
                 });

@@ -138,6 +138,7 @@ impl GameState {
         pl.fuel = (pl.fuel + rep.fuel_delta()).max(0);
         // товары — по складам: городские ждут отправки в столицу
         self.apply_flows(p, &rep.flows);
+        self.haul(p, &rep.hauls);
         let pl = &mut self.players[p as usize];
         // голод: еды на общем складе не хватает — жители уходят, войска слабеют
         let food = pl.stock.food - rep.food_need;

@@ -24,6 +24,9 @@ pub const TRAIN_LOAD: i64 = 40;
 /// Скорость: клеток за ход.
 pub const TRUCK_SPEED: f32 = 4.0;
 pub const TRAIN_SPEED: f32 = 12.0;
+/// Сколько грузовиков и поездов уходит из города за ход.
+pub const TRUCKS_PER_TURN: usize = 6;
+pub const TRAINS_PER_TURN: usize = 4;
 
 /// Грузовик или поезд с товарами: идёт сам по своему маршруту в столицу.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -42,6 +45,9 @@ pub struct Convoy {
     /// Морской конвой (между портами).
     #[serde(default)]
     pub sea: bool,
+    /// Местная перевозка: от здания на склад этого города (у столицы — в общий).
+    #[serde(default)]
+    pub to_city: Option<u32>,
 }
 
 impl Convoy {
@@ -191,6 +197,53 @@ impl GameState {
         ev
     }
 
+    /// Куда везёт груз: мэрия своего города или столица.
+    fn convoy_goal(&self, c: &Convoy) -> (Hex, Option<u32>) {
+        let seat = self.players[c.owner as usize].city_hall;
+        match c.to_city.and_then(|id| self.buildings.get(&id)).filter(|b| b.owner == c.owner) {
+            Some(b) => (self.map.canon(b.hex), Some(b.id)),
+            None => (self.map.canon(seat), None),
+        }
+    }
+
+    /// Груз прибыл: на склад города или в общий склад державы.
+    fn unload(&mut self, owner: PlayerId, city: Option<u32>, cargo: Stock) {
+        let local = city.filter(|c| self.seat_city(owner) != Some(*c));
+        for m in Material::ALL {
+            match local.and_then(|c| self.buildings.get_mut(&c)) {
+                Some(b) => b.store.add(m, cargo.get(m)),
+                None => self.players[owner as usize].stock.add(m, cargo.get(m)),
+            }
+        }
+    }
+
+    /// Выпуск зданий везут грузовики от здания к мэрии своего города (в столице —
+    /// на общий склад). Здание в клетке мэрии сдаёт товар сразу.
+    pub(crate) fn haul(&mut self, p: PlayerId, hauls: &[(u32, Material, i64)]) {
+        let mut by: BTreeMap<u32, Stock> = BTreeMap::new();
+        for &(b, m, v) in hauls {
+            by.entry(b).or_default().add(m, v);
+        }
+        for (bid, cargo) in by {
+            let Some(b) = self.buildings.get(&bid) else { continue };
+            let from = b.hex;
+            let city = self.city_for(p, from);
+            let goal = city.and_then(|c| self.buildings.get(&c)).map(|c| c.hex);
+            let path = match goal {
+                Some(g) if !self.instant_build && self.map.canon(g) != self.map.canon(from) => self.link_path(p, from, g, false),
+                _ => None,
+            };
+            match path {
+                Some(path) if path.len() >= 2 => {
+                    // грузовик ход грузится у здания, потом едет
+                    let id = self.alloc_id();
+                    self.convoys.push(Convoy { id, owner: p, cargo, path, step: 0, progress: -TRUCK_SPEED, rail: false, waiting: 0, sea: false, to_city: city });
+                }
+                _ => self.unload(p, city, cargo),
+            }
+        }
+    }
+
     /// Отправить грузы со складов городов в столицу.
     pub(crate) fn dispatch(&mut self, p: PlayerId) {
         let Some(seat) = self.seat_city(p) else { return };
@@ -219,18 +272,27 @@ impl GameState {
                     },
                 },
             };
-            let mut room = if rail { TRAIN_LOAD } else { TRUCK_LOAD };
-            let mut cargo = Stock::default();
-            // сначала самое ценное: снаряжение, сталь, еда, сырьё
-            for m in [Material::Equipment, Material::Steel, Material::Food, Material::Uranium, Material::Ore, Material::Coal] {
-                let b = self.buildings.get_mut(&c).unwrap();
-                let take = b.store.get(m).min(room);
-                b.store.add(m, -take);
-                cargo.add(m, take);
-                room -= take;
+            // за ход уходит столько машин, сколько нужно, чтобы вывезти склад (в пределах парка)
+            let fleet = if sea { 2 } else if rail { TRAINS_PER_TURN } else { TRUCKS_PER_TURN };
+            for _ in 0..fleet {
+                let mut room = if rail { TRAIN_LOAD } else { TRUCK_LOAD };
+                let mut cargo = Stock::default();
+                // сначала самое ценное: снаряжение, сталь, еда, сырьё
+                for m in [Material::Equipment, Material::Steel, Material::Food, Material::Uranium, Material::Ore, Material::Coal] {
+                    let b = self.buildings.get_mut(&c).unwrap();
+                    let take = b.store.get(m).min(room);
+                    b.store.add(m, -take);
+                    cargo.add(m, take);
+                    room -= take;
+                }
+                if Material::ALL.iter().all(|m| cargo.get(*m) == 0) {
+                    break;
+                }
+                let id = self.alloc_id();
+                // поезд и судно сначала грузятся на вокзале или в порту: ход стоят под погрузкой
+                let progress = if sea { -8.0 } else if rail { -TRAIN_SPEED } else { 0.0 };
+                self.convoys.push(Convoy { id, owner: p, cargo, path: path.clone(), step: 0, progress, rail: rail && !sea, waiting: 0, sea, to_city: None });
             }
-            let id = self.alloc_id();
-            self.convoys.push(Convoy { id, owner: p, cargo, path, step: 0, progress: 0.0, rail: rail && !sea, waiting: 0, sea });
         }
     }
 
@@ -244,10 +306,16 @@ impl GameState {
             loop {
                 let c = &self.convoys[i];
                 let owner = c.owner;
-                // столица переехала — новый маршрут
-                let seat = self.players[owner as usize].city_hall;
-                if !c.sea && (c.path.last() != Some(&self.map.canon(seat)) || !self.route_ok(c)) {
+                // цель сменилась (столица переехала, город потерян) или путь перерезан — новый маршрут
+                let (seat, _) = self.convoy_goal(c);
+                if !c.sea && (c.path.last() != Some(&seat) || !self.route_ok(c)) {
                     let from = c.hex();
+                    if self.map.canon(from) == seat {
+                        let (o, city, cargo) = (c.owner, self.convoy_goal(c).1, c.cargo);
+                        self.unload(o, city, cargo);
+                        done.push(i);
+                        break;
+                    }
                     match self.link_path(owner, from, seat, c.rail).or_else(|| self.link_path(owner, from, seat, false)) {
                         Some(path) => {
                             let rail = path.iter().all(|h| self.map.get(*h).is_some_and(|t| t.has(Infra::Rail)));
@@ -272,9 +340,8 @@ impl GameState {
                 if c.step + 1 >= c.path.len() {
                     // прибыл
                     let (o, cargo) = (c.owner, c.cargo);
-                    for m in Material::ALL {
-                        self.players[o as usize].stock.add(m, cargo.get(m));
-                    }
+                    let city = if c.sea { None } else { self.convoy_goal(c).1 };
+                    self.unload(o, city, cargo);
                     done.push(i);
                     break;
                 }
@@ -374,14 +441,16 @@ mod tests {
         st.buildings.get_mut(&t).unwrap().store.steel = 30;
         let steel0 = st.players[0].stock.steel;
         st.dispatch(0);
-        assert_eq!(st.convoys.len(), 1);
+        // склад вывозят за ход несколькими грузовиками
+        assert_eq!(st.convoys.len(), 3);
         assert_eq!(st.convoys[0].cargo.steel, TRUCK_LOAD);
         assert_eq!(st.players[0].stock.steel, steel0, "товар не появляется мгновенно");
         st.move_convoys(1.0);
         st.move_convoys(1.0);
         assert!(st.convoys.is_empty());
-        assert_eq!(st.players[0].stock.steel, steel0 + TRUCK_LOAD);
+        assert_eq!(st.players[0].stock.steel, steel0 + 30);
         // перехват: вражеский отряд у дороги
+        st.buildings.get_mut(&t).unwrap().store.steel = 10;
         st.dispatch(0);
         st.exec(1, &Command::DeclareWar { on: 0, force: false }).unwrap();
         let mid = path[2];

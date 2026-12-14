@@ -57,6 +57,8 @@ pub struct EconomyReport {
     pub cities: BTreeMap<u32, crate::population::CityReport>,
     /// Выпуск и расход зданий по складам (город или общий склад).
     pub flows: Vec<crate::logistics::Flow>,
+    /// Выпуск зданий (кроме еды), который грузовики везут от здания к мэрии города.
+    pub hauls: Vec<(u32, crate::defs::Material, i64)>,
 }
 
 impl EconomyReport {
@@ -285,13 +287,17 @@ impl GameState {
                     let v = if *m == crate::defs::Material::Equipment && *v > 0 && war_economy { v * 3 / 2 } else { *v };
                     let v = if v > 0 { hf(v) } else if half[k] { (v - 1) / 2 } else { v };
                     *rep.materials.entry(*m).or_default() += v;
-                    rep.flows.push((depot[k], *m, v));
+                    if v > 0 && *m != crate::defs::Material::Food && !b.kind.is_city() {
+                        rep.hauls.push((b.id, *m, v));
+                    } else {
+                        rep.flows.push((depot[k], *m, v));
+                    }
                 }
                 // рудник добывает то, что лежит в клетке
                 if b.kind == crate::defs::BuildingKind::Mine {
                     if let Some(dep) = self.map.get(b.hex).and_then(|t| t.deposit) {
                         *rep.materials.entry(dep.material()).or_default() += hf(MINE_OUTPUT);
-                        rep.flows.push((depot[k], dep.material(), hf(MINE_OUTPUT)));
+                        rep.hauls.push((b.id, dep.material(), hf(MINE_OUTPUT)));
                     }
                 }
                 rep.power_prod += if b.hp * 2 < d.hp && !b.kind.is_city() { pout(d) / 2 } else { pout(d) };

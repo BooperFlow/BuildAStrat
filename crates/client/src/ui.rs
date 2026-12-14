@@ -236,6 +236,16 @@ impl App {
             if buildastrat_core::defs::Material::ALL.iter().any(|m| stock.get(*m) * 10 >= cap * 9) {
                 out.push((if seat { "Общий склад почти полон — постройте склад у столицы".into() } else { "Склад города почти полон — постройте склад".into() }, FUEL, Action::Focus(Selection::Building(c.id), at(c.hex))));
             }
+            // рельсы до столицы есть, а поезда не ходят: нет вокзала
+            if !seat && !st.trains_run(v, c.id) && st.link_path(v, c.hex, me.city_hall, true).is_some() {
+                let at_seat = st.seat_city(v).is_some_and(|s| !st.has_station(v, s));
+                let which = match (at_seat, !st.has_station(v, c.id)) {
+                    (true, true) => "у города и у столицы",
+                    (true, false) => "у столицы",
+                    _ => "у города",
+                };
+                out.push((format!("Рельсы есть, но поезда не ходят: нужен ж/д вокзал {which}"), FUEL, Action::Focus(Selection::Building(c.id), at(c.hex))));
+            }
             if !seat && st.city_link(v, c.id).is_none() {
                 out.push(("Город без дороги в столицу — товары не вывозятся".into(), BAD, Action::Focus(Selection::Building(c.id), at(c.hex))));
             }
@@ -420,6 +430,17 @@ impl App {
             }
             None => ("Выберите исследование".to_string(), 0.0),
         };
+        // не влезает рядом с ресурсами — короче, только ходы
+        // справа ещё нужно место под дату и имя игрока
+        let right = self.gfx.text_w(&p.name, 16, true) + 50.0 + self.gfx.text_w(&st.date(), 16, true);
+        let label = if !compact() && dr.x - self.gfx.text_w(&label, 13, true) - 54.0 - right < left_end {
+            match p.research {
+                Some(_) => label.rsplit(" · ").next().unwrap_or("").to_string(),
+                None => "Наука".to_string(),
+            }
+        } else {
+            label
+        };
         let rw = self.gfx.text_w(&label, 13, true) + 46.0;
         let rr = Rect::new(dr.x - rw - 8.0, 5.0 + ry, rw, 28.0);
         let hov = rr.contains(mouse());
@@ -437,7 +458,9 @@ impl App {
         let t = format!("ХОД {} · {}", st.turn, st.date());
         let mut rx = rr.x - 14.0;
         // узкий экран: «ход / игрок» не влезает — пропускаем (видно в паузе)
-        if rx - self.gfx.text_w(&cur.name, 16, true) - 36.0 - self.gfx.text_w(&t, 16, true) < 4.0 {
+        let lim = if compact() { 4.0 } else { left_end + 8.0 };
+        let t = if rx - self.gfx.text_w(&cur.name, 16, true) - 36.0 - self.gfx.text_w(&t, 16, true) < lim { st.date() } else { t };
+        if rx - self.gfx.text_w(&cur.name, 16, true) - 36.0 - self.gfx.text_w(&t, 16, true) < lim {
             return;
         }
         let nw = self.gfx.text_w(&cur.name, 16, true);
@@ -1402,6 +1425,7 @@ impl App {
                         } else {
                             match st.city_link(b.owner, id) {
                                 Some(true) => "в столицу — поездами".into(),
+                                Some(false) if st.link_path(b.owner, b.hex, st.players[b.owner as usize].city_hall, true).is_some() => "в столицу — грузовиками (для поездов нужен ж/д вокзал)".into(),
                                 Some(false) => "в столицу — грузовиками".into(),
                                 None => "нет дороги в столицу!".into(),
                             }
