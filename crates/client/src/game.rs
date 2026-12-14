@@ -215,6 +215,13 @@ pub struct App {
     /// Кэш статичных слоёв карты (см. mapcache).
     pub map_cache: std::cell::RefCell<crate::mapcache::MapCache>,
     pub mini_cache: std::cell::RefCell<crate::mapcache::MiniCache>,
+    /// Линия фронта: версия мира и рёбра (клетка, номер ребра) между воюющими.
+    pub front: std::cell::RefCell<(u64, Vec<(Hex, usize)>)>,
+    /// Где юниты были в прошлой версии мира (для плавного перемещения).
+    prev_units: HashMap<u32, (Hex, u8)>,
+    prev_version: u64,
+    /// Плавное перемещение (только с анимациями): откуда (мир) и когда началось.
+    pub tweens: HashMap<u32, (Vec2, f32)>,
 }
 
 impl App {
@@ -278,6 +285,10 @@ impl App {
             group: Vec::new(),
             map_cache: Default::default(),
             mini_cache: Default::default(),
+            front: Default::default(),
+            prev_units: HashMap::new(),
+            prev_version: u64::MAX,
+            tweens: HashMap::new(),
         };
         if app.server.is_some() {
             app.note("Вы — хост. Не закрывайте игру, пока идёт партия.", TEXT_DIM);
@@ -600,6 +611,25 @@ impl App {
     }
 
     fn refresh_caches(&mut self) {
+        // плавное перемещение юнитов (только с анимациями, в пошаговом режиме)
+        if let Some(st) = self.backend.state() {
+            if st.version != self.prev_version {
+                if self.settings.animations && !st.is_realtime() && self.prev_version != u64::MAX {
+                    for u in st.units.values() {
+                        if let Some(&(h, k)) = self.prev_units.get(&u.id) {
+                            if (h, k) != (u.hex, u.slot) && h.distance(u.hex) <= 6 {
+                                let from = crate::view::hex_center(h) + crate::view::slot_centroid(k as usize) * crate::view::HEX;
+                                self.tweens.insert(u.id, (from, self.time));
+                            }
+                        }
+                    }
+                }
+                self.prev_units = st.units.values().map(|u| (u.id, (u.hex, u.slot))).collect();
+                self.prev_version = st.version;
+            }
+            let now = self.time;
+            self.tweens.retain(|_, (_, t)| now - *t < 0.4);
+        }
         let st = self.backend.state().unwrap();
         if let Some(v) = self.backend.viewer() {
             if self.econ.as_ref().map(|e| (e.0, e.1)) != Some((st.version, v)) {

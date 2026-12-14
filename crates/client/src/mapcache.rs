@@ -201,6 +201,18 @@ impl Drop for MapCache {
     }
 }
 
+/// Давность в ступенях 0..=8 (по 3 хода).
+fn age_bucket(turns: u32) -> u8 {
+    (turns / 3).min(8) as u8
+}
+
+/// Сосед клетки за ребром между углами `k` и `k + 1`.
+pub fn edge_neighbor(h: Hex, k: usize) -> Hex {
+    let mid = (corner(k) + corner(k + 1)) * 0.5;
+    let target = hex_center(h) + mid * 2.0 * HEX;
+    (0..6).map(|d| h.neighbor(d)).min_by(|a, b| hex_center(*a).distance(target).total_cmp(&hex_center(*b).distance(target))).unwrap_or(h)
+}
+
 /// Ступень масштаба: толщина линий в мировых единицах зависит от масштаба.
 fn zoom_step(z: f32) -> i32 {
     (z.ln() / 1.25f32.ln()).round() as i32
@@ -220,7 +232,8 @@ impl MapCache {
     }
 
     /// Пересобрать, если изменилась карта, туман, настройки или ступень масштаба.
-    pub fn ensure(&mut self, st: &GameState, viewer: Option<u8>, fog: &[u8], zoom: f32, grid: bool, decor: bool) {
+    /// `age(i)` — сколько ходов клетка вне наблюдения (для выцветания памяти).
+    pub fn ensure(&mut self, st: &GameState, viewer: Option<u8>, fog: &[u8], zoom: f32, grid: bool, decor: bool, age: impl Fn(usize) -> u32) {
         let step = zoom_step(zoom);
         let flags = u8::from(grid) | (u8::from(decor) << 1);
         let probe = (st.version, viewer.unwrap_or(255), step, flags);
@@ -232,18 +245,22 @@ impl MapCache {
         (st.map.tiles.len(), step, flags).hash(&mut hs);
         for (i, t) in st.map.tiles.iter().enumerate() {
             let empty: u8 = t.slots.iter().enumerate().fold(0, |m, (k, s)| m | (u8::from(*s == Slot::Empty) << k));
-            (t.terrain, t.river, empty, fog.get(i).copied().unwrap_or(2)).hash(&mut hs);
+            let f = fog.get(i).copied().unwrap_or(2);
+            (t.terrain, t.river, empty, f).hash(&mut hs);
+            if f == 1 {
+                age_bucket(age(i)).hash(&mut hs);
+            }
         }
         let hash = hs.finish();
         if hash == self.hash && !self.blocks.is_empty() {
             return;
         }
         self.hash = hash;
-        self.rebuild(st, fog, (1.25f32).powi(step), grid);
+        self.rebuild(st, fog, (1.25f32).powi(step), grid, &age);
         self.rebuilds += 1;
     }
 
-    fn rebuild(&mut self, st: &GameState, fog: &[u8], z: f32, grid: bool) {
+    fn rebuild(&mut self, st: &GameState, fog: &[u8], z: f32, grid: bool, age: &dyn Fn(usize) -> u32) {
         // рисуем всё, что накопил macroquad, до работы с буферами напрямую
         unsafe { get_internal_gl() }.flush();
         self.clear();
@@ -296,8 +313,20 @@ impl MapCache {
                     b[Layer::Lines as usize].line(c + corner(k) * s, c + corner(k + 1) * s, px, Color::new(0.0, 0.0, 0.0, 0.16));
                 }
             }
+            // прибой: светлая кромка воды у суши
+            if t.terrain.is_water() {
+                for k in 0..6 {
+                    // сосед за ребром k (между углами k и k+1)
+                    let n = st.map.get(edge_neighbor(h, k));
+                    if n.is_some_and(|n| !n.terrain.is_water()) {
+                        let (a, bb) = (c + corner(k) * s * 0.94, c + corner(k + 1) * s * 0.94);
+                        b[Layer::Lines as usize].line(a, bb, 3.0f32.max(1.5 * px), Color::new(0.85, 0.93, 1.0, 0.45));
+                    }
+                }
+            }
             if f == 1 {
-                let d = Color::new(0.04, 0.06, 0.1, 0.42);
+                // давно не виденное — темнее: память выцветает
+                let d = Color::new(0.04, 0.06, 0.1, 0.34 + 0.025 * age_bucket(age(i)) as f32);
                 for k in 0..6 {
                     b[Layer::Dark as usize].tri(c, c + corner(k) * s * 1.005, c + corner(k + 1) * s * 1.005, d);
                 }

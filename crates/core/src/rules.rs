@@ -3,7 +3,7 @@
 //! и ядерное оружие.
 
 use crate::command::GameEvent;
-use crate::defs::{BuildingKind, Infra, UnitKind};
+use crate::defs::{BuildingKind, Infra, Material, UnitKind};
 use crate::hex::Hex;
 use crate::map::Slot;
 use crate::state::*;
@@ -109,6 +109,11 @@ impl GameState {
         self.begin_bots(None)
     }
 
+    #[cfg(test)]
+    pub(crate) fn repair_step_pub(&mut self, p: PlayerId) {
+        self.repair_step(p)
+    }
+
     pub(crate) fn new_round_pub(&mut self) -> Vec<GameEvent> {
         self.new_round()
     }
@@ -181,7 +186,35 @@ impl GameState {
             }
         }
         ev.extend(self.advance_research(p, rep.science));
+        self.repair_step(p);
         ev
+    }
+
+    /// Ремонт: каждый ход +25% прочности за деньги и сталь; рядом враг — ремонт стоит.
+    fn repair_step(&mut self, p: PlayerId) {
+        let ids: Vec<u32> = self.buildings.values().filter(|b| b.owner == p && b.repairing).map(|b| b.id).collect();
+        for id in ids {
+            let Some(b) = self.buildings.get(&id) else { continue };
+            let (kind, hex, max) = (b.kind, b.hex, b.kind.def().hp);
+            if b.hp >= max {
+                self.buildings.get_mut(&id).unwrap().repairing = false;
+                continue;
+            }
+            let enemy_near = self.units.values().any(|u| u.aboard.is_none() && self.at_war(p, u.owner) && self.map.dist(u.hex, hex) <= 1);
+            let (money, steel) = GameState::repair_step_cost(kind);
+            let pl = &self.players[p as usize];
+            if enemy_near || pl.money < money || pl.stock.get(Material::Steel) < steel {
+                continue;
+            }
+            let pl = &mut self.players[p as usize];
+            pl.money -= money;
+            pl.stock.add(Material::Steel, -steel);
+            let b = self.buildings.get_mut(&id).unwrap();
+            b.hp = (b.hp + (max / 4).max(1)).min(max);
+            if b.hp >= max {
+                b.repairing = false;
+            }
+        }
     }
 
     pub(crate) fn end_turn(&mut self, p: PlayerId) -> Vec<GameEvent> {
@@ -493,7 +526,7 @@ impl GameState {
         let id = self.alloc_id();
         // колонисты и есть первые жители города
         let name = crate::terrain::city_name(self.seed, id);
-        self.buildings.insert(id, Building { id, kind: BuildingKind::Town, owner: p, hex, slot: 0, hp: BuildingKind::Town.def().hp, pop: settlers, loyalty: 100, store: crate::defs::Stock::default(), name, rally: None, produce: None });
+        self.buildings.insert(id, Building { id, kind: BuildingKind::Town, owner: p, hex, slot: 0, hp: BuildingKind::Town.def().hp, pop: settlers, loyalty: 100, store: crate::defs::Stock::default(), name, rally: None, produce: None, repairing: false });
         self.survey_area(p, hex, TOWN_RADIUS);
         self.players[p as usize].population += settlers;
         let t = self.map.get_mut(hex).unwrap();

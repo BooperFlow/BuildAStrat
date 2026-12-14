@@ -1317,6 +1317,14 @@ impl App {
                         let ok = st.check_move_capital(v, b.hex).is_ok() && my_turn;
                         items.push((format!("Перенести столицу ({})", buildastrat_core::war::MOVE_CAPITAL_COST), ok, Action::Cmd(Command::MoveCapital { hex: b.hex })));
                     }
+                    if b.repairing {
+                        items.push(("Остановить ремонт".into(), my_turn, Action::Cmd(Command::Repair { hex: b.hex, slot: b.slot })));
+                    } else if b.hp < d.hp {
+                        let (m, stl) = GameState::repair_step_cost(b.kind);
+                        let steps = ((d.hp - b.hp) as f32 / (d.hp as f32 / 4.0).max(1.0)).ceil() as i64;
+                        let steel = if stl > 0 { format!(", {} ст.", stl * steps) } else { String::new() };
+                        items.push((format!("Ремонт: {} х., {} ${steel}", steps, m * steps), my_turn, Action::Cmd(Command::Repair { hex: b.hex, slot: b.slot })));
+                    }
                     if !b.kind.is_city() {
                         items.push((format!("Снести (+{})", d.cost / 4), my_turn, Action::Cmd(Command::Demolish { hex: b.hex, slot: b.slot })));
                     }
@@ -1354,7 +1362,12 @@ impl App {
                 }
                 if me_owner.is_some() {
                     if let Some(s) = self.econ.as_ref().and_then(|e| e.2.status.get(&id)) {
-                        let (t, c) = if s.active { ("Работает".to_string(), GOOD) } else { (format!("Простаивает: {}", s.reason.unwrap_or("?")), BAD) };
+                        let (mut t, c) = if s.active { ("Работает".to_string(), GOOD) } else { (format!("Простаивает: {}", s.reason.unwrap_or("?")), BAD) };
+                        if b.repairing {
+                            t += " · идёт ремонт (+25% за ход; стоит, пока рядом враг)";
+                        } else if b.hp * 2 < d.hp && !b.kind.is_city() && d.housing == 0 {
+                            t += " · нужен ремонт";
+                        }
                         self.gfx.text_fit(&t, tx, r.y + 92.0, 14, full_w, c, true);
                     }
                 }

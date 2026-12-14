@@ -6,7 +6,7 @@ use crate::command::{Command, GameEvent};
 use crate::state::GameState;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 pub const DEFAULT_PORT: u16 = 7777;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

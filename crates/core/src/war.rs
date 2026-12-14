@@ -572,7 +572,7 @@ impl GameState {
         pl.old_capital = None;
         pl.capital_moved = turn;
         let id = self.alloc_id();
-        self.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex: h, slot: 0, hp: BuildingKind::CityHall.def().hp / 2, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None });
+        self.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex: h, slot: 0, hp: BuildingKind::CityHall.def().hp / 2, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None, repairing: false });
         let t = self.map.get_mut(h).unwrap();
         t.slots = [Slot::Building(id); 6];
         t.infra_owner = Some(p);
@@ -1418,7 +1418,7 @@ mod tests {
         let spot = st.map.canon(enemy.neighbor(1));
         let k = st.map.get(spot).unwrap().slots.iter().position(|s| *s == Slot::Empty).unwrap();
         let id = st.alloc_id();
-        st.buildings.insert(id, Building { id, kind: BuildingKind::Housing, owner: 1, hex: spot, slot: k as u8, hp: 12, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None });
+        st.buildings.insert(id, Building { id, kind: BuildingKind::Housing, owner: 1, hex: spot, slot: k as u8, hp: 12, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None, repairing: false });
         st.map.get_mut(spot).unwrap().slots[k] = Slot::Building(id);
         // а мэрию разрушили
         let hall = st.building_at(enemy, 0).unwrap().id;
@@ -1433,6 +1433,29 @@ mod tests {
         st.update_explored_pub();
         let v = st.view_for(0);
         assert!(v.buildings.contains_key(&id) && !v.buildings.contains_key(&hall));
+    }
+
+    #[test]
+    fn damaged_building_is_repaired_over_turns_for_money_and_steel() {
+        let mut st = duel();
+        let hall = st.players[0].city_hall;
+        let id = st.building_at(hall, 0).unwrap().id;
+        let max = st.buildings[&id].kind.def().hp;
+        st.buildings.get_mut(&id).unwrap().hp = max / 4;
+        assert!(st.exec(0, &Command::Repair { hex: hall, slot: 0 }).is_ok());
+        assert!(st.buildings[&id].repairing);
+        st.players[0].money = 1000;
+        st.players[0].stock.add(crate::defs::Material::Steel, 100);
+        let money = st.players[0].money;
+        st.repair_step_pub(0);
+        assert_eq!(st.buildings[&id].hp, max / 4 + max / 4);
+        assert!(st.players[0].money < money, "ремонт стоит денег");
+        for _ in 0..4 {
+            st.repair_step_pub(0);
+        }
+        assert_eq!(st.buildings[&id].hp, max);
+        assert!(!st.buildings[&id].repairing, "отремонтировано — ремонт закончен");
+        assert!(st.check_repair(0, hall, 0).is_err(), "целое здание не ремонтируют");
     }
 
     #[test]
@@ -1470,7 +1493,7 @@ mod tests {
             t.infra |= Infra::Road.bit() | Infra::PowerLine.bit();
             t.infra_owner = Some(p);
             let id = st.alloc_id();
-            st.buildings.insert(id, Building { id, kind: BuildingKind::MissileSilo, owner: p, hex: spot, slot: 0, hp: 25, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None });
+            st.buildings.insert(id, Building { id, kind: BuildingKind::MissileSilo, owner: p, hex: spot, slot: 0, hp: 25, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None, repairing: false });
             st.map.get_mut(spot).unwrap().slots[0] = Slot::Building(id);
         }
         if st.map.dist(a, b) <= NUKE_RANGE {

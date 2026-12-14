@@ -37,11 +37,27 @@ pub fn take_turn(st: &mut GameState, p: PlayerId) -> Vec<GameEvent> {
     military(st, p, &mut ev);
     settle(st, p, &mut ev);
     economy(st, p, &mut ev);
+    repairs(st, p, &mut ev);
     logistics(st, p, &mut ev);
     air(st, p, &mut ev);
     upkeep_army(st, p, &mut ev);
     exec(st, p, Command::EndTurn, &mut ev);
     ev
+}
+
+/// Ремонт: повреждённые здания — на ремонт, если есть деньги на запас.
+fn repairs(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
+    let damaged: Vec<(Hex, u8, i64)> = st
+        .buildings
+        .values()
+        .filter(|b| b.owner == p && !b.repairing && b.hp < b.kind.def().hp)
+        .map(|b| (b.hex, b.slot, GameState::repair_step_cost(b.kind).0))
+        .collect();
+    for (hex, slot, cost) in damaged {
+        if st.players[p as usize].money > 150 + cost * 4 {
+            exec(st, p, Command::Repair { hex, slot }, ev);
+        }
+    }
 }
 
 /// Авиация: аэродром, истребители, разведка и удары в войну; ПВО против чужих самолётов.

@@ -178,7 +178,9 @@ impl GameState {
             for (k, b) in bs.iter().enumerate().filter(|(k, _)| active[*k]) {
                 let d = b.kind.def();
                 let i = idx[k];
-                *power.entry(pc[i]).or_default() += pout(d);
+                // разрушенная наполовину электростанция даёт половину
+                let po = if b.hp * 2 < d.hp && !b.kind.is_city() { pout(d) / 2 } else { pout(d) };
+                *power.entry(pc[i]).or_default() += po;
                 *water.entry(wc[i]).or_default() += d.water_out;
                 *crude.entry(oc[i]).or_default() += d.crude_out;
             }
@@ -196,7 +198,9 @@ impl GameState {
                 let i = idx[k];
                 let (p, w, c) = (power.entry(pc[i]).or_default(), water.entry(wc[i]).or_default(), crude.entry(oc[i]).or_default());
                 // нехватка энергии: при хотя бы половине — работа на половинной мощности
-                half[k] = *p < pin(d) && pin(d) > 0 && *p * 2 >= pin(d) && d.housing == 0;
+                // сильно повреждённое (меньше половины прочности) работает вполсилы, пока не отремонтируют
+                let wrecked = b.hp * 2 < d.hp && d.housing == 0 && !b.kind.is_city();
+                half[k] = (*p < pin(d) && pin(d) > 0 && *p * 2 >= pin(d) && d.housing == 0) || wrecked;
                 let need_p = if half[k] { (pin(d) + 1) / 2 } else { pin(d) };
                 let lack = if *p < need_p {
                     Some("Нет энергии")
@@ -290,7 +294,7 @@ impl GameState {
                         rep.flows.push((depot[k], dep.material(), hf(MINE_OUTPUT)));
                     }
                 }
-                rep.power_prod += pout(d);
+                rep.power_prod += if b.hp * 2 < d.hp && !b.kind.is_city() { pout(d) / 2 } else { pout(d) };
                 rep.power_used += if half[k] { (pin(d) + 1) / 2 } else { pin(d) };
                 rep.water_prod += d.water_out;
                 rep.water_used += d.water_in;
@@ -313,7 +317,8 @@ impl GameState {
                 rep.income += d.money_idle;
                 rep.buildings_income += d.money_idle;
             }
-            let r = if active[k] && half[k] { Some("Половина мощности: мало энергии") } else { reason[k] };
+            let wrecked = bs[k].hp * 2 < bs[k].kind.def().hp && bs[k].kind.def().housing == 0 && !bs[k].kind.is_city();
+            let r = if active[k] && half[k] { Some(if wrecked { "Половина мощности: здание разрушено наполовину" } else { "Половина мощности: мало энергии" }) } else { reason[k] };
             rep.status.insert(b.id, BuildingStatus { active: active[k], reason: r });
         }
         let pop = self.players[player as usize].population.max(0);

@@ -303,6 +303,9 @@ pub struct Building {
     /// Военная база: что выпускать каждый ход, если хватает ресурсов.
     #[serde(default)]
     pub produce: Option<UnitKind>,
+    /// Идёт ремонт: каждый ход +25% прочности за деньги и сталь, пока рядом нет врага.
+    #[serde(default)]
+    pub repairing: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -660,7 +663,7 @@ impl GameState {
                 neutral: false,
             });
             let id = st.alloc_id();
-            st.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex, slot: 0, hp: BuildingKind::CityHall.def().hp, pop: START_POPULATION, loyalty: 100, store: Stock::default(), name: crate::terrain::city_name(cfg.seed, id), rally: None, produce: None });
+            st.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex, slot: 0, hp: BuildingKind::CityHall.def().hp, pop: START_POPULATION, loyalty: 100, store: Stock::default(), name: crate::terrain::city_name(cfg.seed, id), rally: None, produce: None, repairing: false });
             // недра вокруг столицы известны с начала
             st.survey_area(p, hex, CITY_RADIUS);
             let t = st.map.get_mut(hex).expect("start on map");
@@ -907,6 +910,24 @@ impl GameState {
     }
 
     /// Перестройка: доплатить разницу, жители и работа остаются.
+    /// Можно ли начать ремонт: своё повреждённое здание.
+    pub fn check_repair(&self, player: PlayerId, hex: Hex, slot: usize) -> R<()> {
+        let b = self.building_at(hex, slot).ok_or("Здесь нет здания")?;
+        if b.owner != player {
+            return Err("Это не ваше здание".into());
+        }
+        if b.hp >= b.kind.def().hp {
+            return Err("Здание не повреждено".into());
+        }
+        Ok(())
+    }
+
+    /// Цена одного шага ремонта (+25% прочности): деньги и сталь.
+    pub fn repair_step_cost(kind: BuildingKind) -> (i64, i64) {
+        let d = kind.def();
+        ((d.cost / 8).max(5), (d.steel + 7) / 8)
+    }
+
     pub fn check_upgrade(&self, player: PlayerId, hex: Hex, slot: usize, to: BuildingKind) -> R<(u32, i64, i64)> {
         let b = self.building_at(hex, slot).ok_or("Здесь нет здания")?;
         if b.owner != player {
@@ -1353,6 +1374,7 @@ impl GameState {
             | Command::PlaceInfra { hex, .. }
             | Command::ClearInfra { hex }
             | Command::Demolish { hex, .. }
+            | Command::Repair { hex, .. }
             | Command::BuyUnit { hex, .. }
             | Command::MoveUnit { hex, .. }
             | Command::Attack { hex, .. }
@@ -1376,7 +1398,7 @@ impl GameState {
                 self.players[player as usize].money -= kind.def().cost;
                 self.players[player as usize].stock.add(Material::Steel, -kind.def().steel);
                 let id = self.alloc_id();
-                self.buildings.insert(id, Building { id, kind, owner: player, hex, slot, hp: kind.def().hp, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None });
+                self.buildings.insert(id, Building { id, kind, owner: player, hex, slot, hp: kind.def().hp, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None, repairing: false });
                 self.map.get_mut(hex).unwrap().slots[slot as usize] = Slot::Building(id);
                 self.recompute_territory();
                 if kind == BuildingKind::Skyscraper {
@@ -1416,6 +1438,21 @@ impl GameState {
                 self.remove_building(id);
                 self.players[player as usize].money += refund;
                 self.recompute_territory();
+                vec![]
+            }
+            Command::Repair { hex, slot } => {
+                let on = self.building_at(hex, slot as usize).is_some_and(|b| b.repairing);
+                if !on {
+                    self.check_repair(player, hex, slot as usize)?;
+                }
+                let b = self.building_at(hex, slot as usize).ok_or("Здесь нет здания")?;
+                if b.owner != player {
+                    return Err("Это не ваше здание".into());
+                }
+                let id = b.id;
+                if let Some(b) = self.buildings.get_mut(&id) {
+                    b.repairing = !on;
+                }
                 vec![]
             }
             Command::BuyUnit { kind, hex, slot } => {
@@ -2403,7 +2440,7 @@ mod tests {
         let ch = st.players[0].city_hall;
         let base_hex = ch.neighbor(1).neighbor(1);
         let id = st.alloc_id();
-        st.buildings.insert(id, Building { id, kind: BuildingKind::MilitaryBase, owner: 0, hex: base_hex, slot: 0, hp: 20, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None });
+        st.buildings.insert(id, Building { id, kind: BuildingKind::MilitaryBase, owner: 0, hex: base_hex, slot: 0, hp: 20, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None, repairing: false });
         st.map.get_mut(base_hex).unwrap().slots[0] = Slot::Building(id);
         let on = st.spawn_unit(UnitKind::Infantry, 0, base_hex, 2, true);
         let next = base_hex.neighbor(0);

@@ -15,6 +15,8 @@ pub enum Command {
     /// Снести все сети в клетке.
     ClearInfra { hex: Hex },
     Demolish { hex: Hex, slot: u8 },
+    /// Начать или прекратить ремонт повреждённого здания.
+    Repair { hex: Hex, slot: u8 },
     BuyUnit { kind: UnitKind, hex: Hex, slot: u8 },
     MoveUnit { unit: u32, hex: Hex, slot: u8 },
     /// `force` — подтверждённая атака своих (огонь по своим).
@@ -134,6 +136,7 @@ impl Command {
             Command::PlaceInfra { kind, .. } => format!("прокладка «{}»", kind.name()),
             Command::ClearInfra { .. } => "снос сетей".into(),
             Command::Demolish { .. } => "снос здания".into(),
+            Command::Repair { .. } => "ремонт здания".into(),
             Command::BuyUnit { kind, .. } => format!("покупка «{}»", kind.def().name),
             Command::MoveUnit { .. } => "передвижение юнита".into(),
             Command::Attack { .. } => "атака".into(),

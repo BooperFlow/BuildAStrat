@@ -65,7 +65,7 @@ impl App {
         // 1–3. Местность, декор, реки и сетка — из кэша (готовые сетки, только видимые блоки).
         {
             let mut cache = self.map_cache.borrow_mut();
-            cache.ensure(st, viewer, &fog, z, show_grid, show_decor);
+            cache.ensure(st, viewer, &fog, z, show_grid, show_decor, |i| viewer.and_then(|v| st.seen_ago(v, i)).unwrap_or(0));
             cache.draw(&self.view, self.wrap_w, Layer::Base);
             if detail && show_decor {
                 cache.draw(&self.view, self.wrap_w, Layer::Decor);
@@ -213,6 +213,13 @@ impl App {
                         if b.hp < max {
                             hp_bar(p + vec2(0.0, r * 1.25), r * 1.8, b.hp as f32 / max as f32);
                         }
+                        // следы войны: над сильно повреждённым зданием — дым и огонь (статично)
+                        if detail && b.hp * 2 < max {
+                            for (dx, dy, rr) in [(0.0, -1.2, 0.42), (0.35, -1.6, 0.34), (-0.1, -1.95, 0.27)] {
+                                draw_circle(p.x + dx * r, p.y + dy * r, rr * r, Color::new(0.25, 0.25, 0.27, 0.55));
+                            }
+                            draw_circle(p.x + r * 0.45, p.y - r * 0.5, r * 0.2, Color::new(1.0, 0.55, 0.1, 0.9));
+                        }
                     }
                     Slot::Unit(id) => {
                         let Some(u) = st.units.get(&id) else { continue };
@@ -225,6 +232,15 @@ impl App {
                             line(p, q, 1.5, Color::new(1.0, 1.0, 1.0, 0.35));
                             draw_circle_lines(q.x, q.y, 5.0, 1.5, GILT);
                         }
+                        let p = match self.tweens.get(&id) {
+                            Some((from, t0)) => {
+                                let k = ((self.time - t0) / 0.35).clamp(0.0, 1.0);
+                                let k = k * k * (3.0 - 2.0 * k);
+                                let a = self.world_screen(*from);
+                                a + (p - a) * k
+                            }
+                            None => p,
+                        };
                         self.draw_unit_badge(st, u, p, r, viewer);
                     }
                     Slot::Empty => {}
@@ -262,6 +278,41 @@ impl App {
                     draw_circle_lines(p.x, p.y, r * 1.45, 2.5, GILT);
                 }
                 self.draw_unit_badge(st, u, p, r, viewer);
+            }
+        }
+        // линия фронта между воюющими: кто стоит в клетке (войска, иначе постройки)
+        if viewer.is_some() && !st.wars.is_empty() {
+            let mut front = self.front.borrow_mut();
+            if front.0 != st.version || st.version == 0 {
+                let ctrl = |h: Hex| -> Option<u8> {
+                    let i = st.map.index(h)?;
+                    if fog[i] == 0 {
+                        return None;
+                    }
+                    let t = &st.map.tiles[i];
+                    let unit = t.slots.iter().find_map(|x| if let Slot::Unit(u) = x { st.units.get(u).filter(|u| fog[i] == 2 || Some(u.owner) == viewer).map(|u| u.owner) } else { None });
+                    unit.or_else(|| t.slots.iter().find_map(|x| if let Slot::Building(b) = x { st.buildings.get(b).map(|b| b.owner) } else { None }))
+                };
+                let mut edges = Vec::new();
+                for i in 0..st.map.tiles.len() {
+                    let h = st.map.hex_at(i);
+                    let Some(a) = ctrl(h) else { continue };
+                    for k in 0..6 {
+                        let n = crate::mapcache::edge_neighbor(h, k);
+                        if let Some(b) = ctrl(st.map.canon(n)) {
+                            if a < b && st.at_war(a, b) {
+                                edges.push((h, k));
+                            }
+                        }
+                    }
+                }
+                *front = (st.version, edges);
+            }
+            for (h, k) in &front.1 {
+                let c = self.hex_screen(*h);
+                let (a, b) = (c + corner(*k) * s, c + corner(*k + 1) * s);
+                line(a, b, (7.0 * z).max(3.0), Color::new(0.1, 0.02, 0.02, 0.7));
+                line(a, b, (4.0 * z).max(2.0), Color::new(0.9, 0.15, 0.1, 0.95));
             }
         }
         // радиоактивное заражение
