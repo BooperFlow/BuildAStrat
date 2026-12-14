@@ -1,0 +1,490 @@
+//! Кэш статичных слоёв карты: местность, неразведанные клетки, декор, реки,
+//! сетка и затемнение «вне наблюдения». Собирается в мировых координатах один раз
+//! и пересобирается только при изменении карты, тумана или заметной смене масштаба.
+//! Каждый кадр рисуются готовые сетки (mesh) только видимых блоков — без тысяч
+//! отдельных вызовов рисования (важно для карт 80×50 на встроенной графике и телефоне).
+
+use crate::theme::*;
+use crate::view::*;
+use buildastrat_core::{GameState, Hex, Slot, Terrain};
+use macroquad::miniquad as mq;
+use macroquad::models::{Mesh, Vertex};
+use macroquad::prelude::*;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+
+/// Пределы одной сетки: индексы 16-битные (так надёжнее на телефонах с GLES2).
+const MAX_V: usize = 65000;
+const MAX_I: usize = 1 << 20;
+/// Размер блока для отсечения невидимого (мировые единицы).
+const BLOCK: f32 = 640.0;
+
+/// Слои кэша в порядке отрисовки.
+#[derive(Clone, Copy)]
+pub enum Layer {
+    /// Местность и неразведанные клетки.
+    Base = 0,
+    /// Декор в пустых слотах (только при приближении).
+    Decor = 1,
+    /// Спицы слотов (только при приближении и с сеткой).
+    Spokes = 2,
+    /// Реки и контуры клеток.
+    Lines = 3,
+    /// Затемнение разведанных, но не наблюдаемых клеток.
+    Dark = 4,
+}
+const LAYERS: usize = 5;
+
+/// Построитель сеток с теми же фигурами, что и у macroquad.
+#[derive(Default)]
+pub struct Mb {
+    meshes: Vec<Mesh>,
+    v: Vec<Vertex>,
+    i: Vec<u16>,
+}
+
+impl Mb {
+    fn reserve(&mut self, nv: usize, ni: usize) -> u16 {
+        if self.v.len() + nv > MAX_V || self.i.len() + ni > MAX_I {
+            self.flush();
+        }
+        self.v.len() as u16
+    }
+
+    fn flush(&mut self) {
+        if self.i.is_empty() {
+            self.v.clear();
+            return;
+        }
+        self.meshes.push(Mesh { vertices: std::mem::take(&mut self.v), indices: std::mem::take(&mut self.i), texture: None });
+    }
+
+    fn vx(&mut self, p: Vec2, c: Color) {
+        self.v.push(Vertex::new(p.x, p.y, 0.0, 0.0, 0.0, c));
+    }
+
+    pub fn tri(&mut self, a: Vec2, b: Vec2, c: Vec2, col: Color) {
+        let o = self.reserve(3, 3);
+        self.vx(a, col);
+        self.vx(b, col);
+        self.vx(c, col);
+        self.i.extend([o, o + 1, o + 2]);
+    }
+
+    pub fn quad(&mut self, a: Vec2, b: Vec2, c: Vec2, d: Vec2, col: Color) {
+        let o = self.reserve(4, 6);
+        for p in [a, b, c, d] {
+            self.vx(p, col);
+        }
+        self.i.extend([o, o + 1, o + 2, o, o + 2, o + 3]);
+    }
+
+    pub fn line(&mut self, a: Vec2, b: Vec2, w: f32, col: Color) {
+        let d = b - a;
+        let l = d.length();
+        if l < 1e-4 {
+            return;
+        }
+        let n = vec2(-d.y, d.x) / l * w * 0.5;
+        self.quad(a + n, b + n, b - n, a - n, col);
+    }
+
+    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, col: Color) {
+        self.quad(vec2(x, y), vec2(x + w, y), vec2(x + w, y + h), vec2(x, y + h), col);
+    }
+
+    fn fan(&mut self, c: Vec2, rx: f32, ry: f32, n: usize, rot: f32, col: Color) {
+        let o = self.reserve(n + 1, n * 3);
+        self.vx(c, col);
+        for k in 0..n {
+            let a = rot + k as f32 / n as f32 * std::f32::consts::TAU;
+            self.vx(c + vec2(a.cos() * rx, a.sin() * ry), col);
+        }
+        for k in 0..n {
+            self.i.extend([o, o + 1 + k as u16, o + 1 + ((k + 1) % n) as u16]);
+        }
+    }
+
+    pub fn circle(&mut self, x: f32, y: f32, r: f32, col: Color) {
+        self.fan(vec2(x, y), r, r, 14, 0.0, col);
+    }
+
+    pub fn ellipse(&mut self, x: f32, y: f32, w: f32, h: f32, col: Color) {
+        self.fan(vec2(x, y), w, h, 16, 0.0, col);
+    }
+
+    pub fn finish(mut self) -> Vec<Mesh> {
+        self.flush();
+        self.meshes
+    }
+}
+
+/// Сетка в памяти видеокарты: загружается один раз, рисуется одним вызовом.
+struct GpuMesh {
+    vb: mq::BufferId,
+    ib: mq::BufferId,
+    n: i32,
+}
+
+#[repr(C)]
+struct GVert {
+    pos: [f32; 2],
+    color: [u8; 4],
+}
+
+struct Block {
+    rect: Rect,
+    layers: [Vec<GpuMesh>; LAYERS],
+}
+
+/// Что сейчас в кэше.
+#[derive(Default)]
+pub struct MapCache {
+    probe: Option<(u64, u8, i32, u8)>,
+    hash: u64,
+    blocks: Vec<Block>,
+    pipeline: Option<mq::Pipeline>,
+    /// Сколько раз кэш собирался (для отладки производительности).
+    pub rebuilds: u32,
+}
+
+const VERTEX: &str = r#"#version 100
+attribute vec2 pos;
+attribute vec4 color0;
+uniform mat4 mvp;
+varying lowp vec4 col;
+void main() {
+    gl_Position = mvp * vec4(pos, 0.0, 1.0);
+    col = color0 / 255.0;
+}
+"#;
+
+const FRAGMENT: &str = r#"#version 100
+varying lowp vec4 col;
+void main() {
+    gl_FragColor = col;
+}
+"#;
+
+fn ctx() -> &'static mut dyn mq::RenderingBackend {
+    // SAFETY: доступ к контексту miniquad из главного потока, как в примерах macroquad.
+    unsafe { get_internal_gl() }.quad_context
+}
+
+fn make_pipeline() -> mq::Pipeline {
+    let ctx = ctx();
+    let meta = mq::ShaderMeta { images: vec![], uniforms: mq::UniformBlockLayout { uniforms: vec![mq::UniformDesc::new("mvp", mq::UniformType::Mat4)] } };
+    let shader = ctx.new_shader(mq::ShaderSource::Glsl { vertex: VERTEX, fragment: FRAGMENT }, meta).expect("шейдер карты");
+    ctx.new_pipeline(
+        &[mq::BufferLayout::default()],
+        &[mq::VertexAttribute::new("pos", mq::VertexFormat::Float2), mq::VertexAttribute::new("color0", mq::VertexFormat::Byte4)],
+        shader,
+        mq::PipelineParams {
+            color_blend: Some(mq::BlendState::new(mq::Equation::Add, mq::BlendFactor::Value(mq::BlendValue::SourceAlpha), mq::BlendFactor::OneMinusValue(mq::BlendValue::SourceAlpha))),
+            alpha_blend: Some(mq::BlendState::new(mq::Equation::Add, mq::BlendFactor::Zero, mq::BlendFactor::One)),
+            ..Default::default()
+        },
+    )
+}
+
+fn upload(m: Mesh) -> GpuMesh {
+    let ctx = ctx();
+    let verts: Vec<GVert> = m.vertices.iter().map(|v| GVert { pos: [v.position.x, v.position.y], color: v.color }).collect();
+    let vb = ctx.new_buffer(mq::BufferType::VertexBuffer, mq::BufferUsage::Immutable, mq::BufferSource::slice(&verts));
+    let ib = ctx.new_buffer(mq::BufferType::IndexBuffer, mq::BufferUsage::Immutable, mq::BufferSource::slice(&m.indices));
+    GpuMesh { vb, ib, n: m.indices.len() as i32 }
+}
+
+impl Drop for MapCache {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// Ступень масштаба: толщина линий в мировых единицах зависит от масштаба.
+fn zoom_step(z: f32) -> i32 {
+    (z.ln() / 1.25f32.ln()).round() as i32
+}
+
+impl MapCache {
+    fn clear(&mut self) {
+        let ctx = ctx();
+        for b in self.blocks.drain(..) {
+            for l in b.layers {
+                for m in l {
+                    ctx.delete_buffer(m.vb);
+                    ctx.delete_buffer(m.ib);
+                }
+            }
+        }
+    }
+
+    /// Пересобрать, если изменилась карта, туман, настройки или ступень масштаба.
+    pub fn ensure(&mut self, st: &GameState, viewer: Option<u8>, fog: &[u8], zoom: f32, grid: bool, decor: bool) {
+        let step = zoom_step(zoom);
+        let flags = u8::from(grid) | (u8::from(decor) << 1);
+        let probe = (st.version, viewer.unwrap_or(255), step, flags);
+        if self.probe == Some(probe) && !self.blocks.is_empty() {
+            return;
+        }
+        self.probe = Some(probe);
+        let mut hs = std::collections::hash_map::DefaultHasher::new();
+        (st.map.tiles.len(), step, flags).hash(&mut hs);
+        for (i, t) in st.map.tiles.iter().enumerate() {
+            let empty: u8 = t.slots.iter().enumerate().fold(0, |m, (k, s)| m | (u8::from(*s == Slot::Empty) << k));
+            (t.terrain, t.river, empty, fog.get(i).copied().unwrap_or(2)).hash(&mut hs);
+        }
+        let hash = hs.finish();
+        if hash == self.hash && !self.blocks.is_empty() {
+            return;
+        }
+        self.hash = hash;
+        self.rebuild(st, fog, (1.25f32).powi(step), grid);
+        self.rebuilds += 1;
+    }
+
+    fn rebuild(&mut self, st: &GameState, fog: &[u8], z: f32, grid: bool) {
+        // рисуем всё, что накопил macroquad, до работы с буферами напрямую
+        unsafe { get_internal_gl() }.flush();
+        self.clear();
+        let s = HEX;
+        let px = 1.0 / z;
+        let mut builders: HashMap<(i32, i32), [Mb; LAYERS]> = HashMap::new();
+        for i in 0..st.map.tiles.len() {
+            let h = st.map.hex_at(i);
+            let c = hex_center(h);
+            let key = ((c.x / BLOCK).floor() as i32, (c.y / BLOCK).floor() as i32);
+            let b = builders.entry(key).or_default();
+            let t = &st.map.tiles[i];
+            let f = fog.get(i).copied().unwrap_or(2);
+            if f == 0 {
+                fog_hex(&mut b[Layer::Base as usize], c, s, h);
+                continue;
+            }
+            let base = terrain_color(t.terrain);
+            for k in 0..6 {
+                b[Layer::Base as usize].tri(c, c + corner(k) * s, c + corner(k + 1) * s, shade(base, [1.0, 0.95, 0.91, 0.94, 0.97, 1.03][k]));
+            }
+            for k in 0..6 {
+                if t.slots[k] == Slot::Empty {
+                    decor(&mut b[Layer::Decor as usize], t.terrain, c + slot_centroid(k) * s, s * 0.2, k, px);
+                }
+            }
+            if t.river {
+                let lines = &mut b[Layer::Lines as usize];
+                let mut any = false;
+                for k in 0..6 {
+                    let n = h.neighbor(k);
+                    if st.map.get(n).is_some_and(|t| t.river || t.terrain.is_water()) {
+                        any = true;
+                        let e = c + (hex_center(n) - c) * 0.5;
+                        let mid = (c + e) * 0.5 + vec2(-(e - c).y, (e - c).x) * 0.12;
+                        let (w1, w2) = (6.0f32.max(2.0 * px), 3.0f32.max(px));
+                        lines.line(c, mid, w1, Color::from_rgba(40, 100, 170, 255));
+                        lines.line(mid, e, w1, Color::from_rgba(40, 100, 170, 255));
+                        lines.line(c, mid, w2, Color::from_rgba(90, 150, 215, 255));
+                        lines.line(mid, e, w2, Color::from_rgba(90, 150, 215, 255));
+                    }
+                }
+                if !any {
+                    lines.circle(c.x, c.y, 5.0, Color::from_rgba(60, 120, 190, 255));
+                }
+            }
+            if grid && t.terrain != Terrain::Water {
+                for k in 0..6 {
+                    b[Layer::Spokes as usize].line(c, c + corner(k) * s, px, Color::new(0.0, 0.0, 0.0, 0.09));
+                    b[Layer::Lines as usize].line(c + corner(k) * s, c + corner(k + 1) * s, px, Color::new(0.0, 0.0, 0.0, 0.16));
+                }
+            }
+            if f == 1 {
+                let d = Color::new(0.04, 0.06, 0.1, 0.42);
+                for k in 0..6 {
+                    b[Layer::Dark as usize].tri(c, c + corner(k) * s * 1.005, c + corner(k + 1) * s * 1.005, d);
+                }
+            }
+        }
+        let pad = HEX * 1.5;
+        self.blocks = builders
+            .into_iter()
+            .map(|((bx, by), mbs)| Block {
+                rect: Rect::new(bx as f32 * BLOCK - pad, by as f32 * BLOCK - pad, BLOCK + pad * 2.0, BLOCK + pad * 2.0),
+                layers: mbs.map(|m| m.finish().into_iter().map(upload).collect()),
+            })
+            .collect();
+    }
+
+    /// Нарисовать слой видимых блоков (на глобусе — и его копии слева и справа).
+    pub fn draw(&mut self, view: &View, wrap_w: f32, layer: Layer) {
+        let (sw, sh) = (screen_width(), screen_height());
+        let z = view.zoom;
+        let copies: &[f32] = if wrap_w > 0.0 { &[-1.0, 0.0, 1.0] } else { &[0.0] };
+        let shift = if wrap_w > 0.0 { (view.pos.x / wrap_w).round() * wrap_w } else { 0.0 };
+        let mut gl = unsafe { get_internal_gl() };
+        gl.flush();
+        let pipeline = *self.pipeline.get_or_insert_with(make_pipeline);
+        let ctx = gl.quad_context;
+        ctx.begin_default_pass(mq::PassAction::Nothing);
+        ctx.apply_pipeline(&pipeline);
+        for k in copies {
+            let off = k * wrap_w + shift;
+            let vis = Rect::new(view.pos.x - off - sw / 2.0 / z, view.pos.y - sh / 2.0 / z, sw / z, sh / z);
+            let mvp = Mat4::orthographic_rh_gl(vis.x, vis.x + vis.w, vis.y + vis.h, vis.y, -1.0, 1.0);
+            ctx.apply_uniforms(mq::UniformsSource::table(&mvp));
+            for b in self.blocks.iter().filter(|b| b.rect.overlaps(&vis)) {
+                for m in &b.layers[layer as usize] {
+                    ctx.apply_bindings(&mq::Bindings { vertex_buffers: vec![m.vb], index_buffer: m.ib, images: vec![] });
+                    ctx.draw(0, m.n, 1);
+                }
+            }
+        }
+        ctx.end_render_pass();
+    }
+}
+
+/// Неразведанная клетка: тёмный «облачный» покров.
+fn fog_hex(b: &mut Mb, c: Vec2, s: f32, h: Hex) {
+    let base = Color::new(0.085, 0.10, 0.13, 1.0);
+    for k in 0..6 {
+        let f = [1.0, 0.96, 0.93, 0.97, 1.02, 1.05][(k + (h.q.rem_euclid(3)) as usize) % 6];
+        b.tri(c, c + corner(k) * s * 1.02, c + corner(k + 1) * s * 1.02, shade(base, f));
+    }
+    let seed = (h.q * 73 + h.r * 151).rem_euclid(97) as f32 / 97.0;
+    let cloud = Color::new(0.16, 0.18, 0.22, 0.35);
+    b.circle(c.x + (seed - 0.5) * s * 0.6, c.y - s * 0.15, s * (0.32 + seed * 0.1), cloud);
+    b.circle(c.x - (seed - 0.3) * s * 0.5, c.y + s * 0.2, s * 0.26, cloud);
+}
+
+/// Мелкий декор местности в свободном слоте; `px` — один пиксель экрана в мировых единицах.
+fn decor(b: &mut Mb, t: Terrain, p: Vec2, s: f32, k: usize, px: f32) {
+    match t {
+        Terrain::Forest => {
+            for (dx, dy, f) in [(-0.45, 0.1, 0.9), (0.4, 0.2, 0.8), (0.0, -0.3, 1.0)] {
+                let q = p + vec2(dx, dy) * s;
+                b.rect(q.x - s * 0.06, q.y + s * 0.2 * f, s * 0.12, s * 0.22, Color::from_rgba(90, 60, 35, 255));
+                b.tri(q + vec2(-0.35, 0.3) * s * f, q + vec2(0.35, 0.3) * s * f, q + vec2(0.0, -0.55) * s * f, Color::from_rgba(32, 78, 38, 255));
+            }
+        }
+        Terrain::Hills => {
+            b.tri(p + vec2(-0.8, 0.35) * s, p + vec2(0.8, 0.35) * s, p + vec2(0.0, -0.4) * s, Color::from_rgba(126, 116, 70, 255));
+            b.tri(p + vec2(-0.3, -0.15) * s, p + vec2(0.3, -0.15) * s, p + vec2(0.0, -0.4) * s, Color::from_rgba(170, 160, 110, 255));
+        }
+        Terrain::Mountains => {
+            b.tri(p + vec2(-0.9, 0.5) * s, p + vec2(0.9, 0.5) * s, p + vec2(0.0, -0.9) * s, Color::from_rgba(92, 88, 86, 255));
+            b.tri(p + vec2(0.0, 0.5) * s, p + vec2(0.9, 0.5) * s, p + vec2(0.0, -0.9) * s, Color::from_rgba(78, 74, 72, 255));
+            b.tri(p + vec2(-0.3, -0.43) * s, p + vec2(0.3, -0.43) * s, p + vec2(0.0, -0.9) * s, Color::from_rgba(240, 240, 245, 255));
+        }
+        Terrain::Water | Terrain::Ocean => {
+            if k % 2 == 0 {
+                let c = Color::from_rgba(120, 170, 220, 140);
+                b.line(p + vec2(-0.5, 0.0) * s, p + vec2(0.0, -0.15) * s, 1.5 * px, c);
+                b.line(p + vec2(0.0, -0.15) * s, p + vec2(0.5, 0.0) * s, 1.5 * px, c);
+            }
+        }
+        Terrain::Desert => {
+            if k % 2 == 1 {
+                b.line(p + vec2(-0.6, 0.1) * s, p + vec2(0.6, -0.1) * s, 1.5 * px, Color::from_rgba(190, 165, 100, 200));
+            }
+        }
+        Terrain::Plains => {
+            if k % 3 == 0 {
+                let c = Color::from_rgba(90, 130, 55, 220);
+                b.line(p, p + vec2(-0.2, -0.4) * s, 1.2 * px, c);
+                b.line(p, p + vec2(0.1, -0.45) * s, 1.2 * px, c);
+                b.line(p, p + vec2(0.3, -0.3) * s, 1.2 * px, c);
+            }
+        }
+        Terrain::Steppe => {
+            if k % 2 == 0 {
+                let c = Color::from_rgba(150, 140, 70, 220);
+                b.line(p + vec2(-0.4, 0.0) * s, p + vec2(-0.2, -0.35) * s, 1.2 * px, c);
+                b.line(p + vec2(0.1, 0.0) * s, p + vec2(0.25, -0.3) * s, 1.2 * px, c);
+            }
+        }
+        Terrain::Swamp => {
+            b.ellipse(p.x, p.y, s * 0.45, s * 0.18, Color::from_rgba(60, 90, 80, 200));
+            b.line(p + vec2(0.2, -0.05) * s, p + vec2(0.25, -0.5) * s, 1.2 * px, Color::from_rgba(70, 100, 50, 255));
+            b.line(p + vec2(-0.2, -0.05) * s, p + vec2(-0.3, -0.45) * s, 1.2 * px, Color::from_rgba(70, 100, 50, 255));
+        }
+        Terrain::Jungle => {
+            for (dx, dy) in [(-0.4, 0.1), (0.35, 0.15), (0.0, -0.25)] {
+                let q = p + vec2(dx, dy) * s;
+                b.circle(q.x, q.y, s * 0.28, Color::from_rgba(24, 78, 34, 255));
+                b.circle(q.x - s * 0.08, q.y - s * 0.08, s * 0.15, Color::from_rgba(44, 110, 50, 255));
+            }
+        }
+        Terrain::Tundra => {
+            if k % 2 == 1 {
+                b.line(p + vec2(-0.5, 0.05) * s, p + vec2(0.5, -0.05) * s, 1.5 * px, Color::from_rgba(200, 205, 200, 220));
+            }
+        }
+        Terrain::Ice => {
+            if k % 2 == 0 {
+                b.line(p + vec2(-0.4, -0.2) * s, p + vec2(0.3, 0.25) * s, 1.2 * px, Color::from_rgba(180, 200, 215, 255));
+            }
+        }
+    }
+}
+
+/// Миникарта: одна сетка шестиугольников в мировых координатах, собирается при изменении мира.
+#[derive(Default)]
+pub struct MiniCache {
+    key: Option<(u64, u8)>,
+    meshes: Vec<GpuMesh>,
+    pipeline: Option<mq::Pipeline>,
+}
+
+impl Drop for MiniCache {
+    fn drop(&mut self) {
+        let ctx = ctx();
+        for m in self.meshes.drain(..) {
+            ctx.delete_buffer(m.vb);
+            ctx.delete_buffer(m.ib);
+        }
+    }
+}
+
+impl MiniCache {
+    /// Пересобрать, если сменилась версия мира или зритель; `color(i)` — цвет клетки.
+    pub fn ensure(&mut self, st: &GameState, viewer: Option<u8>, color: impl Fn(usize) -> Color) {
+        let key = (st.version, viewer.unwrap_or(255));
+        if self.key == Some(key) {
+            return;
+        }
+        self.key = Some(key);
+        unsafe { get_internal_gl() }.flush();
+        let ctx = ctx();
+        for m in self.meshes.drain(..) {
+            ctx.delete_buffer(m.vb);
+            ctx.delete_buffer(m.ib);
+        }
+        let mut b = Mb::default();
+        for i in 0..st.map.tiles.len() {
+            let c = hex_center(st.map.hex_at(i));
+            b.fan(c, HEX * 1.08, HEX * 1.08, 6, std::f32::consts::PI / 6.0, color(i));
+        }
+        self.meshes = b.finish().into_iter().map(upload).collect();
+    }
+
+    /// Нарисовать: мировая точка `p` попадает в точку интерфейса `off + (p - world_min) * scale`.
+    pub fn draw(&mut self, world_min: Vec2, scale: f32, off: Vec2) {
+        let mut gl = unsafe { get_internal_gl() };
+        gl.flush();
+        let pipeline = *self.pipeline.get_or_insert_with(make_pipeline);
+        let (sw, sh) = (screen_width(), screen_height());
+        // интерфейс → пиксели экрана: u * k + начало интерфейса
+        let k = crate::gfx::ui_scale();
+        let o = crate::gfx::ui_origin();
+        let s = scale * k;
+        let t = (off - world_min * scale) * k + o;
+        let mvp = Mat4::orthographic_rh_gl(0.0, sw, sh, 0.0, -1.0, 1.0) * Mat4::from_scale_rotation_translation(vec3(s, s, 1.0), Quat::IDENTITY, vec3(t.x, t.y, 0.0));
+        let ctx = gl.quad_context;
+        ctx.begin_default_pass(mq::PassAction::Nothing);
+        ctx.apply_pipeline(&pipeline);
+        ctx.apply_uniforms(mq::UniformsSource::table(&mvp));
+        for m in &self.meshes {
+            ctx.apply_bindings(&mq::Bindings { vertex_buffers: vec![m.vb], index_buffer: m.ib, images: vec![] });
+            ctx.draw(0, m.n, 1);
+        }
+        ctx.end_render_pass();
+    }
+}

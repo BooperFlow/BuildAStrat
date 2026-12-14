@@ -15,6 +15,7 @@ mod game;
 mod gfx;
 mod icons;
 mod info;
+mod mapcache;
 mod menu;
 mod netinfo;
 mod panels;
@@ -182,7 +183,12 @@ impl Shell {
         self.update_banner(&upd);
         end_ui();
         if let Some(a) = &mut self.audio {
-            a.update(self.settings.master_volume, self.settings.music_volume, self.settings.sfx_volume);
+            let s = &self.settings;
+            let muted = s.mute_unfocused && !a.focused();
+            if matches!(self.screen, Screen::Menu) {
+                audio::set_mood(audio::Mood::Peace);
+            }
+            a.update(audio::Volumes { master: s.master_volume, music: s.music_volume, sfx: s.sfx_volume, alerts: s.alert_volume, muted }, get_frame_time());
         }
     }
 
@@ -293,13 +299,13 @@ fn window_conf() -> Conf {
         // Windows: без этого при масштабе 125–150% система растягивает картинку и текст «мылится»
         high_dpi: true,
         fullscreen: s.fullscreen && !has_flag("--windowed") && size.is_none(),
-        sample_count: s.msaa.max(1) as i32,
+        sample_count: std::env::var("BUILDASTRAT_MSAA").ok().and_then(|v| v.parse().ok()).unwrap_or(s.msaa.max(1) as i32),
         icon: Some(Icon {
             small: *include_bytes!("../../../assets/icon/icon_16.rgba"),
             medium: *include_bytes!("../../../assets/icon/icon_32.rgba"),
             big: *include_bytes!("../../../assets/icon/icon_64.rgba"),
         }),
-        platform: Platform { linux_wm_class: "buildastrat", swap_interval: Some(if s.vsync { 1 } else { 0 }), ..Default::default() },
+        platform: Platform { linux_wm_class: "buildastrat", swap_interval: Some(if s.vsync && std::env::var_os("BUILDASTRAT_BENCH").is_none() { 1 } else { 0 }), ..Default::default() },
         ..Default::default()
     }
 }
@@ -319,6 +325,9 @@ async fn main() {
     let mut frames = 0u32;
     loop {
         shell.frame();
+        if let Some(a) = &mut shell.audio {
+            a.poll_loading().await;
+        }
         frames += 1;
         if let Some(path) = &shot {
             if frames == 2 {
@@ -326,6 +335,15 @@ async fn main() {
             }
             if frames == 40 {
                 get_screen_data().export_png(path);
+                if std::env::var_os("BUILDASTRAT_BENCH").is_some() {
+                    // замер: средняя длительность кадра за 200 кадров
+                    let t0 = get_time();
+                    for _ in 0..200 {
+                        shell.frame();
+                        next_frame().await;
+                    }
+                    eprintln!("кадр: {:.2} мс", (get_time() - t0) * 1000.0 / 200.0);
+                }
                 return;
             }
         }
@@ -337,7 +355,13 @@ fn debug_screen(shell: &mut Shell) {
     match std::env::var("BUILDASTRAT_SCREEN").as_deref() {
         Ok("settings") => shell.settings_ui = Some(SettingsUi::new(&shell.settings)),
         Ok("game") | Ok("pause") => {
-            let cfg = buildastrat_core::GameConfig::default();
+            let mut cfg = buildastrat_core::GameConfig::default();
+            // BUILDASTRAT_MAP=80x50 — большая карта (замер производительности)
+            if let Some((w, h)) = std::env::var("BUILDASTRAT_MAP").ok().and_then(|v| v.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))) {
+                cfg.width = w;
+                cfg.height = h;
+                cfg.fog = false;
+            }
             let mut app = App::new(Backend::local(&cfg), shell.gfx.clone(), shell.settings.clone(), None);
             app.paused = std::env::var("BUILDASTRAT_SCREEN").as_deref() == Ok("pause");
             app.shop_open = std::env::var_os("BUILDASTRAT_SHOP").is_some();
@@ -351,6 +375,9 @@ fn debug_screen(shell: &mut Shell) {
             if let Some(t) = std::env::var("BUILDASTRAT_TAB").ok().and_then(|v| v.parse().ok()) {
                 app.shop_tab = t;
                 app.handbook_tab = t;
+            }
+            if let Some(z) = std::env::var("BUILDASTRAT_ZOOM").ok().and_then(|v| v.parse().ok()) {
+                app.view.zoom = z;
             }
             if std::env::var_os("BUILDASTRAT_SELECT").is_some() {
                 let sel = app.backend.state().map(|st| {

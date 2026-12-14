@@ -1,6 +1,6 @@
 //! Игровой экран: камера, ввод, выбор, приказы, пауза.
 
-use crate::audio::{play, Sfx};
+use crate::audio::{play, play_gain, Sfx};
 use crate::backend::{Backend, Feedback};
 use crate::gfx::*;
 use crate::settings::{Bind, Settings};
@@ -212,6 +212,9 @@ pub struct App {
     pub wrap_w: f32,
     /// Реальное время: другие выделенные юниты (кроме основного в `selection`).
     pub group: Vec<u32>,
+    /// Кэш статичных слоёв карты (см. mapcache).
+    pub map_cache: std::cell::RefCell<crate::mapcache::MapCache>,
+    pub mini_cache: std::cell::RefCell<crate::mapcache::MiniCache>,
 }
 
 impl App {
@@ -273,6 +276,8 @@ impl App {
             world_max: Vec2::ONE,
             wrap_w: 0.0,
             group: Vec::new(),
+            map_cache: Default::default(),
+            mini_cache: Default::default(),
         };
         if app.server.is_some() {
             app.note("Вы — хост. Не закрывайте игру, пока идёт партия.", TEXT_DIM);
@@ -324,6 +329,7 @@ impl App {
             self.backend.recolor(&[[0, 114, 178], [230, 159, 0], [0, 158, 115], [240, 228, 66], [86, 180, 233], [213, 94, 0], [204, 121, 167], [150, 150, 150]]);
         }
         self.on_state_changes();
+        self.update_mood();
         self.refresh_caches();
         if self.confirm_end.is_some_and(|t| self.time - t > 4.0) {
             self.confirm_end = None;
@@ -339,10 +345,15 @@ impl App {
         let mut fr = Frame::default();
         {
             let st = self.backend.state().unwrap();
+            let t0 = get_time();
             self.draw_map(st);
+            let t1 = get_time();
             begin_ui();
             self.draw_ui(st, &mut fr, blocked);
             end_ui();
+            if std::env::var_os("BUILDASTRAT_PROFILE").is_some() {
+                eprintln!("карта {:.2} мс, интерфейс {:.2} мс", (t1 - t0) * 1000.0, (get_time() - t1) * 1000.0);
+            }
             unfit_ui();
         }
         self.ui_rects = std::mem::take(&mut fr.rects);
@@ -386,7 +397,7 @@ impl App {
         for e in &ev {
             if let GameEvent::NukeLaunched { target, .. } = e {
                 self.blasts.push((hex_center(*target), self.time));
-                play(Sfx::Explosion);
+                play_gain(Sfx::Explosion, self.sound_gain(*target).max(0.3));
             }
             if let GameEvent::Attack { hex, from, damage, retaliation, friendly, .. } = e {
                 let seen = |h: &Hex| !st.fog || viewer.is_some_and(|v| st.map.index(*h).is_some_and(|i| st.visible_set(v)[i]));
@@ -398,32 +409,55 @@ impl App {
                     self.floaters.push(Floater { pos: hex_center(*from) + vec2(0.0, 10.0), text: format!("−{retaliation}"), color: col, born: self.time });
                 }
             }
+            // звуки боя — только то, что игрок видит (или что касается его самого),
+            // громкость по расстоянию до центра экрана: бои в тумане не слышны
+            let vis_now = viewer.map(|v| st.visible_set(v));
+            let seen = |h: &Hex| !st.fog || vis_now.as_ref().is_some_and(|vs| st.map.index(*h).is_some_and(|i| vs[i]));
+            let gain = |h: &Hex| self.sound_gain(*h);
+            let mine = |p: &u8| Some(*p) == viewer;
+            let year = st.year();
+            match e {
+                GameEvent::Attack { attacker, unit, hex, from, .. } if seen(hex) || seen(from) || mine(attacker) => {
+                    let at = if seen(from) { from } else { hex };
+                    play_gain(attack_sound(*unit, year), gain(at).max(if mine(attacker) { 0.35 } else { 0.0 }));
+                    if unit.def().air {
+                        play_gain(if year >= 1950 { Sfx::Jet } else { Sfx::Plane }, gain(hex) * 0.7);
+                    }
+                }
+                GameEvent::UnitDestroyed { owner, hex, .. } | GameEvent::BuildingDestroyed { owner, hex, .. } | GameEvent::MineHit { owner, hex, .. } | GameEvent::PlaneShotDown { owner, hex, .. }
+                    if seen(hex) || mine(owner) =>
+                {
+                    play_gain(Sfx::Explosion, gain(hex).max(if mine(owner) { 0.35 } else { 0.0 }));
+                }
+                GameEvent::CoastalFire { hex, .. } if seen(hex) => play_gain(Sfx::NavalGun, gain(hex)),
+                GameEvent::InfraDestroyed { owner, hex, .. } if seen(hex) || mine(owner) => play_gain(Sfx::Shot, gain(hex)),
+                GameEvent::ReconFlight { player, hex } if mine(player) || seen(hex) => play_gain(if year >= 1950 { Sfx::Jet } else { Sfx::Plane }, gain(hex) * 0.6),
+                _ => {}
+            }
             let sfx = match e {
                 GameEvent::Built { player, .. } | GameEvent::UnitBought { player, .. } if Some(*player) == viewer => Some(Sfx::Build),
-                GameEvent::Attack { .. } => Some(Sfx::Shot),
-                GameEvent::UnitDestroyed { .. } | GameEvent::BuildingDestroyed { .. } | GameEvent::PlayerDefeated { .. } => Some(Sfx::Explosion),
+                GameEvent::PlayerDefeated { .. } => Some(Sfx::Radio),
                 GameEvent::Victory { .. } => Some(Sfx::Victory),
                 GameEvent::PlayerLeft { .. } | GameEvent::PlayerReturned { .. } => Some(Sfx::Notify),
                 GameEvent::TechLearned { player, .. } | GameEvent::CityFounded { player, .. } if Some(*player) == viewer => Some(Sfx::Victory),
                 GameEvent::AllianceProposed { to, .. } if Some(*to) == viewer => Some(Sfx::Notify),
                 GameEvent::AllianceFormed { .. } | GameEvent::AllianceBroken { .. } => Some(Sfx::Notify),
-                GameEvent::InfraDestroyed { .. } => Some(Sfx::Shot),
                 GameEvent::OrderCancelled { player, .. } if Some(*player) == viewer => Some(Sfx::Error),
-                GameEvent::Famine { player, .. } if Some(*player) == viewer => Some(Sfx::Error),
+                GameEvent::Famine { player, .. } if Some(*player) == viewer => Some(Sfx::Alarm),
                 GameEvent::TradeOffered { to, .. } if Some(*to) == viewer => Some(Sfx::Notify),
                 GameEvent::TradeDone { .. } => Some(Sfx::Build),
-                GameEvent::WarDeclared { .. } | GameEvent::AllyJoinsWar { .. } | GameEvent::TreatyBroken { .. } | GameEvent::Capitulated { .. } => Some(Sfx::Explosion),
-                GameEvent::NukeIntercepted { .. } | GameEvent::NukeRetaliation { .. } => Some(Sfx::Explosion),
-                GameEvent::PeaceSigned { .. } | GameEvent::PactSigned { .. } | GameEvent::CapitalRestored { .. } => Some(Sfx::Victory),
+                // большие новости — позывными радио
+                GameEvent::WarDeclared { .. } | GameEvent::AllyJoinsWar { .. } | GameEvent::TreatyBroken { .. } | GameEvent::Capitulated { .. } | GameEvent::PeaceSigned { .. } => Some(Sfx::Radio),
+                GameEvent::NukeLaunched { .. } | GameEvent::NukeRetaliation { .. } | GameEvent::NuclearWinterWarning { .. } => Some(Sfx::Siren),
+                GameEvent::NukeIntercepted { .. } => Some(Sfx::Flak),
+                GameEvent::PactSigned { .. } | GameEvent::CapitalRestored { .. } => Some(Sfx::Victory),
                 GameEvent::PeaceProposed { to, .. } | GameEvent::PactProposed { to, .. } if Some(*to) == viewer => Some(Sfx::Notify),
-                GameEvent::CapitalMoved { player, .. } | GameEvent::GovernmentInExile { player } if Some(*player) == viewer => Some(Sfx::Error),
-                GameEvent::NuclearWinterWarning { .. } => Some(Sfx::Error),
+                GameEvent::CapitalMoved { player, .. } | GameEvent::GovernmentInExile { player } if Some(*player) == viewer => Some(Sfx::Alarm),
                 GameEvent::GameOver { .. } => Some(Sfx::Victory),
                 GameEvent::AidArrived { to, .. } if Some(*to) == viewer => Some(Sfx::Build),
                 GameEvent::HotLine { to, .. } if Some(*to) == viewer => Some(Sfx::Notify),
-                GameEvent::PlaneShotDown { .. } | GameEvent::MineHit { .. } | GameEvent::CoastalFire { .. } => Some(Sfx::Explosion),
                 GameEvent::ProjectDone { player, .. } if Some(*player) == viewer => Some(Sfx::Victory),
-                GameEvent::UltimatumIssued { to, .. } if Some(*to) == viewer => Some(Sfx::Error),
+                GameEvent::UltimatumIssued { to, .. } if Some(*to) == viewer => Some(Sfx::Alarm),
                 _ => None,
             };
             if let Some(x) = sfx {
@@ -1245,5 +1279,52 @@ impl App {
         self.selection = Selection::Unit(ids.remove(0));
         self.group = ids;
         self.tool = None;
+    }
+}
+
+/// Звук выстрела по роду войск и эпохе.
+fn attack_sound(k: buildastrat_core::UnitKind, year: u32) -> Sfx {
+    use buildastrat_core::UnitKind as U;
+    let d = k.def();
+    match k {
+        U::AaGun => Sfx::Flak,
+        U::Artillery | U::RocketArtillery | U::TacticalMissile => Sfx::Artillery,
+        U::Tank | U::AntiTank => Sfx::TankGun,
+        _ if d.naval => Sfx::NavalGun,
+        _ if d.air => Sfx::Explosion,
+        U::Apc => Sfx::MachineGun,
+        // после «Автоматического оружия» пехота стреляет очередями
+        _ if year >= 1942 => Sfx::MachineGun,
+        _ => Sfx::Rifle,
+    }
+}
+
+impl App {
+    /// Музыка по обстановке: война, напряжённость (плохие отношения, ультиматум), мир.
+    fn update_mood(&self) {
+        use crate::audio::{set_mood, Mood};
+        let (Some(st), Some(v)) = (self.backend.state(), self.backend.viewer()) else { return set_mood(Mood::Peace) };
+        let mut mood = Mood::Peace;
+        for p in st.players.iter().filter(|p| p.id != v && !p.defeated) {
+            if st.at_war(v, p.id) {
+                mood = Mood::War;
+                break;
+            }
+            if st.relation(v, p.id) <= -40 || st.ultimatums.contains_key(&format!("{}-{v}", p.id)) {
+                mood = Mood::Tension;
+            }
+        }
+        set_mood(mood);
+    }
+
+    /// Громкость звука на клетке: тише к краю экрана и за ним, тише при отдалении камеры.
+    pub fn sound_gain(&self, h: Hex) -> f32 {
+        let p = self.hex_screen(h);
+        let (sw, sh) = (screen_width(), screen_height());
+        let c = vec2(sw, sh) * 0.5;
+        let d = ((p - c) / c).length(); // 1 — край экрана
+        let dist = if d <= 1.0 { 1.0 - 0.35 * d } else { (0.65 - (d - 1.0) * 0.5).max(0.0) };
+        let zoom = (0.45 + 0.55 * (self.view.zoom / crate::view::max_zoom() * 2.4).min(1.0)).min(1.0);
+        dist * zoom
     }
 }

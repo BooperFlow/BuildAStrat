@@ -141,6 +141,10 @@ pub struct Settings {
     pub vsync: bool,
     pub msaa: u8,
     pub ui_scale: f32,
+    /// Версия значений по умолчанию для производительности (1 — MSAA выключено, 0.13).
+    /// В старых файлах поля нет — тогда 0, и при загрузке применяется миграция.
+    #[serde(default)]
+    pub perf_defaults: u8,
     // звук
     pub master_volume: f32,
     pub music_volume: f32,
@@ -195,7 +199,8 @@ impl Default for Settings {
             name: name.chars().take(20).collect(),
             fullscreen: true,
             vsync: true,
-            msaa: 4,
+            msaa: 0,
+            perf_defaults: 1,
             ui_scale: 1.0,
             master_volume: 0.8,
             music_volume: 0.35,
@@ -247,10 +252,19 @@ pub fn config_dir() -> Option<PathBuf> {
 
 impl Settings {
     pub fn load() -> Self {
-        config_dir()
-            .and_then(|d| std::fs::read_to_string(d.join("settings.json")).ok())
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        config_dir().and_then(|d| std::fs::read_to_string(d.join("settings.json")).ok()).and_then(|s| Self::from_json(&s)).unwrap_or_default()
+    }
+
+    /// Разобрать сохранённые настройки и применить миграции.
+    pub fn from_json(json: &str) -> Option<Self> {
+        let mut s: Settings = serde_json::from_str(json).ok()?;
+        // 0.13: сглаживание 4x на встроенной графике и экранах высокой плотности
+        // втрое замедляло кадр — выключаем один раз, его можно включить в настройках
+        if s.perf_defaults < 1 {
+            s.msaa = 0;
+            s.perf_defaults = 1;
+        }
+        Some(s)
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -353,7 +367,7 @@ impl SettingsUi {
                 g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.fullscreen);
                 let (x, yy) = row(g, "Вертикальная синхронизация", "Ограничивает FPS частотой монитора (после перезапуска)");
                 g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.vsync);
-                let (x, yy) = row(g, "Сглаживание (MSAA)", "Применится после перезапуска");
+                let (x, yy) = row(g, "Сглаживание (MSAA)", "Сглаживает края, но заметно нагружает встроенную графику; после перезапуска");
                 let opts = ["Выкл", "2x", "4x", "8x"];
                 let mut i = match d.msaa {
                     0 | 1 => 0,
@@ -519,5 +533,20 @@ impl SettingsUi {
             return Some(SettingsResult::Apply(Box::new(self.draft.clone())));
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn old_settings_turn_msaa_off_once() {
+        let old = Settings::from_json(r#"{"msaa": 4, "vsync": true}"#).unwrap();
+        assert_eq!((old.msaa, old.perf_defaults), (0, 1));
+        // выбор игрока после миграции сохраняется
+        let chosen = Settings::from_json(r#"{"msaa": 4, "perf_defaults": 1}"#).unwrap();
+        assert_eq!(chosen.msaa, 4);
+        assert_eq!(Settings::default().msaa, 0);
     }
 }

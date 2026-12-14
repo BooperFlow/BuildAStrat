@@ -930,20 +930,25 @@ impl App {
         let to_mm = |p: Vec2| off + (p - self.world_min) * scale;
         draw_rectangle(inner.x, inner.y, inner.w, inner.h, OCEAN);
         let viewer = self.backend.viewer();
-        for (i, t) in st.map.tiles.iter().enumerate() {
-            let c = to_mm(hex_center(st.map.hex_at(i)));
-            let fs = self.fog_state(st, i);
-            let mut col = terrain_color(t.terrain);
-            // клетки с постройками — цветом владельца
-            if let Some(o) = t.slots.iter().find_map(|sl| if let Slot::Building(b) = sl { st.buildings.get(b).map(|b| b.owner) } else { None }) {
-                col = mix(col, rgb(st.players[o as usize].color), 0.6);
-            }
-            if fs == 0 {
-                col = Color::new(0.09, 0.11, 0.14, 1.0);
-            } else if fs == 1 {
-                col = shade(col, 0.6);
-            }
-            draw_poly(c.x, c.y, 6, HEX * scale * 1.08, 30.0, col);
+        {
+            let mut mc = self.mini_cache.borrow_mut();
+            mc.ensure(st, viewer, |i| {
+                let t = &st.map.tiles[i];
+                let fs = self.fog_state(st, i);
+                let mut col = terrain_color(t.terrain);
+                // клетки с постройками — цветом владельца
+                if let Some(o) = t.slots.iter().find_map(|sl| if let Slot::Building(b) = sl { st.buildings.get(b).map(|b| b.owner) } else { None }) {
+                    col = mix(col, rgb(st.players[o as usize].color), 0.6);
+                }
+                if fs == 0 {
+                    Color::new(0.09, 0.11, 0.14, 1.0)
+                } else if fs == 1 {
+                    shade(col, 0.6)
+                } else {
+                    col
+                }
+            });
+            mc.draw(self.world_min, scale, off);
         }
         for u in st.units.values().filter(|u| Some(u.owner) == viewer || st.map.index(u.hex).is_some_and(|i| self.fog_state(st, i) == 2)) {
             let c = to_mm(hex_center(u.hex));

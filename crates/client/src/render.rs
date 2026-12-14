@@ -4,7 +4,8 @@ use crate::icons::*;
 use crate::theme::*;
 use crate::view::*;
 use crate::game::{App, Selection, Tool};
-use buildastrat_core::{BuildingKind, GameState, Hex, Infra, Slot, Terrain};
+use crate::mapcache::Layer;
+use buildastrat_core::{BuildingKind, GameState, Hex, Infra, Slot};
 use macroquad::prelude::*;
 
 fn tri(c: Vec2, s: f32, k: usize, col: Color) {
@@ -61,50 +62,22 @@ impl App {
         let (show_grid, show_decor, show_banners) = (self.settings.show_grid, self.settings.show_decor, self.settings.show_banners);
         let viewer = self.backend.viewer();
 
-        // 1. Местность: 6 треугольников с лёгкой разницей тона.
-        for &(i, h, c) in &visible {
-            if fog[i] == 0 {
-                draw_fog_hex(c, s, h);
-                continue;
-            }
-            let base = terrain_color(st.map.tiles[i].terrain);
-            for k in 0..6 {
-                tri(c, s, k, shade(base, [1.0, 0.95, 0.91, 0.94, 0.97, 1.03][k]));
-            }
-        }
-        // 2. Декор в пустых слотах.
-        if detail && show_decor {
-            for &(i, _, c) in &known {
-                let t = &st.map.tiles[i];
-                for k in 0..6 {
-                    if t.slots[k] == Slot::Empty {
-                        decor(t.terrain, c + slot_centroid(k) * s, s * 0.2, k);
-                    }
-                }
+        // 1–3. Местность, декор, реки и сетка — из кэша (готовые сетки, только видимые блоки).
+        {
+            let mut cache = self.map_cache.borrow_mut();
+            cache.ensure(st, viewer, &fog, z, show_grid, show_decor);
+            cache.draw(&self.view, self.wrap_w, Layer::Base);
+            if detail && show_decor {
+                cache.draw(&self.view, self.wrap_w, Layer::Decor);
             }
         }
         self.draw_layer(st, &known, s);
-        // реки: от центра клетки к соседним рекам и к воде
-        for &(i, h, c) in &known {
-            if !st.map.tiles[i].river {
-                continue;
+        {
+            let mut cache = self.map_cache.borrow_mut();
+            if detail && show_grid {
+                cache.draw(&self.view, self.wrap_w, Layer::Spokes);
             }
-            let mut any = false;
-            for k in 0..6 {
-                let n = h.neighbor(k);
-                if st.map.get(n).is_some_and(|t| t.river || t.terrain.is_water()) {
-                    any = true;
-                    let e = c + (hex_center(n) - hex_center(h)) * z * 0.5;
-                    let mid = (c + e) * 0.5 + vec2(-(e - c).y, (e - c).x) * 0.12;
-                    line(c, mid, (6.0 * z).max(2.0), Color::from_rgba(40, 100, 170, 255));
-                    line(mid, e, (6.0 * z).max(2.0), Color::from_rgba(40, 100, 170, 255));
-                    line(c, mid, (3.0 * z).max(1.0), Color::from_rgba(90, 150, 215, 255));
-                    line(mid, e, (3.0 * z).max(1.0), Color::from_rgba(90, 150, 215, 255));
-                }
-            }
-            if !any {
-                draw_circle(c.x, c.y, 5.0 * z, Color::from_rgba(60, 120, 190, 255));
-            }
+            cache.draw(&self.view, self.wrap_w, Layer::Lines);
         }
         // руины разрушенных мэрий (статичные, без анимации)
         for pl in &st.players {
@@ -123,21 +96,6 @@ impl App {
                 draw_rectangle(c.x - 0.5 * s, c.y - 0.45 * s, 0.1 * s, 0.4 * s, Color::from_rgba(200, 192, 172, 255));
                 draw_line(c.x + 0.5 * s, c.y - 0.1 * s, c.x + 0.5 * s, c.y - 0.6 * s, 1.5, dark);
                 draw_rectangle(c.x + 0.5 * s, c.y - 0.6 * s, 0.22 * s, 0.13 * s, rgb(pl.color));
-            }
-        }
-        // 3. Сетка: тонкие спицы слотов и контур гекса.
-        let grid = Color::new(0.0, 0.0, 0.0, 0.16);
-        for &(i, _, c) in known.iter().filter(|_| show_grid) {
-            if st.map.tiles[i].terrain == Terrain::Water {
-                continue;
-            }
-            if detail {
-                for k in 0..6 {
-                    line(c, c + corner(k) * s, 1.0, Color::new(0.0, 0.0, 0.0, 0.09));
-                }
-            }
-            for k in 0..6 {
-                line(c + corner(k) * s, c + corner(k + 1) * s, 1.0, grid);
             }
         }
         // 4. Границ нет. При выбранной постройке — зона строительства у своих городов.
@@ -323,11 +281,7 @@ impl App {
             }
         }
         // разведано, но не видно сейчас — затемняем
-        for &(i, _, c) in &known {
-            if fog[i] == 1 {
-                fill_hex(c, s * 1.005, Color::new(0.04, 0.06, 0.1, 0.42));
-            }
-        }
+        self.map_cache.borrow_mut().draw(&self.view, self.wrap_w, Layer::Dark);
         // грузы в пути: грузовики и поезда (неуправляемые)
         if detail {
             for cv in &st.convoys {
@@ -499,19 +453,6 @@ impl App {
     }
 }
 
-/// Неразведанная клетка: тёмный «облачный» покров.
-fn draw_fog_hex(c: Vec2, s: f32, h: Hex) {
-    let base = Color::new(0.085, 0.10, 0.13, 1.0);
-    for k in 0..6 {
-        let f = [1.0, 0.96, 0.93, 0.97, 1.02, 1.05][(k + (h.q.rem_euclid(3)) as usize) % 6];
-        draw_triangle(c, c + corner(k) * s * 1.02, c + corner(k + 1) * s * 1.02, shade(base, f));
-    }
-    let seed = (h.q * 73 + h.r * 151).rem_euclid(97) as f32 / 97.0;
-    let cloud = Color::new(0.16, 0.18, 0.22, 0.35);
-    draw_circle(c.x + (seed - 0.5) * s * 0.6, c.y - s * 0.15, s * (0.32 + seed * 0.1), cloud);
-    draw_circle(c.x - (seed - 0.3) * s * 0.5, c.y + s * 0.2, s * 0.26, cloud);
-}
-
 fn hp_bar(center: Vec2, w: f32, f: f32) {
     let h = (w * 0.09).clamp(3.0, 6.0);
     draw_rectangle(center.x - w / 2.0 - 1.0, center.y - 1.0, w + 2.0, h + 2.0, BLACK);
@@ -567,78 +508,6 @@ fn infra_node(kind: Infra, p: Vec2, z: f32, connected: bool) {
         Infra::WaterPipe => draw_circle(p.x, p.y, 4.0 * z, WATER),
         Infra::OilPipe => draw_circle(p.x, p.y, 4.0 * z, Color::from_rgba(120, 70, 30, 255)),
         Infra::Rail => draw_rectangle(p.x - 3.0 * z, p.y - 3.0 * z, 6.0 * z, 6.0 * z, Color::from_rgba(70, 60, 50, 255)),
-    }
-}
-
-/// Мелкий декор местности в свободном слоте.
-fn decor(t: Terrain, p: Vec2, s: f32, k: usize) {
-    match t {
-        Terrain::Forest => {
-            for (dx, dy, f) in [(-0.45, 0.1, 0.9), (0.4, 0.2, 0.8), (0.0, -0.3, 1.0)] {
-                let q = p + vec2(dx, dy) * s;
-                draw_rectangle(q.x - s * 0.06, q.y + s * 0.2 * f, s * 0.12, s * 0.22, Color::from_rgba(90, 60, 35, 255));
-                draw_triangle(q + vec2(-0.35, 0.3) * s * f, q + vec2(0.35, 0.3) * s * f, q + vec2(0.0, -0.55) * s * f, Color::from_rgba(32, 78, 38, 255));
-            }
-        }
-        Terrain::Hills => {
-            draw_triangle(p + vec2(-0.8, 0.35) * s, p + vec2(0.8, 0.35) * s, p + vec2(0.0, -0.4) * s, Color::from_rgba(126, 116, 70, 255));
-            draw_triangle(p + vec2(-0.3, -0.15) * s, p + vec2(0.3, -0.15) * s, p + vec2(0.0, -0.4) * s, Color::from_rgba(170, 160, 110, 255));
-        }
-        Terrain::Mountains => {
-            draw_triangle(p + vec2(-0.9, 0.5) * s, p + vec2(0.9, 0.5) * s, p + vec2(0.0, -0.9) * s, Color::from_rgba(92, 88, 86, 255));
-            draw_triangle(p + vec2(0.0, 0.5) * s, p + vec2(0.9, 0.5) * s, p + vec2(0.0, -0.9) * s, Color::from_rgba(78, 74, 72, 255));
-            draw_triangle(p + vec2(-0.3, -0.43) * s, p + vec2(0.3, -0.43) * s, p + vec2(0.0, -0.9) * s, Color::from_rgba(240, 240, 245, 255));
-        }
-        Terrain::Water | Terrain::Ocean => {
-            if k % 2 == 0 {
-                let c = Color::from_rgba(120, 170, 220, 140);
-                line(p + vec2(-0.5, 0.0) * s, p + vec2(0.0, -0.15) * s, 1.5, c);
-                line(p + vec2(0.0, -0.15) * s, p + vec2(0.5, 0.0) * s, 1.5, c);
-            }
-        }
-        Terrain::Desert => {
-            if k % 2 == 1 {
-                line(p + vec2(-0.6, 0.1) * s, p + vec2(0.6, -0.1) * s, 1.5, Color::from_rgba(190, 165, 100, 200));
-            }
-        }
-        Terrain::Plains => {
-            if k % 3 == 0 {
-                let c = Color::from_rgba(90, 130, 55, 220);
-                line(p, p + vec2(-0.2, -0.4) * s, 1.2, c);
-                line(p, p + vec2(0.1, -0.45) * s, 1.2, c);
-                line(p, p + vec2(0.3, -0.3) * s, 1.2, c);
-            }
-        }
-        Terrain::Steppe => {
-            if k % 2 == 0 {
-                let c = Color::from_rgba(150, 140, 70, 220);
-                line(p + vec2(-0.4, 0.0) * s, p + vec2(-0.2, -0.35) * s, 1.2, c);
-                line(p + vec2(0.1, 0.0) * s, p + vec2(0.25, -0.3) * s, 1.2, c);
-            }
-        }
-        Terrain::Swamp => {
-            let c = Color::from_rgba(60, 90, 80, 200);
-            draw_ellipse(p.x, p.y, s * 0.45, s * 0.18, 0.0, c);
-            line(p + vec2(0.2, -0.05) * s, p + vec2(0.25, -0.5) * s, 1.2, Color::from_rgba(70, 100, 50, 255));
-            line(p + vec2(-0.2, -0.05) * s, p + vec2(-0.3, -0.45) * s, 1.2, Color::from_rgba(70, 100, 50, 255));
-        }
-        Terrain::Jungle => {
-            for (dx, dy) in [(-0.4, 0.1), (0.35, 0.15), (0.0, -0.25)] {
-                let q = p + vec2(dx, dy) * s;
-                draw_circle(q.x, q.y, s * 0.28, Color::from_rgba(24, 78, 34, 255));
-                draw_circle(q.x - s * 0.08, q.y - s * 0.08, s * 0.15, Color::from_rgba(44, 110, 50, 255));
-            }
-        }
-        Terrain::Tundra => {
-            if k % 2 == 1 {
-                line(p + vec2(-0.5, 0.05) * s, p + vec2(0.5, -0.05) * s, 1.5, Color::from_rgba(200, 205, 200, 220));
-            }
-        }
-        Terrain::Ice => {
-            if k % 2 == 0 {
-                line(p + vec2(-0.4, -0.2) * s, p + vec2(0.3, 0.25) * s, 1.2, Color::from_rgba(180, 200, 215, 255));
-            }
-        }
     }
 }
 
