@@ -107,6 +107,7 @@ impl GameState {
                 division: None,
                 model: self.unit_gen(owner, kind),
                 landed: 0,
+                waypoint: None,
             },
         );
         if let Some(c) = self.units.get_mut(&base) {

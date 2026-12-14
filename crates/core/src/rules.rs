@@ -250,9 +250,15 @@ impl GameState {
             }
         }
         ev.extend(self.naval_round());
+        self.record_history();
         ev.extend(self.round_update());
         if self.is_over() {
             return ev;
+        }
+        for p in 0..self.players.len() as PlayerId {
+            if !self.players[p as usize].defeated {
+                ev.extend(self.planning_round(p));
+            }
         }
         match self.waiting_humans().first() {
             Some(&p) => self.current = p,
@@ -487,7 +493,7 @@ impl GameState {
         let id = self.alloc_id();
         // колонисты и есть первые жители города
         let name = crate::terrain::city_name(self.seed, id);
-        self.buildings.insert(id, Building { id, kind: BuildingKind::Town, owner: p, hex, slot: 0, hp: BuildingKind::Town.def().hp, pop: settlers, loyalty: 100, store: crate::defs::Stock::default(), name });
+        self.buildings.insert(id, Building { id, kind: BuildingKind::Town, owner: p, hex, slot: 0, hp: BuildingKind::Town.def().hp, pop: settlers, loyalty: 100, store: crate::defs::Stock::default(), name, rally: None, produce: None });
         self.survey_area(p, hex, TOWN_RADIUS);
         self.players[p as usize].population += settlers;
         let t = self.map.get_mut(hex).unwrap();

@@ -14,6 +14,7 @@ mod backend;
 mod game;
 mod gfx;
 mod icons;
+mod info;
 mod menu;
 mod netinfo;
 mod panels;

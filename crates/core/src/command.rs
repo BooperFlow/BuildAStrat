@@ -118,6 +118,10 @@ pub enum Command {
     Survey { unit: u32 },
     /// Осушить болото.
     Drain { hex: Hex },
+    /// Маршрут юнита на несколько ходов (None — снять).
+    SetWaypoint { unit: u32, hex: Option<Hex> },
+    /// Точка сбора и постоянный выпуск у базы или верфи (`produce`: None — не менять).
+    SetRally { building: u32, hex: Option<Hex>, produce: Option<Option<UnitKind>> },
 }
 
 impl Command {
@@ -176,6 +180,8 @@ impl Command {
             Command::Message { .. } => "сообщение".into(),
             Command::Survey { .. } => "геологоразведка".into(),
             Command::Drain { .. } => "осушение".into(),
+            Command::SetWaypoint { .. } => "маршрут".into(),
+            Command::SetRally { .. } => "точка сбора".into(),
             Command::Upgrade { to, .. } => format!("перестройка в «{}»", to.def().name),
         }
     }

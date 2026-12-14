@@ -83,6 +83,7 @@ impl App {
                 }
             }
         }
+        self.draw_layer(st, &known, s);
         // реки: от центра клетки к соседним рекам и к воде
         for &(i, h, c) in &known {
             if !st.map.tiles[i].river {
@@ -260,6 +261,12 @@ impl App {
                         if fog[i] < 2 && Some(u.owner) != viewer {
                             continue;
                         }
+                        // маршрут своего юнита
+                        if let (Some(w), true) = (u.waypoint, Some(u.owner) == viewer) {
+                            let q = self.hex_screen(w);
+                            line(p, q, 1.5, Color::new(1.0, 1.0, 1.0, 0.35));
+                            draw_circle_lines(q.x, q.y, 5.0, 1.5, GILT);
+                        }
                         self.draw_unit_badge(st, u, p, r, viewer);
                     }
                     Slot::Empty => {}
@@ -367,6 +374,18 @@ impl App {
                     tri(c, s, k, if ok { Color::new(0.3, 1.0, 0.4, 0.35) } else { Color::new(1.0, 0.2, 0.2, 0.35) });
                     let p = c + slot_centroid(k) * s;
                     building_icon(kind, p, s * 0.2);
+                    // прогноз: энергия и рабочие после постройки
+                    if let Some(e) = self.econ.as_ref().map(|e| &e.2) {
+                        let d = kind.def();
+                        let free = e.power_prod - e.power_used;
+                        let after = free + d.power_out - d.power_in;
+                        let mut txt = format!("энергия {free:+} → {after:+}");
+                        if d.workers > 0 {
+                            txt += &format!(" · рабочих +{}", d.workers);
+                        }
+                        let col = if after < 0 { BAD } else { TEXT };
+                        self.gfx.text(&txt, c.x - 60.0, c.y + s * 0.9, 13, col, true);
+                    }
                 }
                 Some(Tool::Unit(kind)) => {
                     let ok = st.check_buy_unit(v, kind, h, k).is_ok();
@@ -401,7 +420,7 @@ impl App {
                         self.gfx.text(&txt, c.x - 20.0, c.y - s * 0.6, 13, BAD, true);
                     }
                 }
-                Some(Tool::Rebase(_)) => fill_hex(c, s, Color::new(0.6, 0.85, 1.0, 0.2)),
+                Some(Tool::Rebase(_)) | Some(Tool::Waypoint(_)) | Some(Tool::Rally(_)) => fill_hex(c, s, Color::new(0.6, 0.85, 1.0, 0.2)),
                 Some(Tool::Canal) => {
                     let ok = st.check_project(v, buildastrat_core::research::Project::Canal(h)).is_ok();
                     fill_hex(c, s, if ok { Color::new(0.3, 0.6, 1.0, 0.35) } else { Color::new(1.0, 0.2, 0.2, 0.25) });
@@ -409,8 +428,27 @@ impl App {
                 None => tri(c, s, k, Color::new(1.0, 1.0, 1.0, 0.16)),
             }
         }
-        // ядерные вспышки
-        for (pos, born) in &self.blasts {
+        // свои мины (видны только хозяину)
+        for &(i, _, c) in known.iter().filter(|_| detail) {
+            if st.map.tiles[i].mines.is_some() {
+                draw_circle(c.x + s * 0.55, c.y + s * 0.55, s * 0.1, Color::new(0.85, 0.2, 0.1, 0.9));
+                draw_circle(c.x + s * 0.55, c.y + s * 0.55, s * 0.04, BLACK);
+            }
+        }
+        // стиль карты по эпохе: бумага начала века, штабная карта, цифровой экран
+        if self.settings.era_style {
+            let year = st.year();
+            let tint = if year < 1930 {
+                Color::new(0.55, 0.42, 0.2, 0.10)
+            } else if year < 1960 {
+                Color::new(0.3, 0.4, 0.3, 0.07)
+            } else {
+                Color::new(0.0, 0.25, 0.4, 0.08)
+            };
+            draw_rectangle(0.0, 0.0, sw, sh, tint);
+        }
+        // ядерные вспышки (вспышка — только с анимациями)
+        for (pos, born) in self.blasts.iter().filter(|_| self.settings.animations) {
             let t = ((self.time - born) / 2.5).clamp(0.0, 1.0);
             let c = self.world_screen(*pos);
             let r = s * (0.5 + t * 2.6);
@@ -622,10 +660,40 @@ impl App {
         } else if ally {
             draw_circle(p.x, p.y, r * 1.24, ALLY);
         }
+        // при отдалении — условный военный знак (прямоугольник с символом рода войск)
+        if self.settings.map_symbols && self.view.zoom <= 0.42 {
+            let (w, h) = (r * 2.2, r * 1.5);
+            draw_rectangle(p.x - w / 2.0, p.y - h / 2.0, w, h, col);
+            draw_rectangle_lines(p.x - w / 2.0, p.y - h / 2.0, w, h, 2.0, Color::new(0.05, 0.07, 0.1, 1.0));
+            let ink = WHITE;
+            let d = u.kind.def();
+            let (x0, y0, x1, y1) = (p.x - w / 2.0, p.y - h / 2.0, p.x + w / 2.0, p.y + h / 2.0);
+            if d.naval {
+                draw_line(x0 + w * 0.2, p.y + h * 0.15, x1 - w * 0.2, p.y + h * 0.15, 2.0, ink);
+                draw_line(x0 + w * 0.3, p.y - h * 0.15, x1 - w * 0.3, p.y - h * 0.15, 2.0, ink);
+            } else if d.armored {
+                draw_ellipse_lines(p.x, p.y, w * 0.32, h * 0.25, 0.0, 2.0, ink);
+            } else if d.range >= 2 {
+                draw_circle(p.x, p.y, h * 0.16, ink);
+            } else if d.pierce >= 8 {
+                draw_line(x0 + w * 0.2, y1 - h * 0.2, p.x, y0 + h * 0.2, 2.0, ink);
+                draw_line(p.x, y0 + h * 0.2, x1 - w * 0.2, y1 - h * 0.2, 2.0, ink);
+            } else {
+                draw_line(x0, y0, x1, y1, 2.0, ink);
+                draw_line(x0, y1, x1, y0, 2.0, ink);
+            }
+            if u.division.is_some() {
+                draw_line(p.x - w * 0.2, y0 - 3.0, p.x + w * 0.2, y0 - 3.0, 2.0, ink);
+            }
+            return;
+        }
         draw_circle(p.x, p.y, r * 1.08, Color::new(0.05, 0.07, 0.1, 1.0));
         draw_circle(p.x, p.y, r * 0.98, col);
         draw_circle_lines(p.x, p.y, r * 0.98, 1.0, shade(col, 1.4));
         unit_icon(u.kind, p, r * 0.72, WHITE);
+        if u.division.is_some() {
+            draw_circle(p.x - r * 0.8, p.y - r * 0.8, r * 0.3, GILT);
+        }
         if !u.cargo.is_empty() {
             draw_circle(p.x + r * 0.8, p.y - r * 0.8, r * 0.35, GILT);
             self.gfx.text_c(&u.cargo.len().to_string(), p.x + r * 0.8, p.y - r * 0.8, 11, BLACK, true);

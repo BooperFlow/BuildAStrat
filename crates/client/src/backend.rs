@@ -175,6 +175,21 @@ impl Backend {
         }
     }
 
+    /// Перекрасить державы (палитра для дальтоников) — только то, что видит игрок.
+    pub fn recolor(&mut self, pal: &[[u8; 3]]) {
+        let st = match self {
+            Backend::Local { view, .. } => Some(&mut **view),
+            Backend::Net(n) => n.state.as_mut(),
+        };
+        if let Some(st) = st {
+            for (i, p) in st.players.iter_mut().enumerate() {
+                if let Some(c) = pal.get(i) {
+                    p.color = *c;
+                }
+            }
+        }
+    }
+
     /// Скорость времени (реальный режим, только локально).
     pub fn speed(&self) -> Option<f32> {
         match self {

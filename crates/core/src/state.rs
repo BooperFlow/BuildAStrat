@@ -297,6 +297,12 @@ pub struct Building {
     /// Город: название.
     #[serde(default)]
     pub name: String,
+    /// Военная база: точка сбора новых юнитов.
+    #[serde(default)]
+    pub rally: Option<Hex>,
+    /// Военная база: что выпускать каждый ход, если хватает ресурсов.
+    #[serde(default)]
+    pub produce: Option<UnitKind>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -347,6 +353,9 @@ pub struct Unit {
     /// Ход высадки с моря.
     #[serde(default)]
     pub landed: u32,
+    /// Маршрут: юнит сам идёт сюда в начале каждого хода.
+    #[serde(default)]
+    pub waypoint: Option<Hex>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -467,6 +476,24 @@ pub struct GameState {
     /// Зерно мира (названия городов).
     #[serde(default)]
     pub seed: u64,
+    /// История по ходам: показатели держав (для графиков и хроники).
+    #[serde(default)]
+    pub history: Vec<TurnStats>,
+}
+
+/// Показатели держав за ход.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnStats {
+    pub turn: u32,
+    /// По игрокам: деньги, жители, войска, наука, очки.
+    pub money: Vec<i64>,
+    pub pop: Vec<i64>,
+    pub army: Vec<i64>,
+    pub science: Vec<i64>,
+    pub score: Vec<i64>,
+    /// Города: (владелец, клетка) — для хроники фронтов.
+    #[serde(default)]
+    pub cities: Vec<(PlayerId, Hex)>,
 }
 
 /// Предложение обмена между игроками: что отдаёт предлагающий и что хочет взамен.
@@ -579,6 +606,7 @@ impl GameState {
             revanche: BTreeMap::new(),
             surveyed: Vec::new(),
             seed: cfg.seed,
+            history: Vec::new(),
         };
         for (i, setup) in cfg.players.iter().take(n).enumerate() {
             let p = i as PlayerId;
@@ -632,7 +660,7 @@ impl GameState {
                 neutral: false,
             });
             let id = st.alloc_id();
-            st.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex, slot: 0, hp: BuildingKind::CityHall.def().hp, pop: START_POPULATION, loyalty: 100, store: Stock::default(), name: crate::terrain::city_name(cfg.seed, id) });
+            st.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex, slot: 0, hp: BuildingKind::CityHall.def().hp, pop: START_POPULATION, loyalty: 100, store: Stock::default(), name: crate::terrain::city_name(cfg.seed, id), rally: None, produce: None });
             // недра вокруг столицы известны с начала
             st.survey_area(p, hex, CITY_RADIUS);
             let t = st.map.get_mut(hex).expect("start on map");
@@ -689,6 +717,7 @@ impl GameState {
                 division: None,
                 model: self.unit_gen(owner, kind),
                 landed: 0,
+                waypoint: None,
             },
         );
         if !rt {
@@ -1247,6 +1276,8 @@ impl GameState {
                 | Command::AnswerUltimatum { .. }
                 | Command::Guarantee { .. }
                 | Command::SetGovernment { .. }
+                | Command::SetWaypoint { .. }
+                | Command::SetRally { .. }
         );
         if !anytime && !self.can_act(player) {
             return Err(if self.ready.get(player as usize).copied().unwrap_or(false) { "Вы уже завершили ход" } else { "Сейчас не ваш ход" }.into());
@@ -1344,7 +1375,7 @@ impl GameState {
                 self.players[player as usize].money -= kind.def().cost;
                 self.players[player as usize].stock.add(Material::Steel, -kind.def().steel);
                 let id = self.alloc_id();
-                self.buildings.insert(id, Building { id, kind, owner: player, hex, slot, hp: kind.def().hp, pop: 0, loyalty: 100, store: Stock::default(), name: String::new() });
+                self.buildings.insert(id, Building { id, kind, owner: player, hex, slot, hp: kind.def().hp, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None });
                 self.map.get_mut(hex).unwrap().slots[slot as usize] = Slot::Building(id);
                 self.recompute_territory();
                 if kind == BuildingKind::Skyscraper {
@@ -1516,6 +1547,8 @@ impl GameState {
             Command::Message { to, ref text } => self.message(player, to, text)?,
             Command::Survey { unit } => self.survey(player, unit)?,
             Command::Drain { hex } => self.drain(player, hex)?,
+            Command::SetWaypoint { unit, hex } => self.set_waypoint(player, unit, hex)?,
+            Command::SetRally { building, hex, produce } => self.set_rally(player, building, hex, produce)?,
             Command::Upgrade { hex, slot, to } => {
                 let (id, money, steel) = self.check_upgrade(player, hex, slot as usize, to)?;
                 let pl = &mut self.players[player as usize];
@@ -1908,6 +1941,16 @@ impl GameState {
             }
         }
         v.recon.retain(|r| r.0 == p);
+        // графики чужих держав — только через разведку
+        for h in v.history.iter_mut() {
+            for q in 0..h.money.len() {
+                if q != p as usize && levels.get(q).copied().unwrap_or(0) < 30 {
+                    h.money[q] = 0;
+                    h.army[q] = 0;
+                    h.science[q] = 0;
+                }
+            }
+        }
         v.pact_offers.retain(|(a, b)| *a == p || *b == p);
         v.shipments.retain(|s| s.from == p || s.to == p);
         v
@@ -2353,7 +2396,7 @@ mod tests {
         let ch = st.players[0].city_hall;
         let base_hex = ch.neighbor(1).neighbor(1);
         let id = st.alloc_id();
-        st.buildings.insert(id, Building { id, kind: BuildingKind::MilitaryBase, owner: 0, hex: base_hex, slot: 0, hp: 20, pop: 0, loyalty: 100, store: Stock::default(), name: String::new() });
+        st.buildings.insert(id, Building { id, kind: BuildingKind::MilitaryBase, owner: 0, hex: base_hex, slot: 0, hp: 20, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None });
         st.map.get_mut(base_hex).unwrap().slots[0] = Slot::Building(id);
         let on = st.spawn_unit(UnitKind::Infantry, 0, base_hex, 2, true);
         let next = base_hex.neighbor(0);

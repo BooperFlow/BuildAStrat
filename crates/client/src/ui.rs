@@ -114,6 +114,7 @@ impl App {
         }
         if !compact() || (self.mm_open && self.selection == Selection::None && !self.shop_open) {
             self.draw_minimap(st, fr);
+            self.draw_toolbar(st, fr, Self::minimap_rect());
         }
         self.draw_end_turn(st, fr);
         self.draw_attention(st, fr);
@@ -142,7 +143,7 @@ impl App {
             return;
         }
         // большие окна на маленьком экране — уменьшаем, чтобы влезли целиком
-        let modal = self.friendly_confirm.is_some() || self.show_tech || self.show_diplo || self.paused || self.handover.is_some() || st.is_over() || self.show_help;
+        let modal = self.friendly_confirm.is_some() || self.show_tech || self.show_diplo || self.paused || self.handover.is_some() || st.is_over() || self.show_help || self.window != 0;
         if modal && compact() {
             if portrait() {
                 // дерево — в две колонки по эпохам; остальные окна — узкие
@@ -172,6 +173,13 @@ impl App {
         if self.show_diplo {
             self.draw_diplomacy(st, fr);
             return;
+        }
+        match self.window {
+            1 => return self.draw_outliner(st, fr),
+            2 => return self.draw_graphs(st, fr),
+            3 => return self.draw_handbook(st, fr),
+            4 => return self.draw_summary(fr),
+            _ => {}
         }
         if self.paused {
             self.draw_pause(fr);
@@ -870,7 +878,7 @@ impl App {
 
     // ---------- миникарта + кнопка хода (справа снизу) ----------
 
-    fn minimap_rect() -> Rect {
+    pub fn minimap_rect() -> Rect {
         if compact() {
             let w = 200.0_f32.min(uw() * 0.5);
             return Rect::new(uw() - w - 10.0, Self::compact_bottom() - 140.0, w, 140.0);
@@ -1206,6 +1214,12 @@ impl App {
                     if let Ok(c) = st.check_modernize(o, id) {
                         items.push((format!("Модернизировать ({c})"), true, Action::Cmd(Command::Modernize { unit: id })));
                     }
+                    if !d.air && !st.is_realtime() {
+                        items.push(("Маршрут на несколько ходов…".into(), true, Action::Tool(Some(Tool::Waypoint(id)))));
+                        if u.waypoint.is_some() {
+                            items.push(("Снять маршрут".into(), true, Action::Cmd(Command::SetWaypoint { unit: id, hex: None })));
+                        }
+                    }
                     match u.division {
                         Some(_) => items.push(("Расформировать дивизию".into(), true, Action::Cmd(Command::DisbandDivision { unit: id }))),
                         None => {
@@ -1340,6 +1354,31 @@ impl App {
                     }
                     if b.kind == BuildingKind::Airfield {
                         self.plane_strip(st, id, r, fr);
+                    }
+                    if matches!(b.kind, BuildingKind::MilitaryBase | BuildingKind::Shipyard) && !st.is_realtime() {
+                        let rr = Rect::new(r.x + 12.0, r.y - 36.0, 170.0, 30.0);
+                        let pr = Rect::new(r.x + 190.0, r.y - 36.0, 190.0, 30.0);
+                        fr.rects.push(Rect::new(r.x, r.y - 36.0, 380.0, 30.0));
+                        if self.gfx.button_sized(rr, if b.rally.is_some() { "Точка сбора ✓" } else { "Точка сбора…" }, true, 12) {
+                            fr.actions.push(Action::Tool(Some(Tool::Rally(id))));
+                        }
+                        let open = self.dropdown == Some((248, 12));
+                        let label = match b.produce {
+                            Some(k) => format!("Выпуск: {} ▾", k.def().name),
+                            None => "Постоянный выпуск ▾".to_string(),
+                        };
+                        if self.gfx.button_sized(pr, &label, true, 12) {
+                            fr.actions.push(Action::Dropdown(if open { None } else { Some((248, 12)) }));
+                        }
+                        if open {
+                            let naval = b.kind == BuildingKind::Shipyard;
+                            let me = &st.players[b.owner as usize];
+                            let mut items = vec![("Не выпускать".to_string(), b.produce.is_some(), Action::Cmd(Command::SetRally { building: id, hex: None, produce: Some(None) }))];
+                            for k in UnitKind::SHOP.iter().filter(|k| k.def().naval == naval && !k.def().air && k.def().tech.is_none_or(|t| me.knows(t))) {
+                                items.push((format!("Каждый ход: {} ({} $)", k.def().name, k.def().cost), true, Action::Cmd(Command::SetRally { building: id, hex: None, produce: Some(Some(*k)) })));
+                            }
+                            fr.overlay = Some((pr, items));
+                        }
                     }
                 }
                 if b.kind == BuildingKind::Mine {

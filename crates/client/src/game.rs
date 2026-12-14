@@ -27,6 +27,10 @@ pub enum Tool {
     Rebase(u32),
     /// Национальный проект «Канал»: где.
     Canal,
+    /// Маршрут юнита на несколько ходов.
+    Waypoint(u32),
+    /// Точка сбора у базы.
+    Rally(u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -85,6 +89,11 @@ pub enum Action {
     MessageTo(Option<u8>),
     /// Выбрать объект и показать его.
     Focus(Selection, Vec2),
+    Layer(u8),
+    /// Открыть окно (0 — закрыть).
+    Window(u8),
+    HandbookTab(usize),
+    HandbookScroll(f32),
     /// Свернуть/развернуть раздел магазина.
     Collapse(&'static str),
     /// Черновик мира: требовать/не требовать город.
@@ -168,6 +177,14 @@ pub struct App {
     pub confirm_reason: Option<String>,
     /// Раскрытое выпадающее меню: (игрок, какое меню).
     pub dropdown: Option<(u8, u8)>,
+    /// Слой карты (0 — нет).
+    pub layer: u8,
+    /// Открытое окно: 1 — обзор, 2 — графики, 3 — справочник, 4 — сводка хода.
+    pub window: u8,
+    pub handbook_tab: usize,
+    pub handbook_scroll: f32,
+    /// События с прошлой сводки хода.
+    pub summary: Vec<(String, Color)>,
     /// Окно условий — для ультиматума, а не для мира.
     pub ultimatum_mode: bool,
     /// «Горячая линия»: кому пишем и текст.
@@ -228,6 +245,11 @@ impl App {
             peace_draft: Default::default(),
             confirm_reason: None,
             dropdown: None,
+            layer: 0,
+            window: 0,
+            handbook_tab: 0,
+            handbook_scroll: 0.0,
+            summary: Vec::new(),
             ultimatum_mode: false,
             msg_to: None,
             msg_text: String::new(),
@@ -285,6 +307,10 @@ impl App {
         }
         if self.backend.state().is_none() {
             return;
+        }
+        if self.settings.colorblind {
+            // палитра Окабэ — Ито: различима при всех видах дальтонизма
+            self.backend.recolor(&[[0, 114, 178], [230, 159, 0], [0, 158, 115], [240, 228, 66], [86, 180, 233], [213, 94, 0], [204, 121, 167], [150, 150, 150]]);
         }
         self.on_state_changes();
         self.refresh_caches();
@@ -451,8 +477,20 @@ impl App {
                 (e.describe(st), col)
             })
             .collect();
+        let my_turn_starts = !st.is_realtime() && ev.iter().any(|e| matches!(e, GameEvent::TurnStarted { .. })) && viewer.is_some_and(|v| st.can_act(v));
         for (m, c) in msgs {
+            // в сводку — только заметное (не итоги своего хода)
+            if c != TEXT || m.contains('⚔') {
+                self.summary.push((m.clone(), c));
+            }
             self.note(m, c);
+        }
+        if self.summary.len() > 60 {
+            let cut = self.summary.len() - 60;
+            self.summary.drain(..cut);
+        }
+        if my_turn_starts && self.summary.len() >= 3 && self.window == 0 && self.settings.turn_summary {
+            self.window = 4;
         }
     }
 
@@ -806,6 +844,14 @@ impl App {
                         Err(e) => notes.push(e),
                     }
                 }
+                Tool::Waypoint(unit) if is_mouse_button_pressed(MouseButton::Left) => {
+                    out.push(Command::SetWaypoint { unit, hex: Some(hex) });
+                    self.tool = None;
+                }
+                Tool::Rally(b) if is_mouse_button_pressed(MouseButton::Left) => {
+                    out.push(Command::SetRally { building: b, hex: Some(hex), produce: None });
+                    self.tool = None;
+                }
                 Tool::Canal if is_mouse_button_pressed(MouseButton::Left) => {
                     let pr = buildastrat_core::research::Project::Canal(hex);
                     match st.check_project(v, pr) {
@@ -895,7 +941,32 @@ impl App {
         if keys.pressed(Bind::Help) && !self.paused {
             self.show_help = !self.show_help;
         }
+        // слои карты — цифрами, окна — буквами (вне окон и полей ввода)
+        if !modal {
+            let digits = [KeyCode::Key0, KeyCode::Key1, KeyCode::Key2, KeyCode::Key3, KeyCode::Key4, KeyCode::Key5, KeyCode::Key6, KeyCode::Key7];
+            for (i, k) in digits.iter().enumerate() {
+                if is_key_pressed(*k) {
+                    self.layer = if self.layer == i as u8 { 0 } else { i as u8 };
+                }
+            }
+            if is_key_pressed(KeyCode::O) {
+                self.window = 1;
+            }
+            if is_key_pressed(KeyCode::G) {
+                self.window = 2;
+            }
+            if is_key_pressed(KeyCode::J) {
+                self.window = 3;
+            }
+        }
         if is_key_pressed(KeyCode::Escape) {
+            if self.window != 0 {
+                if self.window == 4 {
+                    self.summary.clear();
+                }
+                self.window = 0;
+                return;
+            }
             if self.friendly_confirm.is_some() {
                 self.friendly_confirm = None;
                 self.confirm_reason = None;
@@ -1025,6 +1096,22 @@ impl App {
             }
             Action::PeaceMoney(d) => self.peace_draft.money += d,
             Action::Dropdown(d) => self.dropdown = d,
+            Action::Layer(l) => {
+                self.layer = l;
+                self.dropdown = None;
+            }
+            Action::Window(w) => {
+                if self.window == 4 && w == 0 {
+                    self.summary.clear();
+                }
+                self.window = w;
+                self.dropdown = None;
+            }
+            Action::HandbookTab(t) => {
+                self.handbook_tab = t;
+                self.handbook_scroll = 0.0;
+            }
+            Action::HandbookScroll(v) => self.handbook_scroll = v,
             Action::Focus(sel, p) => {
                 self.selection = sel;
                 self.view.pos = p;

@@ -169,6 +169,23 @@ pub struct Settings {
     pub port: u16,
     pub last_address: String,
     pub auto_update: bool,
+    // новое в 0.12
+    /// Анимации (выключены по умолчанию: игра должна идти плавно на любом устройстве).
+    pub animations: bool,
+    /// Стиль карты по эпохе: бумажная карта начала века, штабная, цифровой планшет.
+    pub era_style: bool,
+    /// При отдалении — условные военные знаки вместо значков.
+    pub map_symbols: bool,
+    /// Сводка событий в начале хода.
+    pub turn_summary: bool,
+    /// Палитра цветов держав для дальтоников.
+    pub colorblind: bool,
+    pub ambient_volume: f32,
+    pub alert_volume: f32,
+    /// Звук боёв по положению на экране; в тумане — тишина.
+    pub positional_audio: bool,
+    /// Без звука, когда окно не в фокусе.
+    pub mute_unfocused: bool,
 }
 
 impl Default for Settings {
@@ -201,6 +218,15 @@ impl Default for Settings {
             port: buildastrat_core::protocol::DEFAULT_PORT,
             last_address: String::new(),
             auto_update: true,
+            animations: false,
+            era_style: true,
+            map_symbols: true,
+            turn_summary: true,
+            colorblind: false,
+            ambient_volume: 0.4,
+            alert_volume: 0.8,
+            positional_audio: true,
+            mute_unfocused: true,
         }
     }
 }
@@ -338,18 +364,28 @@ impl SettingsUi {
                 if g.choice(Rect::new(x + 80.0, yy, 200.0, 32.0), &mut i, &opts) {
                     d.msaa = [0, 2, 4, 8][i];
                 }
-                let (x, yy) = row(g, "Масштаб интерфейса", "");
+                let (x, yy) = row(g, "Масштаб интерфейса и шрифта", "");
                 g.slider(Rect::new(x + 60.0, yy + 2.0, 150.0, 30.0), &mut d.ui_scale, 0.7, 1.6, 0.05);
                 g.text(&format!("{:.0}%", d.ui_scale * 100.0), x + 225.0, yy + 22.0, 15, TEXT, true);
+                let (x, yy) = row(g, "Анимации", "Плавное движение, вспышки; выключены, чтобы игра шла ровно");
+                g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.animations);
+                let (x, yy) = row(g, "Стиль карты по эпохе", "Бумага 1900-х, штабная карта 1940-х, цифровой экран 1970-х");
+                g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.era_style);
+                let (x, yy) = row(g, "Условные знаки при отдалении", "Войска — военными знаками, мелочи скрыты");
+                g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.map_symbols);
             }
             1 => {
-                for (label, v) in [("Общая громкость", &mut d.master_volume), ("Музыка", &mut d.music_volume), ("Эффекты", &mut d.sfx_volume)] {
+                for (label, v) in [("Общая громкость", &mut d.master_volume), ("Музыка", &mut d.music_volume), ("Эффекты", &mut d.sfx_volume), ("Фон (город, море, ветер)", &mut d.ambient_volume), ("Тревоги и сигналы", &mut d.alert_volume)] {
                     let (x, yy) = row(g, label, "");
                     if g.slider(Rect::new(x + 60.0, yy + 2.0, 150.0, 30.0), v, 0.0, 1.0, 0.05) {
                         crate::audio::play(crate::audio::Sfx::Click);
                     }
                     g.text(&format!("{:.0}%", *v * 100.0), x + 225.0, yy + 22.0, 15, TEXT, true);
                 }
+                let (x, yy) = row(g, "Звук по месту на экране", "Бои в тумане войны не слышны");
+                g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.positional_audio);
+                let (x, yy) = row(g, "Тишина в фоне", "Когда окно игры не активно");
+                g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.mute_unfocused);
                 g.text("Музыка и эффекты синтезируются прямо в игре.", cx, y + 16.0, 13, TEXT_DIM, false);
             }
             2 => {
@@ -362,6 +398,10 @@ impl SettingsUi {
                 let (x, yy) = row(g, "Задержка подсказок", "");
                 g.slider(Rect::new(x + 60.0, yy + 2.0, 150.0, 30.0), &mut d.tooltip_delay, 0.0, 2.0, 0.1);
                 g.text(&format!("{:.1} с", d.tooltip_delay), x + 225.0, yy + 22.0, 15, TEXT, true);
+                let (x, yy) = row(g, "Сводка хода", "Окно с главными событиями в начале хода");
+                g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.turn_summary);
+                let (x, yy) = row(g, "Цвета для дальтоников", "Цвета держав, различимые при нарушениях цветового зрения");
+                g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.colorblind);
                 let (x, yy) = row(g, "Время уведомлений", "");
                 g.slider(Rect::new(x + 60.0, yy + 2.0, 150.0, 30.0), &mut d.notif_seconds, 3.0, 20.0, 1.0);
                 g.text(&format!("{:.0} с", d.notif_seconds), x + 225.0, yy + 22.0, 15, TEXT, true);

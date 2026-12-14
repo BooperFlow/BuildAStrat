@@ -572,7 +572,7 @@ impl GameState {
         pl.old_capital = None;
         pl.capital_moved = turn;
         let id = self.alloc_id();
-        self.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex: h, slot: 0, hp: BuildingKind::CityHall.def().hp / 2, pop: 0, loyalty: 100, store: Stock::default(), name: String::new() });
+        self.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex: h, slot: 0, hp: BuildingKind::CityHall.def().hp / 2, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None });
         let t = self.map.get_mut(h).unwrap();
         t.slots = [Slot::Building(id); 6];
         t.infra_owner = Some(p);
@@ -1418,7 +1418,7 @@ mod tests {
         let spot = st.map.canon(enemy.neighbor(1));
         let k = st.map.get(spot).unwrap().slots.iter().position(|s| *s == Slot::Empty).unwrap();
         let id = st.alloc_id();
-        st.buildings.insert(id, Building { id, kind: BuildingKind::Housing, owner: 1, hex: spot, slot: k as u8, hp: 12, pop: 0, loyalty: 100, store: Stock::default(), name: String::new() });
+        st.buildings.insert(id, Building { id, kind: BuildingKind::Housing, owner: 1, hex: spot, slot: k as u8, hp: 12, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None });
         st.map.get_mut(spot).unwrap().slots[k] = Slot::Building(id);
         // а мэрию разрушили
         let hall = st.building_at(enemy, 0).unwrap().id;
@@ -1470,7 +1470,7 @@ mod tests {
             t.infra |= Infra::Road.bit() | Infra::PowerLine.bit();
             t.infra_owner = Some(p);
             let id = st.alloc_id();
-            st.buildings.insert(id, Building { id, kind: BuildingKind::MissileSilo, owner: p, hex: spot, slot: 0, hp: 25, pop: 0, loyalty: 100, store: Stock::default(), name: String::new() });
+            st.buildings.insert(id, Building { id, kind: BuildingKind::MissileSilo, owner: p, hex: spot, slot: 0, hp: 25, pop: 0, loyalty: 100, store: Stock::default(), name: String::new(), rally: None, produce: None });
             st.map.get_mut(spot).unwrap().slots[0] = Slot::Building(id);
         }
         if st.map.dist(a, b) <= NUKE_RANGE {

@@ -12,6 +12,7 @@ pub mod hex;
 pub mod logistics;
 pub mod map;
 pub mod navy;
+pub mod planning;
 pub mod population;
 pub mod protocol;
 pub mod research;
