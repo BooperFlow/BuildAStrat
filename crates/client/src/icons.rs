@@ -194,6 +194,15 @@ pub fn building_icon(kind: BuildingKind, center: Vec2, s: f32) {
                 }
             }
         }
+        BuildingKind::RailStation => {
+            // здание вокзала с часами и рельсы
+            p.rect(-0.8, -0.35, 1.6, 0.75, c(196, 160, 120));
+            p.tri((-0.9, -0.35), (0.0, -0.8), (0.9, -0.35), c(130, 80, 60));
+            p.circle(0.0, -0.45, 0.16, c(240, 235, 220));
+            p.rect(-0.25, 0.0, 0.5, 0.4, c(90, 70, 55));
+            p.rect(-0.95, 0.6, 1.9, 0.08, c(80, 80, 85));
+            p.rect(-0.95, 0.78, 1.9, 0.08, c(80, 80, 85));
+        }
         BuildingKind::Warehouse => {
             // ангар с воротами и ящиками
             p.quad((-0.85, 0.6), (0.85, 0.6), (0.85, -0.2), (-0.85, -0.2), c(170, 150, 120));
@@ -664,5 +673,37 @@ pub fn deposit_icon(d: buildastrat_core::defs::Deposit, center: Vec2, s: f32) {
             p.circle(0.0, -0.2, 0.3, c(30, 30, 34));
         }
         Deposit::Uranium => trefoil(center, s * 0.6, c(160, 230, 60), c(25, 30, 20)),
+    }
+}
+
+/// Значок товара в квадрате ±s: что везут грузовик, поезд или корабль.
+pub fn material_icon(m: buildastrat_core::defs::Material, center: Vec2, s: f32) {
+    use buildastrat_core::defs::Material;
+    let p = P { c: center, s };
+    match m {
+        Material::Food => res_icon(Res::Food, center, s),
+        Material::Steel => res_icon(Res::Steel, center, s),
+        Material::Ore => {
+            // куски руды
+            p.circle(-0.35, 0.25, 0.42, c(150, 85, 60));
+            p.circle(0.35, 0.3, 0.38, c(125, 70, 50));
+            p.circle(0.0, -0.3, 0.42, c(175, 100, 70));
+        }
+        Material::Coal => {
+            p.circle(-0.35, 0.25, 0.42, c(40, 40, 44));
+            p.circle(0.35, 0.3, 0.38, c(25, 25, 28));
+            p.circle(0.0, -0.3, 0.42, c(60, 60, 66));
+        }
+        Material::Uranium => {
+            // бочка с жёлто-зелёной полосой
+            p.rect(-0.5, -0.7, 1.0, 1.4, c(70, 80, 60));
+            p.rect(-0.5, -0.15, 1.0, 0.3, c(200, 220, 60));
+        }
+        Material::Equipment => {
+            // ящик снаряжения
+            p.rect(-0.7, -0.6, 1.4, 1.2, c(110, 120, 70));
+            p.line((-0.7, -0.6), (0.7, 0.6), 0.12, c(70, 78, 45));
+            p.line((-0.7, 0.6), (0.7, -0.6), 0.12, c(70, 78, 45));
+        }
     }
 }

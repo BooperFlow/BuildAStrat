@@ -1118,7 +1118,8 @@ impl App {
                     self.show_tech = false;
                 }
                 self.tool = t;
-                if t.is_some() {
+                // самолёты базы: панель аэродрома остаётся, чтобы переключаться между ними
+                if t.is_some() && !matches!(t, Some(Tool::AirMission(_) | Tool::Rebase(_))) {
                     self.selection = Selection::None;
                     // на телефоне шторка закрывается, чтобы открыть карту для постройки
                     if crate::gfx::compact() {

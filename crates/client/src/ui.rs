@@ -522,7 +522,7 @@ impl App {
                 let mut v = vec![Item::Head("Добыча и заводы")];
                 v.extend(bs(&[B::Mine, B::SteelMill, B::MilitaryFactory, B::OilWell, B::Refinery, B::WaterPump]));
                 v.push(Item::Head("Логистика"));
-                v.extend(bs(&[B::Warehouse]));
+                v.extend(bs(&[B::Warehouse, B::RailStation]));
                 v
             }
             3 => {
@@ -702,6 +702,7 @@ impl App {
                         Requirement::River => tip.push(("Требует: река в клетке".into(), WATER)),
                         Requirement::Windy => tip.push(("Требует: холмы или побережье".into(), TEXT)),
                         Requirement::Downtown => tip.push(("Требует: центр города — рядом с мэрией или городом".into(), GILT)),
+                        Requirement::OnRail => tip.push(("Требует: железная дорога в клетке".into(), TEXT)),
                         Requirement::None => {}
                     }
                     if d.workers > 0 {
@@ -1528,8 +1529,13 @@ impl App {
             let rb = Rect::new(pr.x + pr.w + 2.0, pr.y, 30.0, 30.0);
             fr.rects.push(Rect::new(pr.x, pr.y, w, 30.0));
             let label = format!("{} {}/{}", p.kind.def().name, p.hp, p.kind.def().hp);
+            let active = self.tool == Some(Tool::AirMission(*pid));
             if self.gfx.button_sized(pr, &label, !p.attacked, 12) {
-                fr.actions.push(Action::Tool(Some(Tool::AirMission(*pid))));
+                // повторное нажатие — отменить вылет
+                fr.actions.push(Action::Tool(if active { None } else { Some(Tool::AirMission(*pid)) }));
+            }
+            if active || self.tool == Some(Tool::Rebase(*pid)) {
+                draw_rectangle_lines(pr.x - 2.0, pr.y - 2.0, w + 4.0, 34.0, 2.5, GILT);
             }
             if pr.contains(mouse()) {
                 fr.tooltip = vec![
@@ -1539,7 +1545,8 @@ impl App {
                 ];
             }
             if self.gfx.button_sized(rb, "⇄", true, 14) {
-                fr.actions.push(Action::Tool(Some(Tool::Rebase(*pid))));
+                let on = self.tool == Some(Tool::Rebase(*pid));
+                fr.actions.push(Action::Tool(if on { None } else { Some(Tool::Rebase(*pid)) }));
             }
             if rb.contains(mouse()) {
                 fr.tooltip = vec![("Перебазировать на другой аэродром или авианосец".into(), TEXT)];

@@ -27,11 +27,20 @@ struct Stats {
     curve: Vec<(u32, i64, i64, usize)>,
     /// В конце: (знает «Бронетехнику», топливо, снаряжение, наука в ход) по державам.
     end: Vec<(bool, i64, i64, i64)>,
+    /// Высадки с моря: (юнит, ход высадки).
+    landings: std::collections::BTreeSet<(u32, u32)>,
 }
 
 fn play(seed: u64, players: usize, max_turns: u32, size: MapSize) -> Stats {
+    play_on(seed, players, max_turns, size, None)
+}
+
+fn play_on(seed: u64, players: usize, max_turns: u32, size: MapSize, world: Option<WorldType>) -> Stats {
     let setups = (0..players).map(|i| PlayerSetup::ai(format!("bot{i}"))).collect();
-    let cfg = GameConfig { players: setups, ..GameConfig::new(size, seed, vec![]) };
+    let mut cfg = GameConfig { players: setups, ..GameConfig::new(size, seed, vec![]) };
+    if let Some(w) = world {
+        cfg.gen.world = w;
+    }
     let mut st = GameState::new(&cfg);
     let mut s = Stats::default();
     let mut leader30 = None;
@@ -55,6 +64,7 @@ fn play(seed: u64, players: usize, max_turns: u32, size: MapSize) -> Stats {
                 _ => {}
             }
         }
+        s.landings.extend(st.units.values().filter(|u| u.landed > 0).map(|u| (u.id, u.landed)));
         if st.turn >= 25 * (s.curve.len() as u32 + 1) {
             let alive: Vec<_> = st.players.iter().filter(|p| !p.defeated).collect();
             let n = alive.len().max(1) as i64;
@@ -134,4 +144,85 @@ fn report() {
     let never_b: Vec<String> = BuildingKind::SHOP.iter().map(|k| format!("{k:?}")).filter(|k| !built.contains_key(k)).collect();
     println!("ни разу не куплены: {never_u:?}");
     println!("ни разу не построены: {never_b:?}");
+}
+
+/// Островные карты: строят ли боты флот и высаживают ли десанты.
+/// `cargo test -p buildastrat-core --release --test sim -- --ignored --nocapture islands`
+#[test]
+#[ignore]
+fn islands() {
+    let mut bought = std::collections::BTreeMap::<String, u32>::new();
+    let mut landed = 0;
+    for (seed, n, w) in [(1, 2, WorldType::Continents), (2, 3, WorldType::Continents), (3, 2, WorldType::Archipelago), (4, 3, WorldType::Archipelago)] {
+        let s = play_on(seed, n, 120, MapSize::Medium, Some(w));
+        println!("seed {seed}, {n} ботов, {w:?}: ходов {}, войн {}, итог {:?}, высадок {}", s.turns, s.wars, s.outcome, s.landings.len());
+        for (k, v) in &s.bought {
+            *bought.entry(k.clone()).or_default() += v;
+        }
+        landed += s.landings.len();
+    }
+    println!("куплено: {bought:?}\nвысадок всего: {landed}");
+}
+
+/// Две державы на разных островах воюют с 20-го хода: дойдёт ли до морского десанта.
+/// `cargo test -p buildastrat-core --release --test sim -- --ignored --nocapture overseas_war`
+#[test]
+#[ignore]
+fn overseas_war() {
+    let mut total = 0;
+    let mut games = 0;
+    for seed in 1..60 {
+        let setups = (0..2).map(|i| PlayerSetup::ai(format!("bot{i}"))).collect();
+        let mut cfg = GameConfig { players: setups, ..GameConfig::new(MapSize::Medium, seed, vec![]) };
+        cfg.gen.world = WorldType::Archipelago;
+        let mut st = GameState::new(&cfg);
+        // столицы на разных берегах: по суше не дойти
+        let (a, b) = (st.players[0].city_hall, st.players[1].city_hall);
+        let mut seen = std::collections::BTreeSet::from([a]);
+        let mut q = vec![a];
+        while let Some(h) = q.pop() {
+            for n in h.neighbors() {
+                let n = st.map.canon(n);
+                if st.map.get(n).is_some_and(|t| t.terrain.move_cost().is_some()) && seen.insert(n) {
+                    q.push(n);
+                }
+            }
+        }
+        let overseas = !seen.contains(&b);
+        games += 1;
+        let mut landings = std::collections::BTreeSet::new();
+        let mut transports = 0;
+        let mut injected = false;
+        for _ in 0..450 {
+            if st.turn >= 20 && !injected {
+                injected = true;
+                // ускорить: флот уже открыт, казна полна
+                for pl in st.players.iter_mut() {
+                    pl.techs.extend([tech::Tech::Electrification, tech::Tech::Shipbuilding, tech::Tech::MilitaryScience, tech::Tech::NavalWarfare]);
+                    pl.money += 3000;
+                    pl.stock.steel += 300;
+                }
+                let r = st.apply(0, &Command::DeclareWar { on: 1, force: true });
+                let _ = r;
+            }
+            for e in st.run_ai() {
+                if matches!(e, GameEvent::UnitBought { kind: UnitKind::Transport, .. }) {
+                    transports += 1;
+                }
+            }
+            landings.extend(st.units.values().filter(|u| u.landed > 0).map(|u| (u.id, u.landed)));
+            if st.is_over() || st.turn >= 150 {
+                break;
+            }
+            if !st.bots_phase {
+                st.apply(0, &Command::EndTurn).ok();
+            }
+        }
+        println!("seed {seed} (разные острова: {overseas}): ходов {}, война {}, транспортов {transports}, высадок {}", st.turn, st.at_war(0, 1), landings.len());
+        total += landings.len();
+        if games >= 4 {
+            break;
+        }
+    }
+    println!("партий {games}, высадок всего {total}");
 }

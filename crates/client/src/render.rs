@@ -333,17 +333,31 @@ impl App {
         }
         // разведано, но не видно сейчас — затемняем
         self.map_cache.borrow_mut().draw(&self.view, self.wrap_w, Layer::Dark);
-        // грузы в пути: грузовики и поезда (неуправляемые)
+        // мелкая логистика: товары от своих зданий на склад города и сырьё обратно на заводы
+        if detail {
+            if let (Some(v), Some(e)) = (viewer, econ) {
+                self.draw_deliveries(st, v, e, s, &visible);
+            }
+        }
+        // грузы в пути: грузовики, поезда и морские конвои (неуправляемые) со значком груза
         if detail {
             for cv in &st.convoys {
+                let fog = st.map.index(cv.hex()).map_or(0, |i| fog[i]);
+                if viewer.is_some_and(|v| v != cv.owner) && fog < 2 {
+                    continue;
+                }
                 let (a, b) = (self.hex_screen(cv.hex()), self.hex_screen(cv.next_hex()));
-                let p = a + (b - a) * cv.progress.clamp(0.0, 1.0) + lane(if cv.rail { Infra::Rail } else { Infra::Road }) * s;
+                let lane_off = if cv.sea { vec2(0.0, 0.0) } else { lane(if cv.rail { Infra::Rail } else { Infra::Road }) * s };
+                let p = a + (b - a) * cv.progress.clamp(0.0, 1.0) + lane_off;
                 let col = rgb(st.players[cv.owner as usize].color);
-                let w = if cv.rail { 0.34 } else { 0.22 };
-                draw_rectangle(p.x - w * s, p.y - 0.1 * s, w * 2.0 * s * 0.7, 0.2 * s, col);
-                draw_rectangle(p.x - w * s + w * 1.4 * s, p.y - 0.06 * s, w * 0.6 * s, 0.16 * s, shade(col, 0.6));
-                draw_circle(p.x - w * 0.6 * s, p.y + 0.12 * s, 0.05 * s, BLACK);
-                draw_circle(p.x + w * 0.6 * s, p.y + 0.12 * s, 0.05 * s, BLACK);
+                let dir = if b.x < a.x { -1.0 } else { 1.0 };
+                vehicle(if cv.sea { 2 } else if cv.rail { 1 } else { 0 }, p, dir, s, col);
+                let main = buildastrat_core::defs::Material::ALL.into_iter().max_by_key(|m| cv.cargo.get(*m));
+                if let Some(m) = main.filter(|m| cv.cargo.get(*m) > 0) {
+                    let q = p + vec2(0.0, -0.24 * s);
+                    draw_circle(q.x, q.y, 0.11 * s, Color::new(0.97, 0.95, 0.9, 0.95));
+                    material_icon(m, q, 0.075 * s);
+                }
             }
         }
         // 9. Выделение и наведение.
@@ -630,6 +644,97 @@ impl App {
         let max = u.kind.def().hp;
         if u.hp < max {
             hp_bar(p + vec2(0.0, r * 1.3), r * 1.8, u.hp as f32 / max as f32);
+        }
+    }
+}
+
+/// Транспорт с грузом: 0 — грузовик, 1 — поезд, 2 — грузовое судно; `dir` — куда смотрит.
+fn vehicle(kind: u8, p: Vec2, dir: f32, s: f32, col: Color) {
+    let x = |dx: f32| p.x + dx * dir * s;
+    let dark = shade(col, 0.55);
+    match kind {
+        0 => {
+            // кузов и кабина
+            draw_rectangle(x(-0.2).min(x(0.06)), p.y - 0.09 * s, 0.26 * s, 0.16 * s, col);
+            draw_rectangle(x(0.08).min(x(0.2)), p.y - 0.05 * s, 0.12 * s, 0.12 * s, dark);
+            draw_circle(x(-0.12), p.y + 0.09 * s, 0.045 * s, BLACK);
+            draw_circle(x(0.13), p.y + 0.09 * s, 0.045 * s, BLACK);
+        }
+        1 => {
+            // паровоз и два вагона
+            for k in 0..3 {
+                let cx = -0.34 + k as f32 * 0.25;
+                let c = if k == 2 { dark } else { col };
+                draw_rectangle(x(cx).min(x(cx + 0.21)), p.y - 0.08 * s, 0.21 * s, 0.15 * s, c);
+                draw_circle(x(cx + 0.05), p.y + 0.09 * s, 0.035 * s, BLACK);
+                draw_circle(x(cx + 0.16), p.y + 0.09 * s, 0.035 * s, BLACK);
+            }
+        }
+        _ => {
+            // корпус и надстройка
+            let (a, b, c, d) = (vec2(x(-0.3), p.y - 0.02 * s), vec2(x(0.36), p.y - 0.02 * s), vec2(x(0.26), p.y + 0.1 * s), vec2(x(-0.24), p.y + 0.1 * s));
+            draw_triangle(a, b, c, dark);
+            draw_triangle(a, c, d, dark);
+            draw_rectangle(x(-0.2).min(x(0.0)), p.y - 0.12 * s, 0.2 * s, 0.1 * s, col);
+            draw_rectangle(x(0.04).min(x(0.12)), p.y - 0.2 * s, 0.08 * s, 0.18 * s, shade(col, 0.8));
+        }
+    }
+}
+
+impl App {
+    /// Мелкая логистика своей державы: значок товара идёт от работающего здания на ближайший
+    /// склад его города (или в мэрию), а сырьё для завода — обратно. С анимациями значки
+    /// движутся, без них стоят на полпути, чтобы было видно, куда что идёт.
+    fn draw_deliveries(&self, st: &GameState, v: u8, e: &buildastrat_core::economy::EconomyReport, s: f32, visible: &[(usize, Hex, Vec2)]) {
+        use buildastrat_core::defs::Material;
+        let shown: std::collections::HashSet<Hex> = visible.iter().map(|x| x.1).collect();
+        let t = if self.settings.animations { get_time() as f32 * 0.4 } else { 0.0 };
+        let mut stores: std::collections::BTreeMap<u32, Vec<Vec2>> = Default::default();
+        for b in st.buildings.values().filter(|b| b.owner == v && b.kind == BuildingKind::Warehouse) {
+            if let Some(c) = st.city_for(v, b.hex) {
+                stores.entry(c).or_default().push(self.hex_screen(b.hex) + slot_centroid(b.slot as usize) * s);
+            }
+        }
+        let mut drawn = 0;
+        for b in st.buildings.values().filter(|b| b.owner == v && !b.kind.is_city()) {
+            if drawn > 160 {
+                break;
+            }
+            if !e.status.get(&b.id).is_some_and(|x| x.active) {
+                continue;
+            }
+            let mut goods: Vec<(Material, bool)> = b.kind.def().io.iter().map(|(m, q)| (*m, *q > 0)).collect();
+            if b.kind == BuildingKind::Mine {
+                if let Some(d) = st.map.get(b.hex).and_then(|t| t.deposit) {
+                    goods.push((d.material(), true));
+                }
+            }
+            if goods.is_empty() {
+                continue;
+            }
+            let Some(city) = st.city_for(v, b.hex) else { continue };
+            let Some(cb) = st.buildings.get(&city) else { continue };
+            if !shown.contains(&b.hex) && !shown.contains(&cb.hex) {
+                continue;
+            }
+            let from = self.hex_screen(b.hex) + slot_centroid(b.slot as usize) * s;
+            let to = stores
+                .get(&city)
+                .and_then(|w| w.iter().min_by(|a, c| a.distance(from).total_cmp(&c.distance(from))).copied())
+                .unwrap_or_else(|| self.hex_screen(cb.hex));
+            if to.distance(from) < s * 0.3 {
+                continue;
+            }
+            for (j, (m, out)) in goods.into_iter().enumerate() {
+                let seed = (b.id as f32 * 0.618 + j as f32 * 0.37).fract();
+                let k = if self.settings.animations { (t + seed).fract() } else { 0.35 + 0.3 * seed };
+                let (a, c) = if out { (from, to) } else { (to, from) };
+                let q = a + (c - a) * k;
+                draw_circle(q.x, q.y, 0.085 * s, Color::new(0.15, 0.13, 0.1, 0.55));
+                draw_circle(q.x, q.y, 0.07 * s, Color::new(0.97, 0.95, 0.9, 0.95));
+                material_icon(m, q, 0.05 * s);
+                drawn += 1;
+            }
         }
     }
 }

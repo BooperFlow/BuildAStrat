@@ -267,7 +267,7 @@ impl Infra {
             Infra::PowerLine => "Объединяет клетки в энергосеть: электростанции питают потребителей в той же сети.",
             Infra::WaterPipe => "Объединяет клетки в водосеть: насосы снабжают жильё и НПЗ.",
             Infra::OilPipe => "Доставляет сырую нефть от вышек к НПЗ.",
-            Infra::Rail => "Поезд везёт со складов городов в столицу до 40 единиц груза за раз и быстро; войска по рельсам идут вдвое быстрее, чем по дороге. Стоит сталь.",
+            Infra::Rail => "Поезд везёт со складов городов в столицу до 40 единиц груза за раз и быстро (нужен ж/д вокзал у города и у столицы); войска по рельсам идут вдвое быстрее, чем по дороге. Стоит сталь.",
         }
     }
 }
@@ -324,6 +324,8 @@ pub enum BuildingKind {
     Barracks,
     /// Панельный дом.
     PanelBlock,
+    /// Железнодорожный вокзал: без него поезда не ходят.
+    RailStation,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -343,6 +345,8 @@ pub enum Requirement {
     River,
     /// Ветрено: холмы или побережье.
     Windy,
+    /// На железной дороге.
+    OnRail,
 }
 
 #[derive(Debug, Clone)]
@@ -783,6 +787,18 @@ const WAREHOUSE: BuildingDef = BuildingDef {
     tech: None,
     ..BASE
 };
+const RAIL_STATION: BuildingDef = BuildingDef {
+    name: "Ж/д вокзал",
+    desc: "Погрузка товаров в поезда. Товары города едут в столицу поездом, только если вокзал есть и у этого города, и у столицы; иначе — грузовиками. Ставится на железной дороге в зоне города.",
+    cost: 60,
+    hp: 16,
+    priority: 6,
+    workers: 2,
+    steel: 15,
+    req: Requirement::OnRail,
+    tech: None,
+    ..BASE
+};
 const OFFICE: BuildingDef = BuildingDef {
     name: "Бизнес-центр",
     desc: "Офисная высотка в центре города: крупный доход, но много электричества. Только рядом с мэрией или городом.",
@@ -877,7 +893,7 @@ const MILITARY_BASE: BuildingDef = BuildingDef {
 
 impl BuildingKind {
     /// Что продаётся в магазине.
-    pub const SHOP: [BuildingKind; 34] = [
+    pub const SHOP: [BuildingKind; 35] = [
         BuildingKind::Barracks,
         BuildingKind::PanelBlock,
         BuildingKind::University,
@@ -888,6 +904,7 @@ impl BuildingKind {
         BuildingKind::Chp,
         BuildingKind::WindPlant,
         BuildingKind::Warehouse,
+        BuildingKind::RailStation,
         BuildingKind::Housing,
         BuildingKind::Skyscraper,
         BuildingKind::Farm,
@@ -960,6 +977,7 @@ impl BuildingKind {
             BuildingKind::Abm => &ABM,
             BuildingKind::Bunker => &BUNKER,
             BuildingKind::Warehouse => &WAREHOUSE,
+            BuildingKind::RailStation => &RAIL_STATION,
             BuildingKind::HydroDam => &HYDRO_DAM,
             BuildingKind::Chp => &CHP,
             BuildingKind::WindPlant => &WIND_PLANT,

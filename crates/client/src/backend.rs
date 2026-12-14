@@ -150,6 +150,12 @@ impl Backend {
     pub fn viewer(&self) -> Option<u8> {
         match self {
             Backend::Local { state, .. } if state.is_realtime() => Some(state.players.iter().position(|p| !p.ai).unwrap_or(0) as u8),
+            // во время хода ботов (и если партия кончилась на ходу бота) смотрим глазами человека:
+            // иначе капитуляция врага на его ходу показала бы «Поражение»
+            Backend::Local { state, .. } if state.players.get(state.current as usize).is_some_and(|p| p.ai) => {
+                let human = |alive: bool| state.players.iter().position(|p| !p.ai && (!alive || !p.defeated));
+                Some(human(true).or_else(|| human(false)).unwrap_or(state.current as usize) as u8)
+            }
             Backend::Local { state, .. } => Some(state.current),
             Backend::Net(n) => n.me,
         }

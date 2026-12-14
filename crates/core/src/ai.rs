@@ -210,14 +210,15 @@ fn navy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
     }
     let money = st.players[p as usize].money;
     let at_war = st.players.iter().any(|e| !e.defeated && may_attack(st, p, e.id));
-    let sea = |st: &GameState, h: Hex| on_sea(st, h);
+    // у мелководья: катера и десантные корабли по океану не ходят
+    let sea = |st: &GameState, h: Hex| on_sea(st, h) && h.neighbors().into_iter().any(|n| st.map.get(st.map.canon(n)).is_some_and(|t| t.terrain == crate::defs::Terrain::Water));
     if count(st, p, BuildingKind::Port) == 0 && money > 200 {
-        try_build_where(st, p, BuildingKind::Port, money - 100, ev, &sea);
+        try_build_by_cities(st, p, BuildingKind::Port, money - 100, ev, &sea);
     }
     if count(st, p, BuildingKind::Shipyard) == 0 {
         let money = st.players[p as usize].money;
         if (at_war || st.turn >= 30) && money > 200 && count(st, p, BuildingKind::MilitaryBase) > 0 {
-            try_build_where(st, p, BuildingKind::Shipyard, money - 60, ev, &sea);
+            try_build_by_cities(st, p, BuildingKind::Shipyard, money - 60, ev, &sea);
         }
         return;
     }
@@ -236,8 +237,23 @@ fn navy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
         }
     }
 
-    // действия
+    // десантные корабли — когда до врага не дойти по суше
     let view = perceived(st, p);
+    let plan = landing_plan(st, &view, p);
+    let transports = st.units.values().filter(|u| u.owner == p && u.kind == UnitKind::Transport).count();
+    if plan.is_some() && land >= 6 && transports < 2 && st.players[p as usize].money >= st.unit_cost(p, UnitKind::Transport) + 60 {
+        let yards: Vec<Hex> = st.buildings.values().filter(|b| b.owner == p && b.kind == BuildingKind::Shipyard).map(|b| b.hex).collect();
+        let spot = yards.iter().flat_map(|h| h.range(1)).flat_map(|h| (0..6).map(move |k| (h, k))).find(|&(h, k)| st.check_buy_unit(p, UnitKind::Transport, h, k).is_ok());
+        if let Some((h, k)) = spot {
+            exec(st, p, Command::BuyUnit { kind: UnitKind::Transport, hex: h, slot: k as u8 }, ev);
+        }
+    }
+    match plan {
+        Some((rally, beach)) => landings(st, &view, p, rally, beach, ev),
+        None => bring_home(st, p, ev),
+    }
+
+    // действия
     let bases: Vec<(Hex, bool)> = st.buildings.values().filter(|b| b.owner == p && matches!(b.kind, BuildingKind::Port | BuildingKind::Shipyard)).map(|b| (b.hex, b.kind == BuildingKind::Port)).collect();
     let supplied = |h: Hex| bases.iter().any(|(b, _)| view.map.dist(*b, h) <= NAVAL_RANGE - 2);
     let ships: Vec<u32> = st.units.values().filter(|u| u.owner == p && u.kind.def().naval && u.kind.def().atk > 0 && u.kind != UnitKind::Ssbn).map(|u| u.id).collect();
@@ -288,6 +304,134 @@ fn navy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
         }
         if !attack_best(st, p, id, false, ev) && !moved {
             attack_best(st, p, id, true, ev);
+        }
+    }
+}
+
+/// Морской десант: верфь, откуда по мелководью можно дойти до берега у цели наступления,
+/// и сам берег. План есть, если по суше до цели не дойти или морем заметно быстрее
+/// (с учётом посадки и высадки).
+fn landing_plan(st: &GameState, view: &GameState, p: PlayerId) -> Option<(Hex, Hex)> {
+    let target = war_target(st, view, p)?;
+    let land = dist_field(st, target);
+    let by_land = land.get(&st.players[p as usize].city_hall).copied();
+    if by_land.is_some_and(|c| c < 24) {
+        return None;
+    }
+    let mut yards: Vec<Hex> = st.buildings.values().filter(|b| b.owner == p && b.kind == BuildingKind::Shipyard).map(|b| b.hex).collect();
+    yards.sort();
+    for yard in yards {
+        let sea = water_field(st, yard, false);
+        let beach = land
+            .iter()
+            .filter(|(h, _)| h.neighbors().into_iter().any(|n| sea.contains_key(&st.map.canon(n))))
+            .filter(|(h, _)| !view.has_enemy_unit(**h, p) && (0..6).any(|k| st.slot(**h, k) == Some(Slot::Empty)))
+            // не высаживаться прямо под стволы
+            .map(|(h, d)| (d + if view.units.values().any(|e| e.owner != p && e.kind.def().atk > 0 && st.at_war(p, e.owner) && st.map.dist(e.hex, *h) <= 1) { 6 } else { 0 }, *h))
+            .min();
+        if let Some((_, b)) = beach {
+            // ходов морем: пехота ~4 очка хода по суше, корабль ~3 клетки воды за ход
+            let steps = b.neighbors().into_iter().filter_map(|n| sea.get(&st.map.canon(n)).copied()).min().unwrap_or(0);
+            let by_sea = land[&b] / 4 + steps / 3 + 3;
+            if by_land.is_none_or(|c| c / 4 > by_sea) {
+                return Some((yard, b));
+            }
+        }
+    }
+    None
+}
+
+/// Провести корабль по воде к `goal` (к воде у берегового `goal`).
+fn sail_toward(st: &mut GameState, p: PlayerId, id: u32, goal: Hex, fields: &mut BTreeMap<(Hex, bool), BTreeMap<Hex, i32>>, ev: &mut Vec<GameEvent>) -> bool {
+    use crate::defs::Terrain;
+    let deep = st.units[&id].kind.def().deep;
+    let field = fields.entry((goal, deep)).or_insert_with(|| water_field(st, goal, deep));
+    let fd = |h: &Hex| field.get(h).copied().unwrap_or(10_000 + st.map.dist(*h, goal));
+    let here = fd(&st.units[&id].hex);
+    let best = st
+        .reachable(id)
+        .iter()
+        .filter(|(h, _)| st.map.get(**h).is_some_and(|t| t.terrain == Terrain::Water || (deep && t.terrain == Terrain::Ocean)))
+        .filter_map(|(&h, &cost)| (0..6u8).find(|&k| st.slot(h, k as usize) == Some(Slot::Empty)).map(|k| (fd(&h), cost, h, k)))
+        .min();
+    match best {
+        Some((d, _, h, k)) if d < here => exec(st, p, Command::MoveUnit { unit: id, hex: h, slot: k }, ev),
+        _ => false,
+    }
+}
+
+/// Десантные корабли: у верфи берут на борт войска, которым до врага не дойти по суше,
+/// полные (или когда больше некого ждать) идут к берегу и высаживают их.
+fn landings(st: &mut GameState, view: &GameState, p: PlayerId, rally: Hex, beach: Hex, ev: &mut Vec<GameEvent>) {
+    let target_land = dist_field(st, beach);
+    let mut fields = BTreeMap::new();
+    let ids: Vec<u32> = st.units.values().filter(|u| u.owner == p && u.kind == UnitKind::Transport).map(|u| u.id).collect();
+    // войска, которые ждут переправы: на нашем берегу, у верфи
+    let waiting = |st: &GameState, at: Hex, r: i32| -> Vec<u32> {
+        st.units
+            .values()
+            .filter(|c| c.owner == p && c.aboard.is_none() && !c.kind.def().naval && !c.kind.def().air && c.kind.def().atk > 0 && c.kind != UnitKind::Settlers && st.map.dist(c.hex, at) <= r && st.map.dist(c.hex, beach) > 2)
+            .map(|c| c.id)
+            .collect()
+    };
+    for id in ids {
+        let Some(u) = st.units.get(&id).cloned() else { continue };
+        let cap = u.kind.def().capacity;
+        if u.cargo.is_empty() && u.hp * 2 < u.kind.def().hp {
+            sail_toward(st, p, id, rally, &mut fields, ev);
+            continue;
+        }
+        // посадка у верфи, не оголяя оборону
+        if u.cargo.len() < cap && st.map.dist(u.hex, rally) <= 2 {
+            let ashore = st.units.values().filter(|c| c.owner == p && c.aboard.is_none() && !c.kind.def().naval && !c.kind.def().air && c.kind.def().atk > 0).count();
+            let spare = ashore.saturating_sub(2 + ashore / 4);
+            for c in waiting(st, u.hex, 1).into_iter().take((cap - u.cargo.len()).min(spare)) {
+                if st.units[&c].moves > 0 {
+                    exec(st, p, Command::Embark { unit: c, transport: id }, ev);
+                }
+            }
+        }
+        let u = st.units[&id].clone();
+        let sail = u.cargo.len() >= cap || (!u.cargo.is_empty() && waiting(st, rally, 3).is_empty());
+            if !sail {
+            if st.map.dist(u.hex, rally) > 1 {
+                sail_toward(st, p, id, rally, &mut fields, ev);
+            }
+            continue;
+        }
+        if st.map.dist(u.hex, beach) > 1 {
+            sail_toward(st, p, id, beach, &mut fields, ev);
+        }
+        // высадка: на берег или на соседнюю сушу того же берега
+        let at = st.units[&id].hex;
+        if st.map.dist(at, beach) <= 1 {
+            let spots: Vec<Hex> = std::iter::once(beach).chain(at.neighbors().into_iter().map(|n| st.map.canon(n)).filter(|h| target_land.contains_key(h))).collect();
+            for c in st.units[&id].cargo.clone() {
+                let spot = spots.iter().flat_map(|h| (0..6).map(move |k| (*h, k))).find(|&(h, k)| st.check_disembark(p, c, h, k).is_ok() && !view.has_enemy_unit(h, p));
+                if let Some((h, k)) = spot {
+                    exec(st, p, Command::Disembark { unit: c, hex: h, slot: k as u8 }, ev);
+                }
+            }
+        }
+    }
+}
+
+/// Десанта больше нет (мир или цель ушла): гружёные корабли везут войска к своей верфи и высаживают.
+fn bring_home(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
+    let mut fields = BTreeMap::new();
+    let ids: Vec<u32> = st.units.values().filter(|u| u.owner == p && !u.cargo.is_empty() && u.kind.def().capacity > 0).map(|u| u.id).collect();
+    for id in ids {
+        let at = st.units[&id].hex;
+        let Some(yard) = st.buildings.values().filter(|b| b.owner == p && b.kind == BuildingKind::Shipyard).map(|b| (st.map.dist(b.hex, at), b.hex)).min().map(|x| x.1) else { continue };
+        if st.map.dist(at, yard) > 1 {
+            sail_toward(st, p, id, yard, &mut fields, ev);
+        }
+        let at = st.units[&id].hex;
+        for c in st.units[&id].cargo.clone() {
+            let spot = at.range(1).map(|h| st.map.canon(h)).flat_map(|h| (0..6).map(move |k| (h, k))).find(|&(h, k)| st.in_reach(p, h) && st.check_disembark(p, c, h, k).is_ok());
+            if let Some((h, k)) = spot {
+                exec(st, p, Command::Disembark { unit: c, hex: h, slot: k as u8 }, ev);
+            }
         }
     }
 }
@@ -345,6 +489,18 @@ fn logistics(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
     }
     let seat_hex = st.players[p as usize].city_hall;
     let towns: Vec<u32> = st.cities_of(p).iter().filter(|c| Some(c.id) != seat).map(|c| c.id).collect();
+    // вокзалы: у столицы и у городов, куда уже проложены рельсы
+    for c in seat.into_iter().chain(towns.iter().copied()) {
+        let ch = st.buildings[&c].hex;
+        let railed = Some(c) == seat || st.link_path(p, ch, seat_hex, true).is_some();
+        if railed && !st.has_station(p, c) && st.players[p as usize].money > BuildingKind::RailStation.def().cost + 150 {
+            // на рельсах в зоне города, ближе к центру (рельсы уже связаны со столицей)
+            let spot = ch.range(3).map(|h| st.map.canon(h)).filter(|h| st.city_for(p, *h) == Some(c)).flat_map(|h| (0..6).map(move |k| (h, k))).filter(|&(h, k)| st.check_build(p, BuildingKind::RailStation, h, k).is_ok()).min_by_key(|&(h, k)| (st.map.dist(h, ch), h, k));
+            if let Some((h, k)) = spot {
+                exec(st, p, Command::PlaceBuilding { kind: BuildingKind::RailStation, hex: h, slot: k as u8 }, ev);
+            }
+        }
+    }
     for c in towns {
         if st.city_link(p, c) != Some(false) {
             continue;
@@ -738,7 +894,9 @@ fn research(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
     let mut order = order.to_vec();
     if coastal(st, p) {
         let at = order.iter().position(|t| *t == Motorization).map_or(order.len(), |i| i + 1);
-        order.splice(at..at, [Shipbuilding, NavalWarfare]);
+        order.insert(at, NavalWarfare);
+        let at = order.iter().position(|t| *t == PowerSystems).map_or(0, |i| i + 1);
+        order.insert(at, Shipbuilding);
         let at = order.iter().position(|t| *t == ModernArmor).unwrap_or(order.len());
         order.insert(at, HeavyNavy);
     }
@@ -878,6 +1036,15 @@ fn mine_on(st: &GameState, p: PlayerId, dep: crate::defs::Deposit) -> usize {
 fn try_build_where(st: &mut GameState, p: PlayerId, kind: BuildingKind, budget: i64, ev: &mut Vec<GameEvent>, ok: &dyn Fn(&GameState, Hex) -> bool) -> bool {
     let home = st.players[p as usize].city_hall;
     try_build_at(st, p, kind, budget, ev, home, ok)
+}
+
+/// Построить у любого своего города (сначала у столицы): берег может быть не у мэрии.
+fn try_build_by_cities(st: &mut GameState, p: PlayerId, kind: BuildingKind, budget: i64, ev: &mut Vec<GameEvent>, ok: &dyn Fn(&GameState, Hex) -> bool) -> bool {
+    let seat = st.players[p as usize].city_hall;
+    let mut cities: Vec<Hex> = st.buildings.values().filter(|b| b.owner == p && b.kind.is_city()).map(|b| b.hex).collect();
+    cities.sort_by_key(|h| (*h != seat, *h));
+    cities.dedup();
+    cities.into_iter().any(|c| try_build_at(st, p, kind, budget, ev, c, ok))
 }
 
 fn try_build_at(st: &mut GameState, p: PlayerId, kind: BuildingKind, budget: i64, ev: &mut Vec<GameEvent>, home: Hex, ok: &dyn Fn(&GameState, Hex) -> bool) -> bool {
@@ -1101,6 +1268,27 @@ fn pick_unit(st: &GameState, view: &GameState, p: PlayerId, have: usize) -> Unit
     }
 }
 
+/// Цель наступления: ближайшая столица (или временная) противника, с которым готовы воевать;
+/// у правительства в изгнании — ближайший его отряд.
+fn war_target(st: &GameState, view: &GameState, p: PlayerId) -> Option<Hex> {
+    let home = st.players[p as usize].city_hall;
+    st
+        .players
+        .iter()
+        .filter(|e| !e.defeated && may_attack(st, p, e.id))
+        .map(|e| {
+            // столица (или временная) противника; правительство в изгнании — ближайший его отряд
+            let seat = if st.buildings.values().any(|b| b.owner == e.id && b.kind.is_city()) {
+                e.city_hall
+            } else {
+                view.units.values().filter(|u| u.owner == e.id).map(|u| (st.map.dist(u.hex, home), u.hex)).min().map_or(e.city_hall, |x| x.1)
+            };
+            (st.map.dist(seat, home), seat)
+        })
+        .min()
+        .map(|x| x.1)
+}
+
 fn military(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
     let home = st.players[p as usize].city_hall;
     let view = perceived(st, p);
@@ -1140,24 +1328,12 @@ fn military(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
     }
 
     // действия
-    let ids: Vec<u32> = st.units.values().filter(|u| u.owner == p && !u.kind.def().air && !u.kind.def().naval).map(|u| u.id).collect();
+    let ids: Vec<u32> = st.units.values().filter(|u| u.owner == p && !u.kind.def().air && !u.kind.def().naval && u.aboard.is_none()).map(|u| u.id).collect();
     let defenders = 1 + ids.len() / 4;
     // цель наступления — только противник, с которым готовы воевать
-    let war_target = st
-        .players
-        .iter()
-        .filter(|e| !e.defeated && may_attack(st, p, e.id))
-        .map(|e| {
-            // столица (или временная) противника; правительство в изгнании — ближайший его отряд
-            let seat = if st.buildings.values().any(|b| b.owner == e.id && b.kind.is_city()) {
-                e.city_hall
-            } else {
-                view.units.values().filter(|u| u.owner == e.id).map(|u| (st.map.dist(u.hex, home), u.hex)).min().map_or(e.city_hall, |x| x.1)
-            };
-            (st.map.dist(seat, home), seat)
-        })
-        .min()
-        .map(|x| x.1);
+    let war_target = war_target(st, &view, p);
+    let rally = landing_plan(st, &view, p).map(|x| x.0);
+    let sealift = st.units.values().any(|u| u.owner == p && u.kind == UnitKind::Transport);
     let mut fields: BTreeMap<Hex, BTreeMap<Hex, i32>> = BTreeMap::new();
     for (n, id) in ids.into_iter().enumerate() {
         if !st.units.contains_key(&id) || st.winner.is_some() {
@@ -1197,7 +1373,13 @@ fn military(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
         } else if n < defenders {
             home
         } else if let Some(t) = war_target {
-            t
+            // за морем: к верфи, где ждут десантные корабли
+            let field = fields.entry(t).or_insert_with(|| dist_field(st, t));
+            // каждый третий из ударной группы — в десант, если есть на чём плыть
+            match rally {
+                Some(r) if !field.contains_key(&u.hex) || (sealift && n % 3 == 0 && st.map.dist(u.hex, r) < st.map.dist(u.hex, t)) => r,
+                _ => t,
+            }
         } else {
             // мирное время: держаться у своих городов
             home

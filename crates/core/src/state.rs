@@ -883,6 +883,7 @@ impl GameState {
                 return Err("Нужна плодородная земля: равнина, степь, река или пустыня с водопроводом (орошение)".into())
             }
             Requirement::River if !t.river => return Err("Только на реке".into()),
+            Requirement::OnRail if !t.has(Infra::Rail) => return Err("Только на железной дороге".into()),
             Requirement::Windy if !(t.terrain == Terrain::Hills || self.map.coastal(hex)) => return Err("Нужен ветер: холмы или побережье".into()),
             Requirement::Downtown if !self.buildings.values().any(|b| b.owner == player && b.kind.is_city() && self.map.dist(b.hex, hex) <= 1) => {
                 return Err("Только в центре: рядом с мэрией или городом".into())

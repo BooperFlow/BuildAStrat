@@ -72,6 +72,16 @@ impl GameState {
         self.buildings.values().filter(|b| b.owner == p && b.kind == BuildingKind::Warehouse && self.city_for(p, b.hex) == Some(city)).count() as i64
     }
 
+    /// Ж/д вокзал в зоне города.
+    pub fn has_station(&self, p: PlayerId, city: u32) -> bool {
+        self.buildings.values().any(|b| b.owner == p && b.kind == BuildingKind::RailStation && self.city_for(p, b.hex) == Some(city))
+    }
+
+    /// Поезда из города в столицу ходят, только если вокзалы есть у обоих.
+    pub fn trains_run(&self, p: PlayerId, city: u32) -> bool {
+        self.has_station(p, city) && self.seat_city(p).is_some_and(|s| self.has_station(p, s))
+    }
+
     /// Вместимость общего склада державы (на каждый товар).
     pub fn national_cap(&self, p: PlayerId) -> i64 {
         NATIONAL_STORE + self.seat_city(p).map_or(0, |c| self.warehouses_of(p, c)) * CAPITAL_WAREHOUSE
@@ -117,7 +127,7 @@ impl GameState {
     pub fn city_link(&self, p: PlayerId, city: u32) -> Option<bool> {
         let c = self.buildings.get(&city)?;
         let seat = self.players[p as usize].city_hall;
-        if self.link_path(p, c.hex, seat, true).is_some() {
+        if self.trains_run(p, city) && self.link_path(p, c.hex, seat, true).is_some() {
             Some(true)
         } else if self.link_path(p, c.hex, seat, false).is_some() {
             Some(false)
@@ -191,7 +201,8 @@ impl GameState {
                 continue;
             }
             let mut sea = false;
-            let (path, rail) = match self.link_path(p, h, seat_hex, true) {
+            let by_rail = if self.trains_run(p, c) { self.link_path(p, h, seat_hex, true) } else { None };
+            let (path, rail) = match by_rail {
                 Some(x) => (x, true),
                 None => match self.link_path(p, h, seat_hex, false) {
                     Some(x) => (x, false),
