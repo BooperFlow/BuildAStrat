@@ -40,6 +40,7 @@ pub fn take_turn(st: &mut GameState, p: PlayerId) -> Vec<GameEvent> {
     repairs(st, p, &mut ev);
     logistics(st, p, &mut ev);
     air(st, p, &mut ev);
+    navy(st, p, &mut ev);
     upkeep_army(st, p, &mut ev);
     exec(st, p, Command::EndTurn, &mut ev);
     ev
@@ -120,6 +121,173 @@ fn air(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
             if st.air_threat(p, h).chance < 0.6 {
                 exec(st, p, Command::AirMission { unit: id, hex: h, slot: k, force: false }, ev);
             }
+        }
+    }
+}
+
+/// Открытое море у клетки: вода, из которой корабль выйдет дальше озера.
+fn open_sea(st: &GameState, h: Hex) -> bool {
+    let water = |h: Hex| st.map.get(h).is_some_and(|t| t.terrain.is_water());
+    if !water(h) {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::from([h]);
+    let mut q = VecDeque::from([h]);
+    while let Some(c) = q.pop_front() {
+        if seen.len() >= 30 {
+            return true;
+        }
+        for n in c.neighbors() {
+            let n = st.map.canon(n);
+            if water(n) && seen.insert(n) {
+                q.push_back(n);
+            }
+        }
+    }
+    false
+}
+
+/// Клетка суши у открытого моря.
+fn on_sea(st: &GameState, h: Hex) -> bool {
+    h.neighbors().into_iter().any(|n| open_sea(st, st.map.canon(n)))
+}
+
+/// У державы есть выход к открытому морю (у своих городов).
+fn coastal(st: &GameState, p: PlayerId) -> bool {
+    st.buildings.values().filter(|b| b.owner == p && b.kind.is_city()).any(|b| b.hex.range(3).any(|h| st.in_reach(p, st.map.canon(h)) && on_sea(st, st.map.canon(h))))
+}
+
+/// Расстояние по воде до `goal` (или до воды у берегового `goal`); океан — только для крупных кораблей.
+fn water_field(st: &GameState, goal: Hex, deep: bool) -> BTreeMap<Hex, i32> {
+    let ok = |h: Hex| st.map.get(h).is_some_and(|t| t.terrain == crate::defs::Terrain::Water || (deep && t.terrain == crate::defs::Terrain::Ocean));
+    let mut d = BTreeMap::new();
+    let mut q = VecDeque::new();
+    for s in std::iter::once(goal).chain(goal.neighbors().into_iter().map(|n| st.map.canon(n))) {
+        if ok(s) && !d.contains_key(&s) {
+            d.insert(s, i32::from(s != goal));
+            q.push_back(s);
+        }
+    }
+    while let Some(h) = q.pop_front() {
+        let c = d[&h];
+        for n in h.neighbors() {
+            let n = st.map.canon(n);
+            if ok(n) && !d.contains_key(&n) {
+                d.insert(n, c + 1);
+                q.push_back(n);
+            }
+        }
+    }
+    d
+}
+
+/// Какой корабль заложить: эсминцы — основа, подлодки — каждая третья, тяжёлые — когда богаты.
+fn pick_ship(st: &GameState, p: PlayerId, fleet: &[UnitKind]) -> UnitKind {
+    let pl = &st.players[p as usize];
+    let knows = |k: UnitKind| k.def().tech.is_none_or(|t| pl.knows(t));
+    let n = |k: UnitKind| fleet.iter().filter(|x| **x == k).count();
+    if knows(UnitKind::Battleship) && pl.money > 1500 && n(UnitKind::Battleship) == 0 && fleet.len() >= 3 {
+        UnitKind::Battleship
+    } else if knows(UnitKind::Cruiser) && pl.money > 900 && n(UnitKind::Cruiser) * 3 < fleet.len() {
+        UnitKind::Cruiser
+    } else if knows(UnitKind::Submarine) && n(UnitKind::Submarine) * 3 < fleet.len() {
+        UnitKind::Submarine
+    } else if knows(UnitKind::Destroyer) {
+        UnitKind::Destroyer
+    } else {
+        UnitKind::PatrolBoat
+    }
+}
+
+/// Флот: порт и верфь на открытом море, корабли по средствам и по размеру армии;
+/// в войну — охота на чужие корабли, блокада портов и обстрел берега в пределах
+/// снабжения, повреждённые возвращаются к своему порту.
+fn navy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
+    use crate::defs::Terrain;
+    use crate::navy::NAVAL_RANGE;
+    if !st.players[p as usize].knows(crate::tech::Tech::Shipbuilding) || !coastal(st, p) {
+        return;
+    }
+    let money = st.players[p as usize].money;
+    let at_war = st.players.iter().any(|e| !e.defeated && may_attack(st, p, e.id));
+    let sea = |st: &GameState, h: Hex| on_sea(st, h);
+    if count(st, p, BuildingKind::Port) == 0 && money > 200 {
+        try_build_where(st, p, BuildingKind::Port, money - 100, ev, &sea);
+    }
+    if count(st, p, BuildingKind::Shipyard) == 0 {
+        let money = st.players[p as usize].money;
+        if (at_war || st.turn >= 30) && money > 200 && count(st, p, BuildingKind::MilitaryBase) > 0 {
+            try_build_where(st, p, BuildingKind::Shipyard, money - 60, ev, &sea);
+        }
+        return;
+    }
+    // закупка: флот не больше трети армии
+    let land = st.units.values().filter(|u| u.owner == p && !u.kind.def().naval && !u.kind.def().air && u.kind.def().atk > 0).count();
+    let fleet: Vec<UnitKind> = st.units.values().filter(|u| u.owner == p && u.kind.def().naval && u.kind.def().atk > 0).map(|u| u.kind).collect();
+    let want = if at_war { 2 + st.turn as usize / 30 } else { 1 + st.turn as usize / 50 }.min(6).min(1 + land / 3);
+    if fleet.len() < want {
+        let kind = pick_ship(st, p, &fleet);
+        let yards: Vec<Hex> = st.buildings.values().filter(|b| b.owner == p && b.kind == BuildingKind::Shipyard).map(|b| b.hex).collect();
+        let spot = yards.iter().flat_map(|h| h.range(1)).flat_map(|h| (0..6).map(move |k| (h, k))).find(|&(h, k)| st.check_buy_unit(p, kind, h, k).is_ok());
+        if let Some((h, k)) = spot {
+            if st.players[p as usize].money >= st.unit_cost(p, kind) + 60 {
+                exec(st, p, Command::BuyUnit { kind, hex: h, slot: k as u8 }, ev);
+            }
+        }
+    }
+
+    // действия
+    let view = perceived(st, p);
+    let bases: Vec<(Hex, bool)> = st.buildings.values().filter(|b| b.owner == p && matches!(b.kind, BuildingKind::Port | BuildingKind::Shipyard)).map(|b| (b.hex, b.kind == BuildingKind::Port)).collect();
+    let supplied = |h: Hex| bases.iter().any(|(b, _)| view.map.dist(*b, h) <= NAVAL_RANGE - 2);
+    let ships: Vec<u32> = st.units.values().filter(|u| u.owner == p && u.kind.def().naval && u.kind.def().atk > 0 && u.kind != UnitKind::Ssbn).map(|u| u.id).collect();
+    let mut fields: BTreeMap<(Hex, bool), BTreeMap<Hex, i32>> = BTreeMap::new();
+    for id in ships {
+        if !st.units.contains_key(&id) || st.winner.is_some() {
+            continue;
+        }
+        if attack_best(st, p, id, false, ev) {
+            continue;
+        }
+        let u = st.units[&id].clone();
+        let d = u.kind.def();
+        let near = |h: Hex| st.map.dist(u.hex, h);
+        // ремонт и снабжение — у своего порта (иначе у верфи)
+        let home = bases.iter().min_by_key(|(h, port)| (!port, near(*h), *h)).map(|x| x.0).unwrap_or(u.hex);
+        let goal = if u.hp * 2 < d.hp {
+            home
+        } else if let Some(t) = view.units.values().filter(|e| e.kind.def().naval && may_attack(st, p, e.owner) && supplied(e.hex)).min_by_key(|e| (near(e.hex), e.id)).map(|e| e.hex) {
+            t
+        } else if let Some(t) = view
+            .buildings
+            .values()
+            .filter(|b| may_attack(st, p, b.owner) && supplied(b.hex) && b.hex.neighbors().into_iter().any(|n| st.map.get(st.map.canon(n)).is_some_and(|t| t.terrain.is_water())))
+            // батареи бьют на 2 клетки: обходить, если не перестреливаем
+            .filter(|b| b.kind != BuildingKind::CoastalBattery || d.range >= 3)
+            .min_by_key(|b| (!matches!(b.kind, BuildingKind::Port | BuildingKind::Shipyard), near(b.hex), b.id))
+            .map(|b| b.hex)
+        {
+            t
+        } else {
+            home
+        };
+        let field = fields.entry((goal, d.deep)).or_insert_with(|| water_field(st, goal, d.deep));
+        let fd = |h: &Hex| field.get(h).copied().unwrap_or(10_000 + st.map.dist(*h, goal));
+        let here = fd(&u.hex);
+        let reach = st.reachable(id);
+        let best = reach
+            .iter()
+            .filter(|(h, _)| st.map.get(**h).is_some_and(|t| t.terrain == Terrain::Water || (d.deep && t.terrain == Terrain::Ocean)))
+            .filter_map(|(&h, &cost)| (0..6u8).find(|&k| st.slot(h, k as usize) == Some(Slot::Empty)).map(|k| (fd(&h), cost, h, k)))
+            .min();
+        let mut moved = false;
+        if let Some((dist, _, h, k)) = best {
+            if dist < here && !(goal == home && here <= 1) {
+                moved = exec(st, p, Command::MoveUnit { unit: id, hex: h, slot: k }, ev);
+            }
+        }
+        if !attack_best(st, p, id, false, ev) && !moved {
+            attack_best(st, p, id, true, ev);
         }
     }
 }
@@ -567,13 +735,20 @@ fn research(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
         WaterSupply, MilitaryScience, OilDrilling, PowerSystems, Urbanization, HigherEducation, Fortification, Refining, Aviation, Geology, HighRise, Motorization, Services, AntiTank, MilitaryAviation, Armor, InfantryWeapons,
         Rocketry, SpecialForces, Marines, AtomicPhysics, NuclearPower, IndustrialHousing, MissileDefense, Electronics, JetAviation, ModernArmor, NavalMissiles, TacticalMissiles, EnergySaving, WindPower, Photovoltaics,
     ];
+    let mut order = order.to_vec();
+    if coastal(st, p) {
+        let at = order.iter().position(|t| *t == Motorization).map_or(order.len(), |i| i + 1);
+        order.splice(at..at, [Shipbuilding, NavalWarfare]);
+        let at = order.iter().position(|t| *t == ModernArmor).unwrap_or(order.len());
+        order.insert(at, HeavyNavy);
+    }
     // все свободные направления науки — заняты
     for _ in 0..5 {
         if st.researching(p).len() >= st.research_slots(p) {
             break;
         }
         let busy = st.researching(p);
-        let Some(t) = order.into_iter().chain(crate::tech::Tech::ALL).find(|t| st.can_research(p, *t) && !busy.contains(t)) else { break };
+        let Some(t) = order.iter().copied().chain(crate::tech::Tech::ALL).find(|t| st.can_research(p, *t) && !busy.contains(t)) else { break };
         if !exec(st, p, Command::SetResearch { tech: t }, ev) {
             break;
         }
@@ -728,8 +903,13 @@ fn try_build_at(st: &mut GameState, p: PlayerId, kind: BuildingKind, budget: i64
         if infra_cost(st, &path) + cost > budget {
             continue;
         }
+        // нефть идёт по нефтепроводу: вышка и НПЗ связаны через мэрию
+        let oil = matches!(kind, BuildingKind::OilWell | BuildingKind::Refinery);
+        if oil && !st.map.get(home).is_some_and(|t| t.has(Infra::OilPipe)) {
+            exec(st, p, Command::PlaceInfra { kind: Infra::OilPipe, hex: home }, ev);
+        }
         for hex in path.iter().rev() {
-            for k in NETS {
+            for k in NETS.into_iter().chain(oil.then_some(Infra::OilPipe)) {
                 if !st.map.get(*hex).unwrap().has(k) {
                     exec(st, p, Command::PlaceInfra { kind: k, hex: *hex }, ev);
                 }
@@ -765,6 +945,9 @@ fn economy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
         let food_net = rep.food_prod - rep.food_need;
         let can_pump = st.players[p as usize].knows(crate::tech::Tech::WaterSupply);
         let short_workers = lacks("Нет рабочих");
+        let knows_refining = st.players[p as usize].knows(crate::tech::Tech::Refining);
+        let fuel_low = st.players[p as usize].fuel < 40;
+        let oil_site = home.range(4).any(|h| st.in_reach(p, h) && st.map.get(h).is_some_and(|t| t.oil && t.slots.iter().all(|s| *s == Slot::Empty || !matches!(s, Slot::Building(_)))));
         let kind = if food_net < 2 {
             // сначала прокормить людей и армию
             if count(st, p, BuildingKind::Farm) > count(st, p, BuildingKind::Fishery) + 2 {
@@ -793,7 +976,19 @@ fn economy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
             BuildingKind::SteelMill
         } else if count(st, p, BuildingKind::MilitaryFactory) == 0 && power_free >= 2 {
             BuildingKind::MilitaryFactory
-        } else if labs < 1 + st.turn as usize / 15 && power_free >= 2 {
+        } else if count(st, p, BuildingKind::MilitaryBase) == 0 && st.turn >= 8 && st.players[p as usize].knows(crate::tech::Tech::MilitaryScience) {
+            // без базы — только пехота: база нужна рано
+            BuildingKind::MilitaryBase
+        } else if knows_refining && fuel_low && count(st, p, BuildingKind::OilWell) <= count(st, p, BuildingKind::Refinery) && oil_site {
+            // топливо для техники: вышка на нефтяной клетке, затем НПЗ
+            BuildingKind::OilWell
+        } else if knows_refining && count(st, p, BuildingKind::Refinery) < count(st, p, BuildingKind::OilWell) && power_free >= 2 {
+            BuildingKind::Refinery
+        } else if labs >= 3 && count(st, p, BuildingKind::University) == 0 && st.players[p as usize].knows(crate::tech::Tech::HigherEducation) && power_free >= 2 {
+            BuildingKind::University
+        } else if count(st, p, BuildingKind::MilitaryBase) < 2 && st.turn >= 50 && money > 400 {
+            BuildingKind::MilitaryBase
+        } else if labs < 2 + st.turn as usize / 10 && power_free >= 2 {
             BuildingKind::ResearchLab
         } else if count(st, p, BuildingKind::MilitaryBase) > 0 && count(st, p, BuildingKind::SupplyDepot) == 0 {
             BuildingKind::SupplyDepot
@@ -809,7 +1004,9 @@ fn economy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
         } else {
             BuildingKind::Housing
         };
-        let built = if kind == BuildingKind::Mine {
+        let built = if kind == BuildingKind::OilWell {
+            try_build_where(st, p, kind, money - reserve, ev, &|st, h| st.map.get(h).is_some_and(|t| t.oil))
+        } else if kind == BuildingKind::Mine {
             // рудник — на той залежи, которой не хватает
             let need = if mine_on(st, p, crate::defs::Deposit::Iron) == 0 { crate::defs::Deposit::Iron } else { crate::defs::Deposit::Coal };
             try_build_where(st, p, kind, money - reserve, ev, &|st, h| st.map.get(h).and_then(|t| t.deposit) == Some(need))
@@ -908,7 +1105,7 @@ fn military(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
     let home = st.players[p as usize].city_hall;
     let view = perceived(st, p);
     // закупка
-    let mine = st.units.values().filter(|u| u.owner == p).count();
+    let mine = st.units.values().filter(|u| u.owner == p && !u.kind.def().naval).count();
     let threatened = enemy_near(&view, p, home, 4).is_some();
     let rich = (st.players[p as usize].money / 300) as usize;
     let at_war = st.players.iter().any(|e| e.id != p && !e.defeated && (wronged_by(st, p, e.id) || (st.victory.realistic && st.at_war(p, e.id))));
@@ -943,7 +1140,7 @@ fn military(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
     }
 
     // действия
-    let ids: Vec<u32> = st.units.values().filter(|u| u.owner == p && !u.kind.def().air).map(|u| u.id).collect();
+    let ids: Vec<u32> = st.units.values().filter(|u| u.owner == p && !u.kind.def().air && !u.kind.def().naval).map(|u| u.id).collect();
     let defenders = 1 + ids.len() / 4;
     // цель наступления — только противник, с которым готовы воевать
     let war_target = st

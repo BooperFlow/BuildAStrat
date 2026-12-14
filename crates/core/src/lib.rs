@@ -2,6 +2,7 @@
 //! Используется и клиентом (локальная игра), и сервером (сетевая игра).
 
 pub mod ai;
+pub mod balance;
 pub mod air;
 pub mod army;
 pub mod command;

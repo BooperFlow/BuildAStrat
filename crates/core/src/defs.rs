@@ -345,7 +345,7 @@ pub enum Requirement {
     Windy,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct BuildingDef {
     pub name: &'static str,
     pub desc: &'static str,
@@ -914,7 +914,24 @@ impl BuildingKind {
         BuildingKind::Abm,
     ];
 
+    /// Характеристики с учётом файла баланса (`balance.json`).
     pub fn def(self) -> &'static BuildingDef {
+        static T: std::sync::OnceLock<Vec<BuildingDef>> = std::sync::OnceLock::new();
+        &T.get_or_init(|| {
+            let all: Vec<BuildingKind> = BuildingKind::SHOP.iter().copied().chain([BuildingKind::CityHall, BuildingKind::Town]).collect();
+            let n = all.iter().map(|k| *k as usize).max().unwrap_or(0) + 1;
+            let mut v: Vec<BuildingDef> = vec![BASE; n];
+            for k in all {
+                let mut d = k.base_def().clone();
+                crate::balance::apply_building(&format!("{k:?}"), &mut d);
+                v[k as usize] = d;
+            }
+            v
+        })[self as usize]
+    }
+
+    /// Характеристики из кода (до файла баланса).
+    pub fn base_def(self) -> &'static BuildingDef {
         match self {
             BuildingKind::CityHall => &CITY_HALL,
             BuildingKind::Housing => &HOUSING,
@@ -989,7 +1006,7 @@ pub enum UnitKind {
     Cruiser,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct UnitDef {
     pub name: &'static str,
     pub desc: &'static str,
@@ -1573,7 +1590,23 @@ impl UnitKind {
         UnitKind::Ssbn,
     ];
 
+    /// Характеристики с учётом файла баланса (`balance.json`).
     pub fn def(self) -> &'static UnitDef {
+        static T: std::sync::OnceLock<Vec<UnitDef>> = std::sync::OnceLock::new();
+        &T.get_or_init(|| {
+            let n = UnitKind::SHOP.iter().map(|k| *k as usize).max().unwrap_or(0) + 1;
+            let mut v: Vec<UnitDef> = vec![INFANTRY; n];
+            for k in UnitKind::SHOP {
+                let mut d = k.base_def().clone();
+                crate::balance::apply_unit(&format!("{k:?}"), &mut d);
+                v[k as usize] = d;
+            }
+            v
+        })[self as usize]
+    }
+
+    /// Характеристики из кода (до файла баланса).
+    pub fn base_def(self) -> &'static UnitDef {
         match self {
             UnitKind::Infantry => &INFANTRY,
             UnitKind::Apc => &APC,

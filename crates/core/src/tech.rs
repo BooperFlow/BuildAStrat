@@ -136,6 +136,6 @@ impl Tech {
             Tech::IndustrialHousing => ("Индустриальное домостроение", 1955, &[Tech::HighRise, Tech::Services], "Панельные дома на 12 жителей."),
             Tech::MissileDefense => ("Противоракетная оборона", 1962, &[Tech::Rocketry, Tech::Electrification], "Системы ПРО перехватывают ядерные ракеты."),
         };
-        TechDef { name, year, cost: 20 + (year as i64 - 1900) * 8 / 5, requires, desc }
+        TechDef { name, year, cost: crate::balance::econ("tech_base", 10) + (year as i64 - 1900) * crate::balance::econ("tech_per_decade", 8) / 10, requires, desc }
     }
 }

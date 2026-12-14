@@ -379,7 +379,10 @@ impl GameState {
         let d = t.def();
         let ahead = d.year.saturating_sub(self.year()) as i64;
         let known = self.players.iter().filter(|o| o.id != p && !o.defeated && o.knows(t)).count() as i64;
-        let mut c = d.cost * (100 + 10 * ahead).min(300) / 100;
+        // отстающим дешевле: старая технология уже описана, её проще повторить
+        let behind = self.year().saturating_sub(d.year) as i64;
+        let mut c = d.cost * (100 + crate::balance::econ("tech_ahead_pct", 10) * ahead).min(300) / 100;
+        c = c * (100 - crate::balance::econ("tech_behind_pct", 3) * behind).max(40) / 100;
         c = c * (100 - 20 * known).max(50) / 100;
         c.max(1)
     }
