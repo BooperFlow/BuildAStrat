@@ -81,6 +81,25 @@ pub enum Command {
     SetPolicy { tax: u8, war_economy: bool },
     /// Ленд-лиз: отправить другой державе материалы и деньги (идут несколько ходов).
     LendLease { to: u8, give: Stock, money: i64 },
+    /// Кого снабжать энергией первым: 0 — как обычно, 1 — жильё, 2 — промышленность, 3 — армия.
+    SetPowerPriority { priority: u8 },
+    /// Вылет самолёта: разведка, бомбёжка здания или штурм войск в слоте.
+    AirMission { unit: u32, hex: Hex, slot: u8, force: bool },
+    /// Перебазировать самолёт на аэродром или авианосец.
+    Rebase { unit: u32, to: u32 },
+    /// Свести свои отряды в клетке в дивизию.
+    FormDivision { hex: Hex },
+    DisbandDivision { unit: u32 },
+    /// Переместить всю дивизию (по отряду из неё).
+    MoveDivision { unit: u32, hex: Hex },
+    /// Перевооружить юнит на новейшую модель.
+    Modernize { unit: u32 },
+    LayMines { unit: u32 },
+    ClearMines { unit: u32 },
+    /// Диверсанты подрывают здание в своей клетке.
+    Raid { unit: u32 },
+    SetDoctrine { doctrine: crate::army::Doctrine },
+    StartProject { project: crate::research::Project },
 }
 
 impl Command {
@@ -119,6 +138,17 @@ impl Command {
             Command::ProposePact { .. } | Command::AnswerPact { .. } | Command::DenouncePact { .. } => "пакт о ненападении".into(),
             Command::SetPolicy { .. } => "экономическая политика".into(),
             Command::LendLease { .. } => "ленд-лиз".into(),
+            Command::SetPowerPriority { .. } => "приоритет энергоснабжения".into(),
+            Command::AirMission { .. } => "вылет".into(),
+            Command::Rebase { .. } => "перебазирование".into(),
+            Command::FormDivision { .. } | Command::DisbandDivision { .. } => "дивизия".into(),
+            Command::MoveDivision { .. } => "марш дивизии".into(),
+            Command::Modernize { .. } => "модернизация".into(),
+            Command::LayMines { .. } => "минирование".into(),
+            Command::ClearMines { .. } => "разминирование".into(),
+            Command::Raid { .. } => "подрыв".into(),
+            Command::SetDoctrine { .. } => "военная доктрина".into(),
+            Command::StartProject { .. } => "национальный проект".into(),
         }
     }
 }
@@ -197,6 +227,13 @@ pub enum GameEvent {
     StoreOverflow { player: u8, hex: Hex, lost: i64 },
     /// Груз перехвачен противником.
     ConvoyCaptured { by: u8, owner: u8, hex: Hex, load: i64 },
+    PlaneShotDown { owner: u8, by: u8, kind: UnitKind, hex: Hex },
+    ReconFlight { player: u8, hex: Hex },
+    MineHit { owner: u8, kind: UnitKind, hex: Hex },
+    UnitRetreated { owner: u8, kind: UnitKind, hex: Hex },
+    ProjectDone { player: u8, project: crate::research::Project },
+    /// Береговая батарея обстреляла корабль.
+    CoastalFire { owner: u8, target: UnitKind, damage: i32, hex: Hex },
 }
 
 impl GameEvent {
@@ -286,6 +323,12 @@ impl GameEvent {
             GameEvent::DepositExhausted { player, .. } => format!("{}: залежь выработана — рудник встал", name(player)),
             GameEvent::StoreOverflow { player, lost, .. } => format!("{}: склад переполнен — пропало {lost} ед. товаров (постройте склад)", name(player)),
             GameEvent::ConvoyCaptured { by, owner, load, .. } => format!("{} перехватил груз {} ({load} ед.)", name(by), name(owner)),
+            GameEvent::PlaneShotDown { owner, by, kind, .. } => format!("ПВО {} сбила «{}» ({})", name(by), kind.def().name, name(owner)),
+            GameEvent::ReconFlight { player, .. } => format!("{}: разведчик сфотографировал местность", name(player)),
+            GameEvent::MineHit { owner, kind, .. } => format!("«{}» ({}) подорвался на мине", kind.def().name, name(owner)),
+            GameEvent::UnitRetreated { owner, kind, .. } => format!("«{}» ({}) разбит и отступил", kind.def().name, name(owner)),
+            GameEvent::ProjectDone { player, project } => format!("{}: завершён национальный проект «{}»", name(player), project.name()),
+            GameEvent::CoastalFire { owner, target, damage, .. } => format!("Береговая батарея {} бьёт по «{}»: −{damage}", name(owner), target.def().name),
             GameEvent::TileCaptured { by, from, buildings, .. } => {
                 if *buildings > 0 {
                     format!("{} захватил клетку у {} вместе с постройками ({})", name(by), name(from), buildings)

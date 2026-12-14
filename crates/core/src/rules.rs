@@ -15,6 +15,14 @@ fn pair(a: PlayerId, b: PlayerId) -> (PlayerId, PlayerId) {
     (a.min(b), a.max(b))
 }
 
+/// Откуда летит ядерный удар.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Launcher {
+    Silo,
+    Submarine(u32),
+    Bomber(u32),
+}
+
 /// Что заденет ядерный удар.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NukeBlast {
@@ -234,6 +242,8 @@ impl GameState {
         if !self.is_realtime() {
             ev.extend(self.move_convoys(1.0));
         }
+        ev.extend(self.finish_projects());
+        ev.extend(self.naval_round());
         ev.extend(self.round_update());
         if self.is_over() {
             return ev;
@@ -284,6 +294,7 @@ impl GameState {
         }
         self.players[p as usize].stock.equipment = equipment;
         self.players[p as usize].stock.steel = steel;
+        self.refresh_air(p);
     }
 
     #[cfg(test)]
@@ -308,15 +319,12 @@ impl GameState {
 
     pub fn can_research(&self, p: PlayerId, t: Tech) -> bool {
         let pl = &self.players[p as usize];
-        !pl.knows(t) && t.def().requires.iter().all(|r| pl.knows(*r))
+        // бомба — только через атомный проект
+        t != Tech::NuclearWeapons && !pl.knows(t) && t.def().requires.iter().all(|r| pl.knows(*r))
     }
 
     pub(crate) fn set_research(&mut self, p: PlayerId, t: Tech) -> R<Vec<GameEvent>> {
-        if !self.can_research(p, t) {
-            return Err("Это исследование пока недоступно".into());
-        }
-        self.players[p as usize].research = Some(t);
-        Ok(vec![])
+        self.toggle_research(p, t)
     }
 
     /// Цена исследования для игрока: дороже, если опережать своё время
@@ -332,25 +340,39 @@ impl GameState {
     }
 
     fn advance_research(&mut self, p: PlayerId, science: i64) -> Vec<GameEvent> {
-        let Some(t) = self.players[p as usize].research else {
+        let (science, mut done) = self.advance_parallel(p, science);
+        if let Some(t) = self.players[p as usize].research {
+            let cost = self.research_cost(p, t);
+            let pl = &mut self.players[p as usize];
+            pl.science += science;
+            if pl.science >= cost {
+                pl.science -= cost;
+                pl.research = None;
+                // следующее направление становится основным
+                if !pl.parallel.is_empty() {
+                    let n = pl.parallel.remove(0);
+                    pl.research = Some(n);
+                    pl.science += pl.progress.remove(&n).unwrap_or(0);
+                }
+                done.push(t);
+            }
+        } else {
             self.players[p as usize].science += science;
-            return vec![];
-        };
-        let cost = self.research_cost(p, t);
-        let pl = &mut self.players[p as usize];
-        pl.science += science;
-        if pl.science < cost {
-            return vec![];
         }
-        pl.science -= cost;
-        pl.techs.insert(t);
-        pl.research = None;
-        match t {
-            Tech::NuclearPower | Tech::NuclearWeapons => self.first_in_world(p, &format!("{t:?}"), 20),
-            Tech::Electronics | Tech::MissileDefense => self.first_in_world(p, &format!("{t:?}"), 10),
-            _ => {}
+        let mut ev = Vec::new();
+        for t in done {
+            let turn = self.turn;
+            let pl = &mut self.players[p as usize];
+            pl.techs.insert(t);
+            pl.learned.insert(t, turn);
+            match t {
+                Tech::NuclearPower => self.first_in_world(p, &format!("{t:?}"), 20),
+                Tech::Electronics | Tech::MissileDefense | Tech::JetAviation => self.first_in_world(p, &format!("{t:?}"), 10),
+                _ => {}
+            }
+            ev.push(GameEvent::TechLearned { player: p, tech: t });
         }
-        vec![GameEvent::TechLearned { player: p, tech: t }]
+        ev
     }
 
     // ---------- дипломатия ----------
@@ -495,7 +517,7 @@ impl GameState {
         if owner == p {
             return Err("Это ваши коммуникации".into());
         }
-        if self.buildings.values().any(|b| b.owner == owner && b.kind.is_city() && self.map.dist(b.hex, u.hex) <= 1) {
+        if u.kind != UnitKind::Saboteur && self.buildings.values().any(|b| b.owner == owner && b.kind.is_city() && self.map.dist(b.hex, u.hex) <= 1) {
             return Err("Коммуникации у самого города защищены".into());
         }
         if self.victory.realistic && !self.at_war(p, owner) {
@@ -607,8 +629,8 @@ impl GameState {
         if !self.is_explored(p, idx) {
             return Err("Цель не разведана".into());
         }
-        if !self.active_silos(p).iter().any(|s| self.map.dist(*s, target) <= NUKE_RANGE) {
-            return Err(format!("Нет работающей шахты в радиусе {NUKE_RANGE} клеток"));
+        if self.launch_from(p, target).is_none() {
+            return Err(format!("Нет работающей шахты в радиусе {NUKE_RANGE} клеток, подлодки рядом или бомбардировщика в радиусе"));
         }
         let blast = self.nuke_blast(p, target);
         if blast.hits_friends && !force {
@@ -643,6 +665,10 @@ impl GameState {
         (c * (self.players[defender as usize].abm_fails as f64 + 1.0)).min(1.0)
     }
 
+    pub(crate) fn roll_pub(&mut self) -> f64 {
+        self.roll()
+    }
+
     fn roll(&mut self) -> f64 {
         self.rolls = self.rolls.wrapping_add(1);
         let mut r = crate::rng::Rng::new(self.rolls ^ (self.turn as u64) << 32 ^ self.next_id as u64);
@@ -653,11 +679,32 @@ impl GameState {
         self.check_launch(p, target, force)?;
         self.players[p as usize].nukes -= 1;
         self.players[p as usize].nuke_turn = self.turn;
-        Ok(self.strike(p, target, true))
+        if let Some(Launcher::Bomber(b)) = self.launch_from(p, target) {
+            // бомбардировщик могут сбить: ПРО против него бессильна, работает ПВО
+            self.units.get_mut(&b).unwrap().attacked = true;
+            if let Some(by) = self.air_intercept(p, target) {
+                self.remove_unit(b);
+                self.on_unit_lost(p, crate::defs::UnitKind::Bomber, Some(by), None);
+                return Ok(vec![GameEvent::PlaneShotDown { owner: p, by, kind: crate::defs::UnitKind::Bomber, hex: target }]);
+            }
+            return Ok(self.strike(p, target, true, false));
+        }
+        Ok(self.strike(p, target, true, true))
+    }
+
+    /// Чем нанести удар: шахта, ракетный подводный крейсер, бомбардировщик.
+    pub fn launch_from(&self, p: PlayerId, target: Hex) -> Option<Launcher> {
+        if self.active_silos(p).iter().any(|s| self.map.dist(*s, target) <= NUKE_RANGE) {
+            return Some(Launcher::Silo);
+        }
+        if let Some(s) = self.units.values().find(|u| u.owner == p && u.kind == crate::defs::UnitKind::Ssbn && self.map.dist(u.hex, target) <= 10) {
+            return Some(Launcher::Submarine(s.id));
+        }
+        self.nuke_bomber(p, target).map(Launcher::Bomber)
     }
 
     /// Полёт ракеты: перехват ПРО, взрыв, ответный удар.
-    fn strike(&mut self, p: PlayerId, target: Hex, allow_retaliation: bool) -> Vec<GameEvent> {
+    fn strike(&mut self, p: PlayerId, target: Hex, allow_retaliation: bool, abm: bool) -> Vec<GameEvent> {
         let mut ev = vec![GameEvent::NukeLaunched { player: p, target }];
         let blast = self.nuke_blast(p, target);
         let victims = self.blast_owners(p, &blast.hexes);
@@ -665,7 +712,7 @@ impl GameState {
             ev.extend(self.open_hostilities(p, o));
         }
         // ПРО
-        if let Some((def, n)) = self.abm_cover(p, target) {
+        if let Some((def, n)) = self.abm_cover(p, target).filter(|_| abm) {
             let chance = self.intercept_chance(def, n);
             if self.roll() < chance {
                 self.players[def as usize].abm_fails = 0;
@@ -677,9 +724,7 @@ impl GameState {
         // ответный удар по предупреждению: кто может ответить — решается до взрыва
         let seat = self.players[p as usize].city_hall;
         let retaliator = if allow_retaliation {
-            victims.iter().copied().find(|&o| {
-                !self.players[o as usize].defeated && self.players[o as usize].nukes > 0 && !self.is_ally(o, p) && self.active_silos(o).iter().any(|s| self.map.dist(*s, seat) <= NUKE_RANGE)
-            })
+            victims.iter().copied().find(|&o| !self.players[o as usize].defeated && self.players[o as usize].nukes > 0 && !self.is_ally(o, p) && self.launch_from(o, seat).is_some())
         } else {
             None
         };
@@ -749,7 +794,7 @@ impl GameState {
                 self.players[o as usize].nukes -= 1;
                 self.players[o as usize].nuke_turn = self.turn;
                 ev.push(GameEvent::NukeRetaliation { player: o, target: seat });
-                ev.extend(self.strike(o, seat, false));
+                ev.extend(self.strike(o, seat, false, true));
             }
         }
         ev
@@ -964,6 +1009,7 @@ impl GameState {
         u.slot = slot;
         u.moves = 0;
         u.entered = turn;
+        u.landed = turn;
         if self.is_realtime() {
             let (x, y) = hex.to_pixel(1.0);
             let u = self.units.get_mut(&unit).unwrap();

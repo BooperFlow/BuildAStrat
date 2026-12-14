@@ -37,11 +37,14 @@ pub struct Tile {
     /// Сколько уже добыто из залежи (запасы конечны).
     #[serde(default)]
     pub mined: u16,
+    /// Мины: чьи (видны только хозяину).
+    #[serde(default)]
+    pub mines: Option<u8>,
 }
 
 impl Tile {
     pub fn new(terrain: Terrain, oil: bool) -> Self {
-        Tile { terrain, oil, infra: 0, slots: [Slot::Empty; 6], owner: None, infra_owner: None, fallout: 0, deposit: None, river: false, mined: 0 }
+        Tile { terrain, oil, infra: 0, slots: [Slot::Empty; 6], owner: None, infra_owner: None, fallout: 0, deposit: None, river: false, mined: 0, mines: None }
     }
 
     /// Владелец коммуникаций в клетке.

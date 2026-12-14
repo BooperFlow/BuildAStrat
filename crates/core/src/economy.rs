@@ -135,7 +135,31 @@ impl GameState {
 
         let war_economy = self.players[player as usize].war_economy;
         let mut bs: Vec<_> = self.buildings.values().filter(|b| b.owner == player).collect();
-        bs.sort_by_key(|b| (b.kind.def().priority, b.id));
+        // очередь снабжения: станции первыми, затем выбранный приоритет игрока
+        let favored = self.players[player as usize].power_priority;
+        let class = |k: crate::defs::BuildingKind| -> u8 {
+            use crate::defs::BuildingKind as K;
+            let d = k.def();
+            if d.power_out > 0 || k.is_city() {
+                0
+            } else if d.housing > 0 {
+                1
+            } else if matches!(k, K::MilitaryBase | K::MissileSilo | K::Abm | K::Shipyard | K::MilitaryFactory | K::SupplyDepot | K::Bunker | K::Airfield | K::AirDefense | K::CoastalBattery) {
+                3
+            } else {
+                2
+            }
+        };
+        bs.sort_by_key(|b| {
+            let c = class(b.kind);
+            (c != 0, favored == 0 || c != favored, b.kind.def().priority, b.id)
+        });
+        let me = &self.players[player as usize];
+        let gen_pct = if me.knows(crate::tech::Tech::PowerSystems) { 125 } else { 100 };
+        let saving = me.knows(crate::tech::Tech::EnergySaving);
+        let pout = |d: &crate::defs::BuildingDef| d.power_out * gen_pct / 100;
+        let pin = |d: &crate::defs::BuildingDef| if saving { (d.power_in * 4 + 4) / 5 } else { d.power_in };
+        let mut half = vec![false; bs.len()];
         let idx: Vec<usize> = bs.iter().map(|b| self.map.index(b.hex).unwrap_or(0)).collect();
         // каждое здание работает на свой город: рабочие — его жители
         let home: Vec<Option<u32>> = bs.iter().map(|b| if b.kind.is_city() { Some(b.id) } else { self.city_for(player, b.hex) }).collect();
@@ -154,7 +178,7 @@ impl GameState {
             for (k, b) in bs.iter().enumerate().filter(|(k, _)| active[*k]) {
                 let d = b.kind.def();
                 let i = idx[k];
-                *power.entry(pc[i]).or_default() += d.power_out;
+                *power.entry(pc[i]).or_default() += pout(d);
                 *water.entry(wc[i]).or_default() += d.water_out;
                 *crude.entry(oc[i]).or_default() += d.crude_out;
             }
@@ -171,7 +195,10 @@ impl GameState {
                 let d = b.kind.def();
                 let i = idx[k];
                 let (p, w, c) = (power.entry(pc[i]).or_default(), water.entry(wc[i]).or_default(), crude.entry(oc[i]).or_default());
-                let lack = if *p < d.power_in {
+                // нехватка энергии: при хотя бы половине — работа на половинной мощности
+                half[k] = *p < pin(d) && pin(d) > 0 && *p * 2 >= pin(d) && d.housing == 0;
+                let need_p = if half[k] { (pin(d) + 1) / 2 } else { pin(d) };
+                let lack = if *p < need_p {
                     Some("Нет энергии")
                 } else if *w < d.water_in {
                     Some("Нет воды")
@@ -181,6 +208,8 @@ impl GameState {
                     Some("Нет топлива")
                 } else if d.workers > 0 && home[k].map_or(stateless, |c| workers.get(&c).copied().unwrap_or(0)) < d.workers {
                     Some("Нет рабочих")
+                } else if self.blockaded(b) {
+                    Some("Блокада: у порта вражеский флот")
                 } else if b.kind == crate::defs::BuildingKind::Mine && self.map.get(b.hex).and_then(|t| t.deposit.map(|d| t.mined >= d.capacity())).unwrap_or(false) {
                     Some("Залежь выработана")
                 } else if let Some((m, _)) = d.io.iter().find(|(m, v)| {
@@ -202,7 +231,7 @@ impl GameState {
                 };
                 match lack {
                     None => {
-                        *p -= d.power_in;
+                        *p -= need_p;
                         *w -= d.water_in;
                         *c -= d.crude_in;
                         fuel -= d.fuel_in;
@@ -211,6 +240,7 @@ impl GameState {
                             None => stateless -= d.workers,
                         }
                         for (m, v) in d.io.iter().filter(|(_, v)| *v < 0) {
+                            let v = &if half[k] { (*v - 1) / 2 } else { *v };
                             let from_local = match depot[k].and_then(|c| locals.get_mut(&c)) {
                                 Some(s) => {
                                     let t = (-v).min(s.get(*m));
@@ -241,36 +271,39 @@ impl GameState {
             let idle_pct = if b.kind == crate::defs::BuildingKind::Skyscraper { 20 } else { 40 };
             rep.pop_capacity += if active[k] { d.housing } else if connected[k] { d.housing * idle_pct / 100 } else { 0 };
             if active[k] {
+                let hf = |x: i64| if half[k] { x / 2 } else { x };
                 rep.workers_used += d.workers;
                 for (m, v) in d.io.iter() {
                     // военная экономика: заводы выпускают больше снаряжения
                     let v = if *m == crate::defs::Material::Equipment && *v > 0 && war_economy { v * 3 / 2 } else { *v };
+                    let v = if v > 0 { hf(v) } else if half[k] { (v - 1) / 2 } else { v };
                     *rep.materials.entry(*m).or_default() += v;
                     rep.flows.push((depot[k], *m, v));
                 }
                 // рудник добывает то, что лежит в клетке
                 if b.kind == crate::defs::BuildingKind::Mine {
                     if let Some(dep) = self.map.get(b.hex).and_then(|t| t.deposit) {
-                        *rep.materials.entry(dep.material()).or_default() += MINE_OUTPUT;
-                        rep.flows.push((depot[k], dep.material(), MINE_OUTPUT));
+                        *rep.materials.entry(dep.material()).or_default() += hf(MINE_OUTPUT);
+                        rep.flows.push((depot[k], dep.material(), hf(MINE_OUTPUT)));
                     }
                 }
-                rep.power_prod += d.power_out;
-                rep.power_used += d.power_in;
+                rep.power_prod += pout(d);
+                rep.power_used += if half[k] { (pin(d) + 1) / 2 } else { pin(d) };
                 rep.water_prod += d.water_out;
                 rep.water_used += d.water_in;
                 rep.crude_prod += d.crude_out;
                 rep.crude_used += d.crude_in;
                 rep.fuel_prod += d.fuel_out;
                 rep.fuel_used += d.fuel_in;
-                rep.income += d.money;
-                rep.buildings_income += d.money;
-                rep.science += d.science;
+                rep.income += hf(d.money);
+                rep.buildings_income += hf(d.money);
+                rep.science += hf(d.science);
             } else if connected[k] {
                 rep.income += d.money_idle;
                 rep.buildings_income += d.money_idle;
             }
-            rep.status.insert(b.id, BuildingStatus { active: active[k], reason: reason[k] });
+            let r = if active[k] && half[k] { Some("Половина мощности: мало энергии") } else { reason[k] };
+            rep.status.insert(b.id, BuildingStatus { active: active[k], reason: r });
         }
         let pop = self.players[player as usize].population.max(0);
         rep.population = pop;

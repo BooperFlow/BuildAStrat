@@ -39,6 +39,9 @@ pub struct Convoy {
     /// Сколько ходов стоит: дорога перерезана.
     #[serde(default)]
     pub waiting: u32,
+    /// Морской конвой (между портами).
+    #[serde(default)]
+    pub sea: bool,
 }
 
 impl Convoy {
@@ -187,11 +190,22 @@ impl GameState {
             if Material::ALL.iter().all(|m| self.buildings[&c].store.get(*m) == 0) {
                 continue;
             }
+            let mut sea = false;
             let (path, rail) = match self.link_path(p, h, seat_hex, true) {
                 Some(x) => (x, true),
                 None => match self.link_path(p, h, seat_hex, false) {
                     Some(x) => (x, false),
-                    None => continue,
+                    // по суше не доехать — морем, из порта в порт
+                    None => match (self.city_port(p, c), self.city_port(p, seat)).into() {
+                        (Some(a), Some(b)) => match self.sea_path(a, b) {
+                            Some(x) => {
+                                sea = true;
+                                (x, true)
+                            }
+                            None => continue,
+                        },
+                        _ => continue,
+                    },
                 },
             };
             let mut room = if rail { TRAIN_LOAD } else { TRUCK_LOAD };
@@ -205,7 +219,7 @@ impl GameState {
                 room -= take;
             }
             let id = self.alloc_id();
-            self.convoys.push(Convoy { id, owner: p, cargo, path, step: 0, progress: 0.0, rail, waiting: 0 });
+            self.convoys.push(Convoy { id, owner: p, cargo, path, step: 0, progress: 0.0, rail: rail && !sea, waiting: 0, sea });
         }
     }
 
@@ -214,14 +228,14 @@ impl GameState {
         let mut ev = Vec::new();
         let mut done: Vec<usize> = Vec::new();
         for i in 0..self.convoys.len() {
-            let speed = if self.convoys[i].rail { TRAIN_SPEED } else { TRUCK_SPEED };
+            let speed = if self.convoys[i].rail { TRAIN_SPEED } else if self.convoys[i].sea { 8.0 } else { TRUCK_SPEED };
             self.convoys[i].progress += speed * turns;
             loop {
                 let c = &self.convoys[i];
                 let owner = c.owner;
                 // столица переехала — новый маршрут
                 let seat = self.players[owner as usize].city_hall;
-                if c.path.last() != Some(&self.map.canon(seat)) || !self.route_ok(c) {
+                if !c.sea && (c.path.last() != Some(&self.map.canon(seat)) || !self.route_ok(c)) {
                     let from = c.hex();
                     match self.link_path(owner, from, seat, c.rail).or_else(|| self.link_path(owner, from, seat, false)) {
                         Some(path) => {
@@ -261,7 +275,8 @@ impl GameState {
                 c.step += 1;
                 let (h, o) = (c.hex(), c.owner);
                 // перехват: вражеский отряд на маршруте или рядом с ним
-                if let Some(by) = self.raider_at(o, h) {
+                let raider = if self.convoys[i].sea { self.sea_raider_at(o, h) } else { self.raider_at(o, h) };
+                if let Some(by) = raider {
                     let cargo = self.convoys[i].cargo;
                     for m in Material::ALL {
                         self.players[by as usize].stock.add(m, cargo.get(m));

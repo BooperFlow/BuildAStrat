@@ -2,14 +2,18 @@
 //! Используется и клиентом (локальная игра), и сервером (сетевая игра).
 
 pub mod ai;
+pub mod air;
+pub mod army;
 pub mod command;
 pub mod defs;
 pub mod economy;
 pub mod hex;
 pub mod logistics;
 pub mod map;
+pub mod navy;
 pub mod population;
 pub mod protocol;
+pub mod research;
 pub mod rng;
 pub mod rts;
 pub mod rules;

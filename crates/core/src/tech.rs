@@ -27,6 +27,21 @@ pub enum Tech {
     HighRise,
     Rocketry,
     MissileDefense,
+    PowerSystems,
+    EnergySaving,
+    WindPower,
+    Aviation,
+    MilitaryAviation,
+    JetAviation,
+    Marines,
+    InfantryWeapons,
+    ModernArmor,
+    NavalMissiles,
+    TacticalMissiles,
+    SpecialForces,
+    HigherEducation,
+    Geology,
+    IndustrialHousing,
 }
 
 pub struct TechDef {
@@ -38,7 +53,7 @@ pub struct TechDef {
 }
 
 impl Tech {
-    pub const ALL: [Tech; 22] = [
+    pub const ALL: [Tech; 37] = [
         Tech::Electrification,
         Tech::WaterSupply,
         Tech::OilDrilling,
@@ -61,6 +76,21 @@ impl Tech {
         Tech::HighRise,
         Tech::Rocketry,
         Tech::MissileDefense,
+        Tech::PowerSystems,
+        Tech::EnergySaving,
+        Tech::WindPower,
+        Tech::Aviation,
+        Tech::MilitaryAviation,
+        Tech::JetAviation,
+        Tech::Marines,
+        Tech::InfantryWeapons,
+        Tech::ModernArmor,
+        Tech::NavalMissiles,
+        Tech::TacticalMissiles,
+        Tech::SpecialForces,
+        Tech::HigherEducation,
+        Tech::Geology,
+        Tech::IndustrialHousing,
     ];
 
     /// Известна с начала игры.
@@ -89,6 +119,21 @@ impl Tech {
             Tech::AntiTank => ("Противотанковая оборона", 1936, &[Tech::Motorization], "Противотанковые пушки."),
             Tech::HighRise => ("Высотное строительство", 1930, &[Tech::Electrification, Tech::WaterSupply], "Небоскрёбы в центре городов."),
             Tech::Rocketry => ("Ракетная техника", 1944, &[Tech::Motorization], "Путь к ракетам дальнего действия и ПРО."),
+            Tech::PowerSystems => ("Энергосистемы", 1925, &[Tech::Electrification, Tech::WaterSupply], "Высоковольтные линии: электростанции дают на 25% больше; гидроузлы и ТЭЦ."),
+            Tech::EnergySaving => ("Энергосбережение", 1975, &[Tech::Electronics], "Все потребители берут на 20% меньше энергии."),
+            Tech::WindPower => ("Ветроэнергетика", 1980, &[Tech::Electronics], "Ветряные электростанции на холмах и побережье."),
+            Tech::Aviation => ("Авиация", 1915, &[Tech::MilitaryScience, Tech::OilDrilling], "Аэродромы, разведчики, истребители, ПВО и зенитки."),
+            Tech::MilitaryAviation => ("Военная авиация", 1932, &[Tech::Aviation, Tech::Motorization], "Бомбардировщики, штурмовики, авианосцы."),
+            Tech::JetAviation => ("Реактивная авиация", 1950, &[Tech::MilitaryAviation, Tech::Rocketry], "Радиус действия самолётов +3, их труднее сбить."),
+            Tech::Marines => ("Морская пехота", 1940, &[Tech::NavalWarfare, Tech::MilitaryScience], "Высадившиеся с моря войска не слабеют."),
+            Tech::InfantryWeapons => ("Автоматическое оружие", 1942, &[Tech::AntiTank], "Модернизация пехоты, резервистов и ПТО: сильнее."),
+            Tech::ModernArmor => ("Современная бронетехника", 1965, &[Tech::Armor, Tech::Electronics], "Модернизация танков и БТР."),
+            Tech::NavalMissiles => ("Ракетное оружие флота", 1960, &[Tech::HeavyNavy, Tech::Rocketry], "Модернизация кораблей и ракетные подводные крейсеры."),
+            Tech::TacticalMissiles => ("Тактические ракеты", 1965, &[Tech::Rocketry, Tech::Electronics], "Тактические ракетные комплексы."),
+            Tech::SpecialForces => ("Спецназ", 1940, &[Tech::MilitaryScience, Tech::Motorization], "Диверсанты."),
+            Tech::HigherEducation => ("Высшее образование", 1920, &[Tech::Electrification, Tech::WaterSupply], "Университеты."),
+            Tech::Geology => ("Геологоразведка", 1925, &[Tech::OilDrilling], "Войска находят скрытые залежи; нефть на шельфе."),
+            Tech::IndustrialHousing => ("Индустриальное домостроение", 1955, &[Tech::HighRise, Tech::Services], "Панельные дома на 12 жителей."),
             Tech::MissileDefense => ("Противоракетная оборона", 1962, &[Tech::Rocketry, Tech::Electrification], "Системы ПРО перехватывают ядерные ракеты."),
         };
         TechDef { name, year, cost: 20 + (year as i64 - 1900) * 8 / 5, requires, desc }

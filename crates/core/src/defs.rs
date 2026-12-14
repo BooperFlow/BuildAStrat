@@ -274,6 +274,21 @@ pub enum BuildingKind {
     Bunker,
     /// Склад: больше места для товаров города.
     Warehouse,
+    /// Гидроузел: плотина на реке.
+    HydroDam,
+    /// ТЭЦ: энергия и тепло для жилья.
+    Chp,
+    /// Ветряная электростанция.
+    WindPlant,
+    Airfield,
+    /// Зенитная оборона (ПВО).
+    AirDefense,
+    CoastalBattery,
+    University,
+    /// Бараки: дешёвое жильё без удобств.
+    Barracks,
+    /// Панельный дом.
+    PanelBlock,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,6 +304,10 @@ pub enum Requirement {
     Fertile,
     /// Центр города: рядом с городом или мэрией.
     Downtown,
+    /// На реке.
+    River,
+    /// Ветрено: холмы или побережье.
+    Windy,
 }
 
 #[derive(Debug)]
@@ -411,11 +430,11 @@ const RESEARCH_LAB: BuildingDef = BuildingDef {
 };
 const NUCLEAR_PLANT: BuildingDef = BuildingDef {
     name: "АЭС",
-    desc: "Атомная электростанция: очень много энергии; нужны вода и 1 уран за ход.",
+    desc: "Атомная электростанция: 40 энергии; нужны вода и 1 уран за ход. Чистая, но опасная цель.",
     cost: 200,
     hp: 25,
     water_in: 2,
-    power_out: 25,
+    power_out: 40,
     priority: 3,
     tech: Some(Tech::NuclearPower),
     workers: 3,
@@ -600,6 +619,124 @@ const BUNKER: BuildingDef = BuildingDef {
     tech: Some(Tech::Fortification),
     ..BASE
 };
+const HYDRO_DAM: BuildingDef = BuildingDef {
+    name: "Гидроузел",
+    desc: "Плотина на реке: 20 энергии без топлива. Занимает много места и стоит дорого.",
+    cost: 220,
+    hp: 40,
+    defense: 4,
+    power_out: 20,
+    priority: 1,
+    workers: 3,
+    steel: 50,
+    req: Requirement::River,
+    tech: Some(Tech::PowerSystems),
+    ..BASE
+};
+const CHP: BuildingDef = BuildingDef {
+    name: "ТЭЦ",
+    desc: "Теплоэлектроцентраль: 12 энергии за 1 уголь в ход и тепло для домов своего города (жить привлекательнее). Дымит.",
+    cost: 130,
+    hp: 18,
+    power_out: 12,
+    priority: 2,
+    workers: 3,
+    steel: 20,
+    tech: Some(Tech::PowerSystems),
+    io: &[(Material::Coal, -1)],
+    ..BASE
+};
+const WIND_PLANT: BuildingDef = BuildingDef {
+    name: "Ветряная станция",
+    desc: "4 энергии без топлива и дыма. Только на холмах или побережье.",
+    cost: 70,
+    power_out: 4,
+    priority: 1,
+    workers: 0,
+    steel: 12,
+    req: Requirement::Windy,
+    tech: Some(Tech::WindPower),
+    ..BASE
+};
+const AIRFIELD: BuildingDef = BuildingDef {
+    name: "Аэродром",
+    desc: "База до 6 самолётов: здесь их покупают, отсюда они вылетают и здесь чинятся. Нужны энергия и топливо на вылеты.",
+    cost: 150,
+    hp: 30,
+    defense: 3,
+    power_in: 2,
+    priority: 4,
+    workers: 3,
+    steel: 30,
+    tech: Some(Tech::Aviation),
+    ..BASE
+};
+const AIR_DEFENSE: BuildingDef = BuildingDef {
+    name: "ПВО",
+    desc: "Зенитные орудия и прожекторы: сбивают вражеские самолёты в радиусе 3. Несколько систем дополняют друг друга.",
+    cost: 70,
+    hp: 18,
+    defense: 4,
+    power_in: 1,
+    priority: 4,
+    workers: 1,
+    steel: 15,
+    tech: Some(Tech::Aviation),
+    ..BASE
+};
+const COASTAL_BATTERY: BuildingDef = BuildingDef {
+    name: "Береговая батарея",
+    desc: "Сама обстреливает вражеские корабли в 2 клетках каждый ход. Только на побережье.",
+    cost: 90,
+    hp: 30,
+    defense: 6,
+    priority: 4,
+    workers: 2,
+    steel: 25,
+    req: Requirement::Coastal,
+    tech: Some(Tech::NavalWarfare),
+    ..BASE
+};
+const UNIVERSITY: BuildingDef = BuildingDef {
+    name: "Университет",
+    desc: "Делает из жителей учёных: много науки. НИИ в городе с университетом работают в полную силу.",
+    cost: 150,
+    hp: 16,
+    power_in: 2,
+    science: 8,
+    priority: 5,
+    workers: 4,
+    steel: 15,
+    tech: Some(Tech::HigherEducation),
+    ..BASE
+};
+const BARRACKS: BuildingDef = BuildingDef {
+    name: "Бараки",
+    desc: "Дешёвое жильё на 3 человек без света и воды. Можно перестроить в жилой дом.",
+    cost: 25,
+    hp: 8,
+    money: 1,
+    priority: 7,
+    housing: 3,
+    steel: 2,
+    tech: None,
+    ..BASE
+};
+const PANEL_BLOCK: BuildingDef = BuildingDef {
+    name: "Панельный дом",
+    desc: "Массовое жильё на 12 человек: быстро и дёшево, но нужны свет и вода. Можно перестроить из жилого дома.",
+    cost: 110,
+    hp: 16,
+    power_in: 2,
+    water_in: 2,
+    money: 3,
+    money_idle: 1,
+    priority: 7,
+    housing: 12,
+    steel: 12,
+    tech: Some(Tech::IndustrialHousing),
+    ..BASE
+};
 const WAREHOUSE: BuildingDef = BuildingDef {
     name: "Склад",
     desc: "Хранилище города: +120 места для каждого товара (у столицы — для общего склада державы +200). Без складов излишки пропадают.",
@@ -703,7 +840,16 @@ const MILITARY_BASE: BuildingDef = BuildingDef {
 
 impl BuildingKind {
     /// Что продаётся в магазине.
-    pub const SHOP: [BuildingKind; 25] = [
+    pub const SHOP: [BuildingKind; 34] = [
+        BuildingKind::Barracks,
+        BuildingKind::PanelBlock,
+        BuildingKind::University,
+        BuildingKind::Airfield,
+        BuildingKind::AirDefense,
+        BuildingKind::CoastalBattery,
+        BuildingKind::HydroDam,
+        BuildingKind::Chp,
+        BuildingKind::WindPlant,
         BuildingKind::Warehouse,
         BuildingKind::Housing,
         BuildingKind::Skyscraper,
@@ -760,6 +906,15 @@ impl BuildingKind {
             BuildingKind::Abm => &ABM,
             BuildingKind::Bunker => &BUNKER,
             BuildingKind::Warehouse => &WAREHOUSE,
+            BuildingKind::HydroDam => &HYDRO_DAM,
+            BuildingKind::Chp => &CHP,
+            BuildingKind::WindPlant => &WIND_PLANT,
+            BuildingKind::Airfield => &AIRFIELD,
+            BuildingKind::AirDefense => &AIR_DEFENSE,
+            BuildingKind::CoastalBattery => &COASTAL_BATTERY,
+            BuildingKind::University => &UNIVERSITY,
+            BuildingKind::Barracks => &BARRACKS,
+            BuildingKind::PanelBlock => &PANEL_BLOCK,
         }
     }
 
@@ -777,6 +932,19 @@ pub enum UnitKind {
     Artillery,
     Settlers,
     AntiTank,
+    Reservists,
+    Sapper,
+    Saboteur,
+    RocketArtillery,
+    TacticalMissile,
+    AaGun,
+    ReconPlane,
+    Fighter,
+    Bomber,
+    GroundAttack,
+    Battleship,
+    Carrier,
+    Ssbn,
     PatrolBoat,
     Transport,
     Destroyer,
@@ -820,6 +988,12 @@ pub struct UnitDef {
     pub pierce: i32,
     /// Бронированная цель (танки, БТР, крупные корабли).
     pub armored: bool,
+    /// Самолёт: базируется на аэродроме или авианосце, действует вылетами.
+    pub air: bool,
+    /// Сила противовоздушной обороны (сбивает самолёты рядом).
+    pub aa: i32,
+    /// Авианосец: сколько самолётов несёт.
+    pub hangar: usize,
 }
 
 const LAND: UnitDef = UnitDef {
@@ -843,6 +1017,9 @@ const LAND: UnitDef = UnitDef {
     steel: 0,
     capacity: 0,
     stealth: false,
+    air: false,
+    aa: 0,
+    hangar: 0,
     pierce: 0,
     armored: false,
 };
@@ -868,6 +1045,9 @@ const INFANTRY: UnitDef = UnitDef {
     steel: 0,
     capacity: 0,
     stealth: false,
+    air: false,
+    aa: 0,
+    hangar: 0,
     pierce: 1,
     armored: false,
 };
@@ -892,6 +1072,9 @@ const APC: UnitDef = UnitDef {
     steel: 0,
     capacity: 0,
     stealth: false,
+    air: false,
+    aa: 0,
+    hangar: 0,
     pierce: 3,
     armored: true,
 };
@@ -916,6 +1099,9 @@ const TANK: UnitDef = UnitDef {
     steel: 0,
     capacity: 0,
     stealth: false,
+    air: false,
+    aa: 0,
+    hangar: 0,
     pierce: 8,
     armored: true,
 };
@@ -940,6 +1126,9 @@ const ARTILLERY: UnitDef = UnitDef {
     steel: 0,
     capacity: 0,
     stealth: false,
+    air: false,
+    aa: 0,
+    hangar: 0,
     pierce: 4,
     armored: false,
 };
@@ -965,6 +1154,9 @@ const SETTLERS: UnitDef = UnitDef {
     steel: 0,
     capacity: 0,
     stealth: false,
+    air: false,
+    aa: 0,
+    hangar: 0,
     pierce: 0,
     armored: false,
 };
@@ -983,6 +1175,170 @@ const ANTI_TANK: UnitDef = UnitDef {
     sight: 2,
     tech: Some(Tech::AntiTank),
     equipment: 4,
+    ..LAND
+};
+const RESERVISTS: UnitDef = UnitDef {
+    name: "Резервисты",
+    desc: "Наспех призванные запасники: дёшево и быстро, но слабо.",
+    cost: 15,
+    hp: 8,
+    atk: 2,
+    def: 2,
+    pierce: 1,
+    upkeep: 1,
+    tech: Some(Tech::MilitaryScience),
+    equipment: 1,
+    ..LAND
+};
+const SAPPER: UnitDef = UnitDef {
+    name: "Сапёры",
+    desc: "Ставят и снимают мины, чинят дороги и рельсы где угодно, строят ДОТы на передовой.",
+    cost: 45,
+    hp: 8,
+    atk: 1,
+    def: 2,
+    upkeep: 1,
+    needs_base: true,
+    tech: Some(Tech::Fortification),
+    equipment: 3,
+    ..LAND
+};
+const SABOTEUR: UnitDef = UnitDef {
+    name: "Диверсанты",
+    desc: "Спецназ: незаметен (виден только вплотную), рвёт дороги и рельсы даже у городов, подрывает здания.",
+    cost: 70,
+    hp: 6,
+    atk: 3,
+    def: 2,
+    moves: 6,
+    upkeep: 2,
+    needs_base: true,
+    sight: 3,
+    tech: Some(Tech::SpecialForces),
+    equipment: 4,
+    stealth: true,
+    ..LAND
+};
+const ROCKET_ARTILLERY: UnitDef = UnitDef {
+    name: "Реактивная артиллерия",
+    desc: "Залповый огонь на 3 клетки. Хрупкая.",
+    cost: 110,
+    hp: 8,
+    atk: 10,
+    def: 1,
+    range: 3,
+    pierce: 5,
+    upkeep: 2,
+    uses_fuel: true,
+    needs_base: true,
+    sight: 3,
+    tech: Some(Tech::Rocketry),
+    equipment: 7,
+    ..LAND
+};
+const TACTICAL_MISSILE: UnitDef = UnitDef {
+    name: "Тактический ракетный комплекс",
+    desc: "Бьёт на 5 клеток по войскам и зданиям. Очень хрупкий.",
+    cost: 170,
+    hp: 6,
+    atk: 14,
+    def: 1,
+    range: 5,
+    pierce: 10,
+    upkeep: 3,
+    uses_fuel: true,
+    needs_base: true,
+    sight: 2,
+    tech: Some(Tech::TacticalMissiles),
+    equipment: 10,
+    steel: 10,
+    ..LAND
+};
+const AA_GUN: UnitDef = UnitDef {
+    name: "Зенитная батарея",
+    desc: "Сбивает вражеские самолёты над собой и соседними клетками.",
+    cost: 50,
+    hp: 8,
+    atk: 1,
+    def: 2,
+    aa: 3,
+    upkeep: 1,
+    needs_base: true,
+    tech: Some(Tech::Aviation),
+    equipment: 4,
+    ..LAND
+};
+const RECON_PLANE: UnitDef = UnitDef {
+    name: "Самолёт-разведчик",
+    desc: "Вылет открывает область радиусом 2 до следующего хода. Радиус действия 8 клеток от аэродрома.",
+    cost: 60,
+    hp: 6,
+    moves: 2,
+    upkeep: 1,
+    uses_fuel: true,
+    needs_base: true,
+    sight: 0,
+    tech: Some(Tech::Aviation),
+    equipment: 3,
+    steel: 8,
+    air: true,
+    ..LAND
+};
+const FIGHTER: UnitDef = UnitDef {
+    name: "Истребитель",
+    desc: "Прикрывает свою зону: перехватывает вражеские самолёты в радиусе 6 от аэродрома. Сопровождает свои бомбардировщики.",
+    cost: 90,
+    hp: 10,
+    atk: 4,
+    def: 3,
+    moves: 2,
+    upkeep: 2,
+    uses_fuel: true,
+    needs_base: true,
+    sight: 0,
+    tech: Some(Tech::Aviation),
+    equipment: 5,
+    steel: 12,
+    air: true,
+    aa: 4,
+    ..LAND
+};
+const BOMBER: UnitDef = UnitDef {
+    name: "Бомбардировщик",
+    desc: "Бомбит здания, дороги и заводы в радиусе 6 от аэродрома. Без истребителей сопровождения несёт потери.",
+    cost: 140,
+    hp: 12,
+    atk: 12,
+    def: 2,
+    moves: 2,
+    upkeep: 3,
+    uses_fuel: true,
+    needs_base: true,
+    sight: 0,
+    tech: Some(Tech::MilitaryAviation),
+    equipment: 6,
+    steel: 25,
+    air: true,
+    pierce: 6,
+    ..LAND
+};
+const GROUND_ATTACK: UnitDef = UnitDef {
+    name: "Штурмовик",
+    desc: "Бьёт по войскам, в том числе по танкам и окопавшимся. Радиус 6 от аэродрома.",
+    cost: 110,
+    hp: 10,
+    atk: 9,
+    def: 3,
+    moves: 2,
+    upkeep: 2,
+    uses_fuel: true,
+    needs_base: true,
+    sight: 0,
+    tech: Some(Tech::MilitaryAviation),
+    equipment: 6,
+    steel: 18,
+    air: true,
+    pierce: 9,
     ..LAND
 };
 const PATROL_BOAT: UnitDef = UnitDef {
@@ -1088,19 +1444,96 @@ const CRUISER: UnitDef = UnitDef {
     ..LAND
 };
 
+const BATTLESHIP: UnitDef = UnitDef {
+    name: "Линкор",
+    desc: "Броненосный гигант: обстрел берега на 3 клетки, очень прочный. Дорог в стали.",
+    cost: 230,
+    hp: 40,
+    atk: 13,
+    def: 10,
+    range: 3,
+    moves: 5,
+    uses_fuel: true,
+    upkeep: 4,
+    recruits: 4,
+    sight: 3,
+    tech: Some(Tech::NavalWarfare),
+    naval: true,
+    deep: true,
+    steel: 70,
+    needs_base: true,
+    pierce: 13,
+    armored: true,
+    ..LAND
+};
+const CARRIER: UnitDef = UnitDef {
+    name: "Авианосец",
+    desc: "Плавучий аэродром на 4 самолёта: они взлетают с него, где бы он ни был.",
+    cost: 260,
+    hp: 35,
+    def: 7,
+    range: 0,
+    moves: 6,
+    uses_fuel: true,
+    upkeep: 4,
+    recruits: 4,
+    sight: 3,
+    tech: Some(Tech::MilitaryAviation),
+    naval: true,
+    deep: true,
+    steel: 65,
+    needs_base: true,
+    armored: true,
+    hangar: 4,
+    ..LAND
+};
+const SSBN: UnitDef = UnitDef {
+    name: "Ракетный подводный крейсер",
+    desc: "Почти невидим; запускает ядерные ракеты со склада державы с любой точки моря (дальность 10). Гарантированный ответный удар.",
+    cost: 300,
+    hp: 16,
+    atk: 4,
+    def: 4,
+    moves: 6,
+    uses_fuel: true,
+    upkeep: 4,
+    recruits: 3,
+    tech: Some(Tech::NavalMissiles),
+    naval: true,
+    deep: true,
+    steel: 60,
+    stealth: true,
+    needs_base: true,
+    pierce: 4,
+    ..LAND
+};
+
 impl UnitKind {
-    pub const SHOP: [UnitKind; 11] = [
+    pub const SHOP: [UnitKind; 24] = [
         UnitKind::Infantry,
+        UnitKind::Reservists,
         UnitKind::AntiTank,
         UnitKind::Apc,
         UnitKind::Tank,
         UnitKind::Artillery,
+        UnitKind::RocketArtillery,
+        UnitKind::TacticalMissile,
+        UnitKind::AaGun,
+        UnitKind::Sapper,
+        UnitKind::Saboteur,
         UnitKind::Settlers,
+        UnitKind::ReconPlane,
+        UnitKind::Fighter,
+        UnitKind::Bomber,
+        UnitKind::GroundAttack,
         UnitKind::PatrolBoat,
         UnitKind::Transport,
         UnitKind::Destroyer,
         UnitKind::Submarine,
         UnitKind::Cruiser,
+        UnitKind::Battleship,
+        UnitKind::Carrier,
+        UnitKind::Ssbn,
     ];
 
     pub fn def(self) -> &'static UnitDef {
@@ -1111,6 +1544,19 @@ impl UnitKind {
             UnitKind::Artillery => &ARTILLERY,
             UnitKind::Settlers => &SETTLERS,
             UnitKind::AntiTank => &ANTI_TANK,
+            UnitKind::Reservists => &RESERVISTS,
+            UnitKind::Sapper => &SAPPER,
+            UnitKind::Saboteur => &SABOTEUR,
+            UnitKind::RocketArtillery => &ROCKET_ARTILLERY,
+            UnitKind::TacticalMissile => &TACTICAL_MISSILE,
+            UnitKind::AaGun => &AA_GUN,
+            UnitKind::ReconPlane => &RECON_PLANE,
+            UnitKind::Fighter => &FIGHTER,
+            UnitKind::Bomber => &BOMBER,
+            UnitKind::GroundAttack => &GROUND_ATTACK,
+            UnitKind::Battleship => &BATTLESHIP,
+            UnitKind::Carrier => &CARRIER,
+            UnitKind::Ssbn => &SSBN,
             UnitKind::PatrolBoat => &PATROL_BOAT,
             UnitKind::Transport => &TRANSPORT,
             UnitKind::Destroyer => &DESTROYER,
