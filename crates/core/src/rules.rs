@@ -407,6 +407,9 @@ impl GameState {
         if self.at_war(me, to) && self.victory.realistic {
             return Err("Идёт война — сначала мир".into());
         }
+        if self.players[me as usize].neutral || self.players[to as usize].neutral {
+            return Err("Нейтральная держава не вступает в союзы".into());
+        }
         if self.players[to as usize].ai {
             // ИИ решает по отношениям, доверию и своему характеру
             return Ok(if !crate::ai::accepts_alliance(self, to, me) {
@@ -863,6 +866,9 @@ impl GameState {
         if m == crate::defs::Material::Uranium && amount > 0 {
             return Err("Уран на мировом рынке не продаётся".into());
         }
+        if self.sanctioned(p) {
+            return Err("Санкции: мировой рынок закрыт".into());
+        }
         let pl = &self.players[p as usize];
         let (sum, _) = self.market_deal(m, amount);
         if amount > 0 {
@@ -901,6 +907,9 @@ impl GameState {
         let neg = |s: &crate::defs::Stock| crate::defs::Material::ALL.iter().any(|m| s.get(*m) < 0);
         if self.victory.realistic && self.at_war(me, to) {
             return Err("С врагом не торгуют".into());
+        }
+        if self.sanctioned(me) || self.sanctioned(to) {
+            return Err("Санкции: торговля запрещена".into());
         }
         if offer.is_empty() || neg(&offer.give) || neg(&offer.get) || offer.give_money < 0 || offer.get_money < 0 {
             return Err("Пустое или неверное предложение".into());

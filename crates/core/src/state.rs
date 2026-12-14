@@ -231,6 +231,21 @@ pub struct Player {
     /// Национальный проект.
     #[serde(default)]
     pub project: Option<crate::research::ProjectState>,
+    #[serde(default)]
+    pub government: crate::diplomacy::Government,
+    /// Под санкциями до этого хода.
+    #[serde(default)]
+    pub sanctions_until: u32,
+    /// Агентурные сети в других державах (0–100) и бюджет на них (0–3).
+    #[serde(default)]
+    pub intel: BTreeMap<PlayerId, i32>,
+    #[serde(default)]
+    pub intel_budget: BTreeMap<PlayerId, u8>,
+    #[serde(default)]
+    pub last_theft: u32,
+    /// Объявлен нейтралитет.
+    #[serde(default)]
+    pub neutral: bool,
 }
 
 fn full_will() -> i32 {
@@ -422,6 +437,21 @@ pub struct GameState {
     /// Воздушная разведка: (чья, клетка, до какого хода видна область радиусом 2).
     #[serde(default)]
     pub recon: Vec<(PlayerId, Hex, u32)>,
+    /// Лига Наций / ООН.
+    #[serde(default)]
+    pub world: Option<crate::diplomacy::WorldBody>,
+    /// Недавние агрессоры (нападение без повода): ход нападения.
+    #[serde(default)]
+    pub aggressions: BTreeMap<PlayerId, u32>,
+    /// Ультиматумы: ключ «от-кому».
+    #[serde(default)]
+    pub ultimatums: BTreeMap<String, crate::diplomacy::Ultimatum>,
+    /// Гарантии независимости: (гарант, кому).
+    #[serde(default)]
+    pub guarantees: BTreeSet<(PlayerId, PlayerId)>,
+    /// Реванш: ключ «обиженный-обидчик» → до какого хода есть повод для войны.
+    #[serde(default)]
+    pub revanche: BTreeMap<String, u32>,
 }
 
 /// Предложение обмена между игроками: что отдаёт предлагающий и что хочет взамен.
@@ -527,6 +557,11 @@ impl GameState {
             shipments: Vec::new(),
             convoys: Vec::new(),
             recon: Vec::new(),
+            world: None,
+            aggressions: BTreeMap::new(),
+            ultimatums: BTreeMap::new(),
+            guarantees: BTreeSet::new(),
+            revanche: BTreeMap::new(),
         };
         for (i, setup) in cfg.players.iter().take(n).enumerate() {
             let p = i as PlayerId;
@@ -568,6 +603,16 @@ impl GameState {
                 parallel: Vec::new(),
                 progress: BTreeMap::new(),
                 project: None,
+                government: if setup.ai && crate::war::Personality::for_player(cfg.seed, i) == crate::war::Personality::Aggressor {
+                    crate::diplomacy::Government::Dictatorship
+                } else {
+                    crate::diplomacy::Government::Democracy
+                },
+                sanctions_until: 0,
+                intel: BTreeMap::new(),
+                intel_budget: BTreeMap::new(),
+                last_theft: 0,
+                neutral: false,
             });
             let id = st.alloc_id();
             st.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex, slot: 0, hp: BuildingKind::CityHall.def().hp, pop: START_POPULATION, loyalty: 100, store: Stock::default() });
@@ -794,6 +839,44 @@ impl GameState {
             return Err(format!("Нужно {} стали", d.steel));
         }
         Ok(())
+    }
+
+    /// Что можно перестроить из здания на месте.
+    pub fn upgrades(from: BuildingKind) -> &'static [BuildingKind] {
+        match from {
+            BuildingKind::Barracks => &[BuildingKind::Housing],
+            BuildingKind::Housing => &[BuildingKind::PanelBlock, BuildingKind::Skyscraper],
+            BuildingKind::PanelBlock => &[BuildingKind::Skyscraper],
+            BuildingKind::PowerPlant | BuildingKind::CoalPlant => &[BuildingKind::Chp],
+            _ => &[],
+        }
+    }
+
+    /// Перестройка: доплатить разницу, жители и работа остаются.
+    pub fn check_upgrade(&self, player: PlayerId, hex: Hex, slot: usize, to: BuildingKind) -> R<(u32, i64, i64)> {
+        let b = self.building_at(hex, slot).ok_or("Здесь нет здания")?;
+        if b.owner != player {
+            return Err("Это не ваше здание".into());
+        }
+        if !Self::upgrades(b.kind).contains(&to) {
+            return Err("Так перестроить нельзя".into());
+        }
+        let (fd, td) = (b.kind.def(), to.def());
+        if let Some(t) = td.tech {
+            if !self.players[player as usize].knows(t) {
+                return Err(format!("Нужно исследование «{}»", t.def().name));
+            }
+        }
+        if td.req == Requirement::Downtown && !self.buildings.values().any(|c| c.owner == player && c.kind.is_city() && self.map.dist(c.hex, hex) <= 1) {
+            return Err("Небоскрёб — только в центре: рядом с мэрией или городом".into());
+        }
+        let money = (td.cost - fd.cost).max(10);
+        let steel = (td.steel - fd.steel).max(0);
+        let pl = &self.players[player as usize];
+        if pl.money < money || pl.stock.steel < steel {
+            return Err(format!("Нужно {money} денег и {steel} стали"));
+        }
+        Ok((b.id, money, steel))
     }
 
     pub fn check_infra(&self, player: PlayerId, kind: Infra, hex: Hex) -> R {
@@ -1132,6 +1215,11 @@ impl GameState {
                 | Command::DenouncePact { .. }
                 | Command::SetPolicy { .. }
                 | Command::SetPowerPriority { .. }
+                | Command::SetIntel { .. }
+                | Command::Message { .. }
+                | Command::AnswerUltimatum { .. }
+                | Command::Guarantee { .. }
+                | Command::SetGovernment { .. }
         );
         if !anytime && !self.can_act(player) {
             return Err(if self.ready.get(player as usize).copied().unwrap_or(false) { "Вы уже завершили ход" } else { "Сейчас не ваш ход" }.into());
@@ -1389,6 +1477,28 @@ impl GameState {
             Command::Raid { unit } => self.raid(player, unit)?,
             Command::SetDoctrine { doctrine } => self.set_doctrine(player, doctrine)?,
             Command::StartProject { project } => self.start_project(player, project)?,
+            Command::SetGovernment { government } => self.set_government(player, government)?,
+            Command::SetIntel { target, budget } => self.set_intel(player, target, budget)?,
+            Command::StealTech { from } => self.steal_tech(player, from)?,
+            Command::GiveTech { to, tech } => self.give_tech(player, to, tech)?,
+            Command::Ultimatum { to, ref terms } => self.ultimatum(player, to, terms.clone())?,
+            Command::AnswerUltimatum { from, accept } => self.answer_ultimatum(player, from, accept)?,
+            Command::Guarantee { target } => self.guarantee(player, target)?,
+            Command::SetNeutral { on } => self.set_neutral(player, on)?,
+            Command::Message { to, ref text } => self.message(player, to, text)?,
+            Command::Upgrade { hex, slot, to } => {
+                let (id, money, steel) = self.check_upgrade(player, hex, slot as usize, to)?;
+                let pl = &mut self.players[player as usize];
+                pl.money -= money;
+                pl.stock.add(Material::Steel, -steel);
+                let b = self.buildings.get_mut(&id).unwrap();
+                b.kind = to;
+                b.hp = to.def().hp;
+                if to == BuildingKind::Skyscraper {
+                    self.first_in_world(player, "skyscraper", 10);
+                }
+                vec![GameEvent::Built { player, kind: to, hex }]
+            }
             Command::SetPowerPriority { priority } => {
                 self.players[player as usize].power_priority = priority.min(3);
                 vec![]
@@ -1689,12 +1799,28 @@ impl GameState {
         }
         let mut v = self;
         // чужие залежи и выработка вне наблюдения не видны точно — оставляем как есть
+        // чужие запасы известны только через разведку — и с погрешностью
+        let levels: Vec<i32> = (0..v.players.len()).map(|q| v.players[p as usize].intel.get(&(q as PlayerId)).copied().unwrap_or(0)).collect();
         for (i, pl) in v.players.iter_mut().enumerate() {
-            if i != p as usize {
+            if i == p as usize {
+                continue;
+            }
+            let lvl = levels[i];
+            if lvl >= 30 {
+                let est = |x: i64| GameState::intel_estimate(lvl, x);
+                pl.money = est(pl.money);
+                pl.fuel = est(pl.fuel);
+                for m in crate::defs::Material::ALL {
+                    let x = pl.stock.get(m);
+                    pl.stock.add(m, est(x) - x);
+                }
+            } else {
                 pl.money = 0;
                 pl.fuel = 0;
                 pl.stock = Stock::default();
             }
+            pl.intel.clear();
+            pl.intel_budget.clear();
         }
         // чужие предложения обмена не видны
         v.trades.retain(|k, _| k.split('-').any(|x| x == p.to_string()));
@@ -1711,16 +1837,22 @@ impl GameState {
         }
         v.peace_offers.retain(|k, _| k.split('-').any(|x| x == p.to_string()));
         for (i, pl) in v.players.iter_mut().enumerate() {
-            if i != p as usize {
+            if i == p as usize {
+                continue;
+            }
+            if levels[i] < 70 {
                 pl.project = None;
+                pl.assembling.clear();
+                pl.nukes = 0;
+            }
+            if levels[i] < 50 {
                 pl.parallel.clear();
                 pl.progress.clear();
                 pl.research = None;
                 pl.science = 0;
-                pl.assembling.clear();
-                pl.nukes = 0;
             }
         }
+        v.ultimatums.retain(|k, _| k.split('-').any(|x| x == p.to_string()));
         for t in v.map.tiles.iter_mut() {
             if t.mines.is_some_and(|o| o != p) {
                 t.mines = None;

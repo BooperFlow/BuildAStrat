@@ -317,7 +317,8 @@ impl GameState {
     /// Есть ли повод для войны: противник недавно нападал на нас или наших союзников.
     pub fn casus_belli(&self, p: PlayerId, on: PlayerId) -> bool {
         let hit = |a: PlayerId, b: PlayerId| self.hostility.get(&format!("{a}-{b}")).is_some_and(|&t| self.turn.saturating_sub(t) < 10);
-        hit(on, p) || (0..self.players.len() as PlayerId).any(|a| self.is_ally(p, a) && hit(on, a))
+        let revanche = self.revanche.get(&format!("{p}-{on}")).is_some_and(|&t| t > self.turn);
+        revanche || hit(on, p) || (0..self.players.len() as PlayerId).any(|a| self.is_ally(p, a) && hit(on, a))
     }
 
     /// Нападение на державу, с которой нет войны: нужно подтверждение.
@@ -351,6 +352,9 @@ impl GameState {
         }
         if self.at_war(p, on) {
             return Err("Война уже идёт".into());
+        }
+        if self.players[p as usize].neutral {
+            return Err("Сначала откажитесь от нейтралитета".into());
         }
         if self.is_ally(p, on) {
             return Err("Сначала разорвите союз".into());
@@ -399,6 +403,7 @@ impl GameState {
             self.change_will(p, -5);
         }
         ev.push(GameEvent::WarDeclared { by: p, on, surprise });
+        ev.extend(self.war_side_effects(p, on, surprise || treachery || !cb));
         // оборонительный союз: союзники жертвы вступают в войну
         for a in 0..self.players.len() as PlayerId {
             if a != p && a != on && !self.players[a as usize].defeated && self.is_ally(a, on) && !self.is_ally(a, p) && !self.at_war(a, p) && !self.bound_by_treaty(a, p) {
@@ -769,6 +774,11 @@ impl GameState {
         if terms.value() > 0 {
             self.players[from as usize].prestige += 10;
         }
+        // жёсткий мир рождает реваншизм: долгая обида и повод для новой войны
+        if terms.value() >= 50 {
+            self.add_relation(from, to, -40);
+            self.revanche.insert(format!("{to}-{from}"), self.turn + 30);
+        }
         vec![GameEvent::PeaceSigned { a: from, b: to, cities: terms.cities.len(), money: if terms.money >= 0 { paid } else { -paid } }]
     }
 
@@ -980,6 +990,14 @@ impl GameState {
         self.market.retain(|_, v| *v != 100);
         if !self.victory.realistic {
             return ev;
+        }
+        ev.extend(self.world_body_round());
+        ev.extend(self.ultimatum_round());
+        for p in 0..n {
+            if !self.players[p as usize].defeated {
+                ev.extend(self.intel_round(p));
+                ev.extend(self.coup_round(p));
+            }
         }
         // договоры истекают
         let turn = self.turn;

@@ -6,6 +6,7 @@ pub mod air;
 pub mod army;
 pub mod command;
 pub mod defs;
+pub mod diplomacy;
 pub mod economy;
 pub mod hex;
 pub mod logistics;

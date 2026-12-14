@@ -112,7 +112,7 @@ pub(crate) fn accepts_alliance(st: &GameState, me: PlayerId, from: PlayerId) -> 
         return true;
     }
     let rel = st.relation(me, from);
-    let trust = st.players[from as usize].trust;
+    let trust = st.players[from as usize].trust + st.regime_trust(me, from);
     let common_enemy = st.enemies_of(me).iter().any(|e| st.at_war(from, *e));
     match st.players[me as usize].personality {
         Alliance => rel >= 0 && trust >= 25,
@@ -120,6 +120,12 @@ pub(crate) fn accepts_alliance(st: &GameState, me: PlayerId, from: PlayerId) -> 
         Aggressor => (rel >= 10 || common_enemy) && trust >= 20,
         Isolationist => common_enemy && rel >= 20 && trust >= 40,
     }
+}
+
+/// Принимает ли бот ультиматум: только если заметно слабее.
+pub(crate) fn accepts_ultimatum(st: &GameState, me: PlayerId, from: PlayerId, terms: &crate::war::PeaceTerms) -> bool {
+    let weak = strength(st, me) * 2 < strength(st, from);
+    weak && terms.cities.len() <= 1 && terms.money <= st.players[me as usize].money
 }
 
 /// Принимает ли бот пакт о ненападении.
@@ -247,6 +253,46 @@ fn diplomacy(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
         let force = st.bound_by_treaty(p, e);
         if exec(st, p, Command::DeclareWar { on: e, force }, ev) {
             break; // одна новая война за раз
+        }
+    }
+    // разведка: следить за сильнейшим соседом; при сильной сети — красть технологии
+    if let Some(rival) = (0..n).filter(|&e| e != p && !st.players[e as usize].defeated).max_by_key(|&e| (strength(st, e), std::cmp::Reverse(e))) {
+        let want = if pers == Aggressor || !st.enemies_of(p).is_empty() { 2 } else { 1 };
+        if st.players[p as usize].money > 200 && st.players[p as usize].intel_budget.get(&rival).copied().unwrap_or(0) != want {
+            exec(st, p, Command::SetIntel { target: rival, budget: want }, ev);
+        }
+        if st.check_steal_tech(p, rival).is_ok() {
+            exec(st, p, Command::StealTech { from: rival }, ev);
+        }
+    }
+    // агрессор перед войной предъявляет ультиматум слабому соседу
+    if pers == Aggressor && st.turn >= PEACE_TURNS && st.turn % 7 == p as u32 % 7 {
+        for e in 0..n {
+            if e == p || st.players[e as usize].defeated || st.at_war(p, e) || st.is_ally(p, e) || st.ultimatums.contains_key(&format!("{p}-{e}")) {
+                continue;
+            }
+            if strength(st, p) >= estimate(&view, e) * 2 {
+                let seat = st.players[e as usize].city_hall;
+                let town = st.buildings.values().filter(|b| b.owner == e && b.kind == BuildingKind::Town && b.hex != seat).map(|b| b.hex).min();
+                let terms = crate::war::PeaceTerms { cities: town.into_iter().collect(), money: (st.players[e as usize].money / 3).max(50) };
+                if exec(st, p, Command::Ultimatum { to: e, terms }, ev) {
+                    break;
+                }
+            }
+        }
+    }
+    // ответить на ультиматумы людей
+    let ults: Vec<(PlayerId, crate::war::PeaceTerms)> = st.ultimatums.iter().filter_map(|(k, u)| { let (a, b) = k.split_once('-')?; (b.parse::<PlayerId>().ok()? == p).then(|| Some((a.parse().ok()?, u.terms.clone())))? }).collect();
+    for (from, terms) in ults {
+        let accept = accepts_ultimatum(st, p, from, &terms);
+        exec(st, p, Command::AnswerUltimatum { from, accept }, ev);
+    }
+    // ищущий союзов гарантирует независимость слабым соседям
+    if pers == Alliance && st.turn % 10 == 5 {
+        for e in 0..n {
+            if e != p && !st.players[e as usize].defeated && !st.guarantees.contains(&(p, e)) && st.relation(p, e) >= 20 && strength(st, e) * 2 < strength(st, p) {
+                exec(st, p, Command::Guarantee { target: e }, ev);
+            }
         }
     }
     // пакты и союзы в мирное время

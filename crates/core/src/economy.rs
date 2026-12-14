@@ -264,6 +264,9 @@ impl GameState {
             }
         }
 
+        // НИИ: в городе без университета каждый следующий после третьего даёт вдвое меньше
+        let mut labs_in: HashMap<Option<u32>, i64> = HashMap::new();
+        let uni_in: Vec<Option<u32>> = bs.iter().enumerate().filter(|(k, b)| active[*k] && b.kind == crate::defs::BuildingKind::University).map(|(k, _)| home[k]).collect();
         for (k, b) in bs.iter().enumerate() {
             let d = b.kind.def();
             rep.workers_needed += d.workers;
@@ -297,7 +300,15 @@ impl GameState {
                 rep.fuel_used += d.fuel_in;
                 rep.income += hf(d.money);
                 rep.buildings_income += hf(d.money);
-                rep.science += hf(d.science);
+                let mut sci = hf(d.science);
+                if b.kind == crate::defs::BuildingKind::ResearchLab {
+                    let n = labs_in.entry(home[k]).or_default();
+                    *n += 1;
+                    if *n > 3 && !uni_in.contains(&home[k]) {
+                        sci /= 2;
+                    }
+                }
+                rep.science += sci;
             } else if connected[k] {
                 rep.income += d.money_idle;
                 rep.buildings_income += d.money_idle;

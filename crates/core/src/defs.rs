@@ -750,10 +750,12 @@ const WAREHOUSE: BuildingDef = BuildingDef {
 };
 const OFFICE: BuildingDef = BuildingDef {
     name: "Бизнес-центр",
-    desc: "Крупный доход, но много электричества.",
-    cost: 70,
-    power_in: 3,
-    money: 11,
+    desc: "Офисная высотка в центре города: крупный доход, но много электричества. Только рядом с мэрией или городом.",
+    cost: 90,
+    hp: 22,
+    power_in: 4,
+    money: 15,
+    req: Requirement::Downtown,
     priority: 6,
     tech: Some(Tech::Services),
     workers: 3,

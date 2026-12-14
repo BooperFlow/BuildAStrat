@@ -223,6 +223,9 @@ impl GameState {
                 _ => {}
             }
             let dirty = housing.iter().filter(|(hc, h)| *hc == c.id && polluters.iter().any(|x| self.map.dist(*x, *h) <= 1)).count() as i32;
+            if self.buildings.values().any(|b| b.owner == p && b.kind == BuildingKind::Chp && status.get(&b.id).is_some_and(|s| s.active) && home.get(&b.id) == Some(&c.id)) {
+                why.push(("отопление от ТЭЦ", 1));
+            }
             if dirty > 0 {
                 why.push(("заводской дым рядом с жильём", -(dirty * 2).min(6)));
             }

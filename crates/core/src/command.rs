@@ -100,6 +100,20 @@ pub enum Command {
     Raid { unit: u32 },
     SetDoctrine { doctrine: crate::army::Doctrine },
     StartProject { project: crate::research::Project },
+    /// Перестроить здание на месте (бараки → дом → панельный дом или небоскрёб).
+    Upgrade { hex: Hex, slot: u8, to: BuildingKind },
+    SetGovernment { government: crate::diplomacy::Government },
+    /// Бюджет разведки против державы (0–3).
+    SetIntel { target: u8, budget: u8 },
+    StealTech { from: u8 },
+    GiveTech { to: u8, tech: Tech },
+    Ultimatum { to: u8, terms: PeaceTerms },
+    AnswerUltimatum { from: u8, accept: bool },
+    /// Гарантия независимости (повторно — отозвать).
+    Guarantee { target: u8 },
+    SetNeutral { on: bool },
+    /// «Горячая линия»: личное сообщение.
+    Message { to: u8, text: String },
 }
 
 impl Command {
@@ -149,6 +163,14 @@ impl Command {
             Command::Raid { .. } => "подрыв".into(),
             Command::SetDoctrine { .. } => "военная доктрина".into(),
             Command::StartProject { .. } => "национальный проект".into(),
+            Command::SetGovernment { .. } => "форма правления".into(),
+            Command::SetIntel { .. } | Command::StealTech { .. } => "разведка".into(),
+            Command::GiveTech { .. } => "передача технологии".into(),
+            Command::Ultimatum { .. } | Command::AnswerUltimatum { .. } => "ультиматум".into(),
+            Command::Guarantee { .. } => "гарантия независимости".into(),
+            Command::SetNeutral { .. } => "нейтралитет".into(),
+            Command::Message { .. } => "сообщение".into(),
+            Command::Upgrade { to, .. } => format!("перестройка в «{}»", to.def().name),
         }
     }
 }
@@ -234,6 +256,20 @@ pub enum GameEvent {
     ProjectDone { player: u8, project: crate::research::Project },
     /// Береговая батарея обстреляла корабль.
     CoastalFire { owner: u8, target: UnitKind, damage: i32, hex: Hex },
+    WorldBodyFounded { name: String },
+    Sanctions { against: u8, until: u32 },
+    SanctionsVetoed { against: u8, by: u8 },
+    SpyCaught { spy: u8, by: u8 },
+    TechStolen { by: u8, from: u8, tech: Tech },
+    TechGiven { from: u8, to: u8, tech: Tech },
+    UltimatumIssued { from: u8, to: u8 },
+    UltimatumAccepted { from: u8, to: u8 },
+    UltimatumRejected { from: u8, to: u8 },
+    Guaranteed { by: u8, target: u8 },
+    GuaranteeHonored { by: u8, against: u8 },
+    Neutrality { player: u8, on: bool },
+    Coup { player: u8 },
+    HotLine { from: u8, to: u8, text: String },
 }
 
 impl GameEvent {
@@ -329,6 +365,21 @@ impl GameEvent {
             GameEvent::UnitRetreated { owner, kind, .. } => format!("«{}» ({}) разбит и отступил", kind.def().name, name(owner)),
             GameEvent::ProjectDone { player, project } => format!("{}: завершён национальный проект «{}»", name(player), project.name()),
             GameEvent::CoastalFire { owner, target, damage, .. } => format!("Береговая батарея {} бьёт по «{}»: −{damage}", name(owner), target.def().name),
+            GameEvent::WorldBodyFounded { name } => format!("Основана {name}: агрессоров ждут санкции (у постоянных членов Совета — право вето)"),
+            GameEvent::Sanctions { against, until } => format!("Санкции против {}: торговля закрыта до хода {until}", name(against)),
+            GameEvent::SanctionsVetoed { against, by } => format!("{} наложил вето на санкции против {}", name(by), name(against)),
+            GameEvent::SpyCaught { spy, by } => format!("Контрразведка {} раскрыла агентов {}", name(by), name(spy)),
+            GameEvent::TechStolen { by, from, tech } => format!("Разведка {} добыла у {} секреты: «{}»", name(by), name(from), tech.def().name),
+            GameEvent::TechGiven { from, to, tech } => format!("{} передал союзнику {} технологию «{}»", name(from), name(to), tech.def().name),
+            GameEvent::UltimatumIssued { from, to } => format!("{} предъявил ультиматум {}", name(from), name(to)),
+            GameEvent::UltimatumAccepted { from, to } => format!("{} принял ультиматум {}", name(to), name(from)),
+            GameEvent::UltimatumRejected { from, to } => format!("{} отверг ультиматум {} — у того есть повод для войны", name(to), name(from)),
+            GameEvent::Guaranteed { by, target } => format!("{} гарантирует независимость {}", name(by), name(target)),
+            GameEvent::GuaranteeHonored { by, against } => format!("{} выполняет гарантии и объявляет войну {}", name(by), name(against)),
+            GameEvent::Neutrality { player, on: true } => format!("{} объявил нейтралитет", name(player)),
+            GameEvent::Neutrality { player, on: false } => format!("{} отказался от нейтралитета", name(player)),
+            GameEvent::Coup { player } => format!("Военный переворот у {}!", name(player)),
+            GameEvent::HotLine { from, text, .. } => format!("Горячая линия от {}: {text}", name(from)),
             GameEvent::TileCaptured { by, from, buildings, .. } => {
                 if *buildings > 0 {
                     format!("{} захватил клетку у {} вместе с постройками ({})", name(by), name(from), buildings)
