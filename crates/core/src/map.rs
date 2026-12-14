@@ -241,9 +241,9 @@ impl Map {
                 None
             };
             if geology {
-                if let Some(d) = t.deposit {
-                    // запасы у залежей разные, треть — не видна без разведки
-                    t.mined = (rng.f32() * 0.6 * d.capacity() as f32) as u16;
+                if t.deposit.is_some() {
+                    // запасы — 1000 единиц у каждой; треть залежей не видна без разведки
+                    let _ = rng.f32();
                     t.hidden = rng.f32() < 0.35;
                 }
             }

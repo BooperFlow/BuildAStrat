@@ -110,11 +110,9 @@ impl Deposit {
     }
 
     /// Запасы залежи (единиц сырья).
+    /// Месторождение иссякает после 1000 добытых единиц.
     pub fn capacity(self) -> u16 {
-        match self {
-            Deposit::Iron | Deposit::Coal => 240,
-            Deposit::Uranium => 90,
-        }
+        1000
     }
 
     pub fn material(self) -> Material {

@@ -118,6 +118,9 @@ impl App {
         self.draw_end_turn(st, fr);
         self.draw_attention(st, fr);
         self.draw_selection(st, fr);
+        if fr.overlay.is_some() {
+            self.draw_dropdown(fr);
+        }
         self.draw_notes();
         self.draw_tech_done(st, fr);
         // на телефоне нет наведения: подсказка клетки — только пока палец на экране
@@ -162,6 +165,7 @@ impl App {
         }
         if self.show_tech {
             self.draw_tech_tree(st, fr);
+            self.draw_dropdown(fr);
             self.draw_tooltip(fr);
             return;
         }
@@ -490,13 +494,21 @@ impl App {
         let bs = |ks: &[BuildingKind]| ks.iter().map(|k| Item::B(*k)).collect::<Vec<_>>();
         let items: Vec<Item> = match self.shop_tab {
             0 => {
-                let mut v = vec![Item::Head("Жильё и услуги")];
-                v.extend(bs(&[B::Housing, B::Skyscraper, B::Office, B::ResearchLab]));
+                let mut v = vec![Item::Head("Жильё")];
+                v.extend(bs(&[B::Barracks, B::Housing, B::PanelBlock, B::Skyscraper]));
+                v.push(Item::Head("Услуги и наука"));
+                v.extend(bs(&[B::Office, B::ResearchLab, B::University]));
                 v.push(Item::Head("Продовольствие"));
                 v.extend(bs(&[B::Farm, B::Fishery]));
                 v
             }
-            1 => bs(&[B::HydroPlant, B::CoalPlant, B::SolarPlant, B::PowerPlant, B::NuclearPlant]),
+            1 => {
+                let mut v = vec![Item::Head("Без топлива")];
+                v.extend(bs(&[B::HydroPlant, B::HydroDam, B::SolarPlant, B::WindPlant]));
+                v.push(Item::Head("На топливе"));
+                v.extend(bs(&[B::CoalPlant, B::Chp, B::PowerPlant, B::NuclearPlant]));
+                v
+            }
             2 => {
                 let mut v = vec![Item::Head("Добыча и заводы")];
                 v.extend(bs(&[B::Mine, B::SteelMill, B::MilitaryFactory, B::OilWell, B::Refinery, B::WaterPump]));
@@ -507,15 +519,19 @@ impl App {
             3 => {
                 let mut v = vec![Item::Head("Армия")];
                 v.extend(bs(&[B::MilitaryBase, B::SupplyDepot, B::Bunker]));
+                v.push(Item::Head("Авиация и ПВО"));
+                v.extend(bs(&[B::Airfield, B::AirDefense]));
                 v.push(Item::Head("Верфи и порты"));
-                v.extend(bs(&[B::Shipyard, B::Port]));
+                v.extend(bs(&[B::Shipyard, B::Port, B::CoastalBattery]));
                 v.push(Item::Head("Ракеты"));
                 v.extend(bs(&[B::MissileSilo, B::Abm]));
                 v
             }
             4 => {
                 let mut v = vec![Item::Head("Сухопутные")];
-                v.extend(UnitKind::SHOP.iter().filter(|k| !k.def().naval).map(|k| Item::U(*k)));
+                v.extend(UnitKind::SHOP.iter().filter(|k| !k.def().naval && !k.def().air).map(|k| Item::U(*k)));
+                v.push(Item::Head("Авиация (на аэродроме)"));
+                v.extend(UnitKind::SHOP.iter().filter(|k| k.def().air).map(|k| Item::U(*k)));
                 v.push(Item::Head("Флот"));
                 v.extend(UnitKind::SHOP.iter().filter(|k| k.def().naval).map(|k| Item::U(*k)));
                 if me.knows(Tech::NuclearWeapons) {
@@ -674,6 +690,8 @@ impl App {
                         Requirement::OnDeposit => tip.push(("Требует: залежь (железо, уголь, уран)".into(), TEXT)),
                         Requirement::Coastal => tip.push(("Требует: побережье моря".into(), WATER)),
                         Requirement::Fertile => tip.push(("Требует: равнина или река".into(), GOOD)),
+                        Requirement::River => tip.push(("Требует: река в клетке".into(), WATER)),
+                        Requirement::Windy => tip.push(("Требует: холмы или побережье".into(), TEXT)),
                         Requirement::Downtown => tip.push(("Требует: центр города — рядом с мэрией или городом".into(), GILT)),
                         Requirement::None => {}
                     }
@@ -740,8 +758,21 @@ impl App {
                         tip.push(("Бронированный: пехота его почти не пробивает; в лесу, холмах и городе слабее".into(), TEXT_DIM));
                     }
                     tip.push((format!("Ход {}  Содержание {}$/ход", fmt_moves(d.moves), d.upkeep), TEXT));
-                    tip.push((if d.needs_base { "Ставится рядом с военной базой" } else { "Ставится рядом с мэрией или базой" }.into(), TEXT_DIM));
-                    (Tool::Unit(*k), d.name, d.cost, tip)
+                    let place = if d.air {
+                        "Покупается на своём аэродроме (щёлкните по нему)"
+                    } else if d.naval {
+                        "Спускается на воду у верфи"
+                    } else if d.needs_base {
+                        "Ставится рядом с военной базой"
+                    } else {
+                        "Ставится рядом с мэрией или базой"
+                    };
+                    tip.push((place.into(), TEXT_DIM));
+                    let price = st.unit_cost(v, *k);
+                    if price > d.cost {
+                        tip.push((format!("Новая модель: первые ходы дороже ({price} вместо {})", d.cost), FUEL));
+                    }
+                    (Tool::Unit(*k), d.name, price, tip)
                 }
             };
             let active = self.tool == Some(tool) && !matches!(it, Item::NukeBuy);
@@ -1114,7 +1145,13 @@ impl App {
                 let col = rgb(st.players[u.owner as usize].color);
                 draw_circle(pc.x, pc.y, 38.0, col);
                 unit_icon(u.kind, pc, 26.0, WHITE);
-                let title = if self.group.is_empty() { d.name.to_string() } else { format!("{} + ещё {}", d.name, self.group.len()) };
+                let title = if !self.group.is_empty() {
+                    format!("{} + ещё {}", d.name, self.group.len())
+                } else if let Some(div) = u.division {
+                    format!("{} · дивизия ({})", d.name, st.division_units(div).len())
+                } else {
+                    d.name.to_string()
+                };
                 self.gfx.text(&title, tx, r.y + 30.0, 20, GILT, true);
                 self.gfx.text(&st.players[u.owner as usize].name, tx, r.y + 48.0, 13, col, false);
                 self.bar(tx, r.y + 58.0, 150.0, u.hp, d.hp, "ОЗ");
@@ -1142,40 +1179,53 @@ impl App {
                     info.push_str(" · тратит топливо");
                 }
                 self.gfx.text(&info, tx, r.y + 132.0, 12, if supplied { GOOD } else { FUEL }, false);
-                // действия юнита
+                // действия юнита — в выпадающем меню
                 if Some(u.owner) == viewer && my_turn {
                     let br = Rect::new(r.x + r.w - 150.0, r.y + 38.0, 138.0, 28.0);
+                    let o = u.owner;
+                    let mut items: Vec<(String, bool, Action)> = Vec::new();
                     if u.kind == UnitKind::Settlers {
-                        match st.check_found_city(u.owner, id) {
-                            Ok(_) => {
-                                if self.gfx.button(br, "Основать город", true) {
-                                    fr.actions.push(Action::Cmd(Command::FoundCity { unit: id }));
-                                }
-                            }
-                            Err(e) => {
-                                self.gfx.button(br, "Основать город", false);
-                                if br.contains(mouse()) {
-                                    fr.tooltip = vec![("Нельзя основать город".into(), BAD), (e, TEXT)];
-                                }
+                        items.push(("Основать город".into(), st.check_found_city(o, id).is_ok(), Action::Cmd(Command::FoundCity { unit: id })));
+                    }
+                    if st.check_sabotage(o, id).is_ok() {
+                        items.push(("Уничтожить сети".into(), true, Action::Cmd(Command::Sabotage { unit: id })));
+                    }
+                    if st.players[o as usize].old_capital.is_some_and(|h| st.map.dist(h, u.hex) <= 1) {
+                        items.push((format!("Восстановить мэрию ({} $)", buildastrat_core::war::REBUILD_COST), st.check_rebuild_capital(o).is_ok(), Action::Cmd(Command::RebuildCapital)));
+                    }
+                    if st.players[o as usize].knows(Tech::Geology) && !d.naval && !d.air {
+                        items.push(("Геологоразведка вокруг".into(), !u.attacked && u.moves > 0, Action::Cmd(Command::Survey { unit: id })));
+                    }
+                    if matches!(u.kind, UnitKind::Sapper | UnitKind::PatrolBoat) {
+                        items.push(("Поставить мины (2 снар.)".into(), st.check_lay_mines(o, id).is_ok(), Action::Cmd(Command::LayMines { unit: id })));
+                        items.push(("Снять мины рядом".into(), !u.attacked, Action::Cmd(Command::ClearMines { unit: id })));
+                    }
+                    if u.kind == UnitKind::Saboteur {
+                        items.push(("Подорвать здание".into(), st.check_raid(o, id).is_ok(), Action::Cmd(Command::Raid { unit: id })));
+                    }
+                    if let Ok(c) = st.check_modernize(o, id) {
+                        items.push((format!("Модернизировать ({c})"), true, Action::Cmd(Command::Modernize { unit: id })));
+                    }
+                    match u.division {
+                        Some(_) => items.push(("Расформировать дивизию".into(), true, Action::Cmd(Command::DisbandDivision { unit: id }))),
+                        None => {
+                            let n = st.map.get(u.hex).map_or(0, |t| t.slots.iter().filter(|s| matches!(s, Slot::Unit(x) if st.units.get(x).is_some_and(|x| x.owner == o && !x.kind.def().naval))).count());
+                            if n >= 2 && !d.naval {
+                                items.push((format!("Сформировать дивизию ({n})"), true, Action::Cmd(Command::FormDivision { hex: u.hex })));
                             }
                         }
-                    } else if st.check_sabotage(u.owner, id).is_ok() && self.gfx.button(br, "Уничтожить сети", true) {
-                        fr.actions.push(Action::Cmd(Command::Sabotage { unit: id }));
-                    } else if st.players[u.owner as usize].old_capital.is_some_and(|h| st.map.dist(h, u.hex) <= 1) {
-                        let ok = st.check_rebuild_capital(u.owner);
-                        if self.gfx.button(br, "Восстановить мэрию", ok.is_ok()) {
-                            fr.actions.push(Action::Cmd(Command::RebuildCapital));
+                    }
+                    if !items.is_empty() {
+                        let open = self.dropdown == Some((252, 6));
+                        if self.gfx.button(br, if open { "Действия ▴" } else { "Действия ▾" }, true) {
+                            fr.actions.push(Action::Dropdown(if open { None } else { Some((252, 6)) }));
                         }
-                        if br.contains(mouse()) {
-                            let mut tip = vec![
-                                ("Восстановить мэрию".into(), GILT),
-                                (format!("{} денег и {} стали; столица снова постоянная", buildastrat_core::war::REBUILD_COST, buildastrat_core::war::REBUILD_STEEL), TEXT),
-                            ];
-                            if let Err(e) = ok {
-                                tip.push((e, BAD));
-                            }
-                            fr.tooltip = tip;
+                        if open {
+                            fr.overlay = Some((br, items));
                         }
+                    }
+                    if d.hangar > 0 {
+                        self.plane_strip(st, id, r, fr);
                     }
                     // груз транспорта: высадка
                     for (n, c) in u.cargo.iter().enumerate() {
@@ -1276,6 +1326,22 @@ impl App {
                         }
                     }
                 }
+                if Some(b.owner) == viewer && my_turn {
+                    let ups = GameState::upgrades(b.kind);
+                    for (n, to) in ups.iter().enumerate() {
+                        let ur = Rect::new(r.x + r.w - 190.0, r.y + 36.0 + n as f32 * 32.0, 178.0, 28.0);
+                        let ok = st.check_upgrade(b.owner, b.hex, b.slot as usize, *to);
+                        if self.gfx.button(ur, &format!("→ {}", to.def().name), ok.is_ok()) {
+                            fr.actions.push(Action::Cmd(Command::Upgrade { hex: b.hex, slot: b.slot, to: *to }));
+                        }
+                        if ur.contains(mouse()) {
+                            fr.tooltip = vec![(format!("Перестроить в «{}»", to.def().name), GILT), (ok.err().unwrap_or_else(|| "Жители и работа остаются, платится разница".into()), TEXT)];
+                        }
+                    }
+                    if b.kind == BuildingKind::Airfield {
+                        self.plane_strip(st, id, r, fr);
+                    }
+                }
                 if b.kind == BuildingKind::Mine {
                     if let Some((dep, mined)) = st.map.get(b.hex).and_then(|t| t.deposit.map(|d| (d, t.mined))) {
                         let left = dep.capacity().saturating_sub(mined);
@@ -1333,8 +1399,49 @@ impl App {
                     self.gfx.text(&l, tx, y, 13, TEXT, false);
                     y += 18.0;
                 }
+                if t.terrain == buildastrat_core::Terrain::Swamp {
+                    if let Some(v) = viewer {
+                        let dr = Rect::new(r.x + r.w - 150.0, r.y + 38.0, 138.0, 28.0);
+                        if self.gfx.button(dr, "Осушить (80)", st.in_reach(v, h) && my_turn) {
+                            fr.actions.push(Action::Cmd(Command::Drain { hex: h }));
+                        }
+                    }
+                }
             }
             Selection::None => {}
+        }
+    }
+
+    /// Самолёты базы (аэродрома или авианосца): вылет и перебазирование.
+    fn plane_strip(&self, st: &GameState, base: u32, r: Rect, fr: &mut Frame) {
+        let planes = st.planes_at(base);
+        if planes.is_empty() {
+            return;
+        }
+        let w = 170.0;
+        for (n, pid) in planes.iter().enumerate() {
+            let Some(p) = st.units.get(pid) else { continue };
+            let row = n / 3;
+            let pr = Rect::new(r.x + (n % 3) as f32 * (w + 6.0), r.y - 40.0 - row as f32 * 36.0, w - 34.0, 30.0);
+            let rb = Rect::new(pr.x + pr.w + 2.0, pr.y, 30.0, 30.0);
+            fr.rects.push(Rect::new(pr.x, pr.y, w, 30.0));
+            let label = format!("{} {}/{}", p.kind.def().name, p.hp, p.kind.def().hp);
+            if self.gfx.button_sized(pr, &label, !p.attacked, 12) {
+                fr.actions.push(Action::Tool(Some(Tool::AirMission(*pid))));
+            }
+            if pr.contains(mouse()) {
+                fr.tooltip = vec![
+                    (p.kind.def().name.to_string(), GILT),
+                    (if p.attacked { "Уже летал в этом ходу".to_string() } else { format!("Вылет: выберите цель в радиусе {} клеток", st.air_radius(p)) }, TEXT),
+                    (p.kind.def().desc.to_string(), TEXT_DIM),
+                ];
+            }
+            if self.gfx.button_sized(rb, "⇄", true, 14) {
+                fr.actions.push(Action::Tool(Some(Tool::Rebase(*pid))));
+            }
+            if rb.contains(mouse()) {
+                fr.tooltip = vec![("Перебазировать на другой аэродром или авианосец".into(), TEXT)];
+            }
         }
     }
 

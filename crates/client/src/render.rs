@@ -384,6 +384,28 @@ impl App {
                     let ok = st.check_disembark(v, u, h, k).is_ok();
                     tri(c, s, k, if ok { Color::new(0.3, 1.0, 0.4, 0.35) } else { Color::new(1.0, 0.2, 0.2, 0.35) });
                 }
+                Some(Tool::AirMission(u)) => {
+                    // радиус вылета и угроза ПВО над целью
+                    if let Some(pl) = st.units.get(&u) {
+                        if let Some(b) = st.base_hex(pl) {
+                            let r = st.air_radius(pl);
+                            let bc = self.hex_screen(b);
+                            draw_circle_lines(bc.x, bc.y, r as f32 * s * 1.73, 2.0, Color::new(0.6, 0.85, 1.0, 0.7));
+                        }
+                    }
+                    let ok = st.check_air_mission(v, u, h, k, true).is_ok();
+                    tri(c, s, k, if ok { Color::new(1.0, 0.5, 0.2, 0.4) } else { Color::new(0.5, 0.5, 0.5, 0.3) });
+                    let t = st.air_threat(v, h);
+                    if t.chance > 0.0 {
+                        let txt = format!("риск {:.0}%", t.chance * 100.0);
+                        self.gfx.text(&txt, c.x - 20.0, c.y - s * 0.6, 13, BAD, true);
+                    }
+                }
+                Some(Tool::Rebase(_)) => fill_hex(c, s, Color::new(0.6, 0.85, 1.0, 0.2)),
+                Some(Tool::Canal) => {
+                    let ok = st.check_project(v, buildastrat_core::research::Project::Canal(h)).is_ok();
+                    fill_hex(c, s, if ok { Color::new(0.3, 0.6, 1.0, 0.35) } else { Color::new(1.0, 0.2, 0.2, 0.25) });
+                }
                 None => tri(c, s, k, Color::new(1.0, 1.0, 1.0, 0.16)),
             }
         }
@@ -412,7 +434,7 @@ impl App {
                 let p = &st.players[b.owner as usize];
                 let col = rgb(p.color);
                 let ally = viewer.is_some_and(|v| st.is_ally(v, b.owner));
-                let mut label = if b.kind == BuildingKind::CityHall { format!("★ {}", p.name) } else { format!("{} · город", p.name) };
+                let mut label = if b.kind == BuildingKind::CityHall { format!("★ {} · {}", b.name, p.name) } else { format!("{} · {}", b.name, p.name) };
                 if ally {
                     label.push_str(" · союзник");
                 }
@@ -538,6 +560,36 @@ fn decor(t: Terrain, p: Vec2, s: f32, k: usize) {
                 line(p, p + vec2(-0.2, -0.4) * s, 1.2, c);
                 line(p, p + vec2(0.1, -0.45) * s, 1.2, c);
                 line(p, p + vec2(0.3, -0.3) * s, 1.2, c);
+            }
+        }
+        Terrain::Steppe => {
+            if k % 2 == 0 {
+                let c = Color::from_rgba(150, 140, 70, 220);
+                line(p + vec2(-0.4, 0.0) * s, p + vec2(-0.2, -0.35) * s, 1.2, c);
+                line(p + vec2(0.1, 0.0) * s, p + vec2(0.25, -0.3) * s, 1.2, c);
+            }
+        }
+        Terrain::Swamp => {
+            let c = Color::from_rgba(60, 90, 80, 200);
+            draw_ellipse(p.x, p.y, s * 0.45, s * 0.18, 0.0, c);
+            line(p + vec2(0.2, -0.05) * s, p + vec2(0.25, -0.5) * s, 1.2, Color::from_rgba(70, 100, 50, 255));
+            line(p + vec2(-0.2, -0.05) * s, p + vec2(-0.3, -0.45) * s, 1.2, Color::from_rgba(70, 100, 50, 255));
+        }
+        Terrain::Jungle => {
+            for (dx, dy) in [(-0.4, 0.1), (0.35, 0.15), (0.0, -0.25)] {
+                let q = p + vec2(dx, dy) * s;
+                draw_circle(q.x, q.y, s * 0.28, Color::from_rgba(24, 78, 34, 255));
+                draw_circle(q.x - s * 0.08, q.y - s * 0.08, s * 0.15, Color::from_rgba(44, 110, 50, 255));
+            }
+        }
+        Terrain::Tundra => {
+            if k % 2 == 1 {
+                line(p + vec2(-0.5, 0.05) * s, p + vec2(0.5, -0.05) * s, 1.5, Color::from_rgba(200, 205, 200, 220));
+            }
+        }
+        Terrain::Ice => {
+            if k % 2 == 0 {
+                line(p + vec2(-0.4, -0.2) * s, p + vec2(0.3, 0.25) * s, 1.2, Color::from_rgba(180, 200, 215, 255));
             }
         }
     }

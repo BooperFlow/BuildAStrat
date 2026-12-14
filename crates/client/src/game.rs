@@ -21,6 +21,12 @@ pub enum Tool {
     Nuke,
     /// Высадка юнита с транспорта: куда.
     Disembark(u32),
+    /// Вылет самолёта: цель.
+    AirMission(u32),
+    /// Перебазировать самолёт: куда.
+    Rebase(u32),
+    /// Национальный проект «Канал»: где.
+    Canal,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,6 +79,10 @@ pub enum Action {
     Peace(Option<u8>),
     /// Раскрыть/закрыть выпадающее меню.
     Dropdown(Option<(u8, u8)>),
+    /// Окно условий ультиматума.
+    UltimatumTo(u8),
+    /// Окно «горячей линии».
+    MessageTo(Option<u8>),
     /// Выбрать объект и показать его.
     Focus(Selection, Vec2),
     /// Свернуть/развернуть раздел магазина.
@@ -158,6 +168,12 @@ pub struct App {
     pub confirm_reason: Option<String>,
     /// Раскрытое выпадающее меню: (игрок, какое меню).
     pub dropdown: Option<(u8, u8)>,
+    /// Окно условий — для ультиматума, а не для мира.
+    pub ultimatum_mode: bool,
+    /// «Горячая линия»: кому пишем и текст.
+    pub msg_to: Option<u8>,
+    pub msg_text: String,
+    pub msg_focus: Option<u32>,
     /// Свёрнутые разделы магазина.
     pub collapsed: std::collections::HashSet<&'static str>,
     /// Вспышки ядерных взрывов: (центр, время).
@@ -212,6 +228,10 @@ impl App {
             peace_draft: Default::default(),
             confirm_reason: None,
             dropdown: None,
+            ultimatum_mode: false,
+            msg_to: None,
+            msg_text: String::new(),
+            msg_focus: None,
             collapsed: Default::default(),
             blasts: Vec::new(),
             autosave_pending: false,
@@ -300,6 +320,24 @@ impl App {
         for a in fr.actions {
             self.do_action(a);
         }
+        // набор сообщения «горячей линии»
+        if self.msg_to.is_some() {
+            while let Some(c) = get_char_pressed() {
+                if !c.is_control() && self.msg_text.chars().count() < 200 {
+                    self.msg_text.push(c);
+                }
+            }
+            if is_key_pressed(KeyCode::Backspace) {
+                self.msg_text.pop();
+            }
+            if is_key_pressed(KeyCode::Enter) && !self.msg_text.trim().is_empty() {
+                if let Some(to) = self.msg_to.take() {
+                    let text = std::mem::take(&mut self.msg_text);
+                    self.backend.send(Command::Message { to, text });
+                }
+            }
+            return;
+        }
         if !blocked {
             self.hotkeys(modal);
         }
@@ -345,6 +383,10 @@ impl App {
                 GameEvent::NuclearWinterWarning { .. } => Some(Sfx::Error),
                 GameEvent::GameOver { .. } => Some(Sfx::Victory),
                 GameEvent::AidArrived { to, .. } if Some(*to) == viewer => Some(Sfx::Build),
+                GameEvent::HotLine { to, .. } if Some(*to) == viewer => Some(Sfx::Notify),
+                GameEvent::PlaneShotDown { .. } | GameEvent::MineHit { .. } | GameEvent::CoastalFire { .. } => Some(Sfx::Explosion),
+                GameEvent::ProjectDone { player, .. } if Some(*player) == viewer => Some(Sfx::Victory),
+                GameEvent::UltimatumIssued { to, .. } if Some(*to) == viewer => Some(Sfx::Error),
                 _ => None,
             };
             if let Some(x) = sfx {
@@ -373,7 +415,10 @@ impl App {
                 | GameEvent::PactProposed { from, to }
                 | GameEvent::PactDeclined { from, to }
                 | GameEvent::AidArrived { from, to } => Some(*from) == viewer || Some(*to) == viewer,
-                GameEvent::DepositExhausted { player, .. } | GameEvent::StoreOverflow { player, .. } => Some(*player) == viewer,
+                GameEvent::DepositExhausted { player, .. } | GameEvent::StoreOverflow { player, .. } | GameEvent::Surveyed { player, .. } | GameEvent::ReconFlight { player, .. } => Some(*player) == viewer,
+                GameEvent::HotLine { from, to, .. } | GameEvent::UltimatumIssued { from, to } => Some(*from) == viewer || Some(*to) == viewer,
+                GameEvent::SpyCaught { spy, by } | GameEvent::TechStolen { by: spy, from: by, .. } => Some(*spy) == viewer || Some(*by) == viewer,
+                GameEvent::MineHit { owner, hex, .. } | GameEvent::PlaneShotDown { owner, hex, .. } => Some(*owner) == viewer || !st.fog || viewer.is_some_and(|v| st.map.index(*hex).is_some_and(|i| st.visible_set(v)[i])),
                 GameEvent::ConvoyCaptured { by, owner, .. } => Some(*by) == viewer || Some(*owner) == viewer,
                 // о чужом перехвате ПРО знают все (взрыв в небе виден)
                 // в тумане не рассказываем о чужих стычках вдали
@@ -395,6 +440,10 @@ impl App {
                     GameEvent::PeaceSigned { .. } | GameEvent::PactSigned { .. } | GameEvent::PeaceProposed { .. } | GameEvent::PactProposed { .. } | GameEvent::AidArrived { .. } => ALLY,
                     GameEvent::NukeIntercepted { .. } | GameEvent::CapitalRestored { .. } => GOOD,
                     GameEvent::DepositExhausted { .. } | GameEvent::StoreOverflow { .. } => FUEL,
+                    GameEvent::HotLine { .. } | GameEvent::TechGiven { .. } | GameEvent::Guaranteed { .. } => ALLY,
+                    GameEvent::Sanctions { .. } | GameEvent::Coup { .. } | GameEvent::UltimatumIssued { .. } | GameEvent::GuaranteeHonored { .. } | GameEvent::UltimatumRejected { .. } => BAD,
+                    GameEvent::ProjectDone { .. } | GameEvent::WorldBodyFounded { .. } | GameEvent::TechStolen { .. } => GILT,
+                    GameEvent::PlaneShotDown { owner, .. } | GameEvent::MineHit { owner, .. } | GameEvent::UnitRetreated { owner, .. } if Some(*owner) == viewer => BAD,
                     GameEvent::ConvoyCaptured { by, .. } if Some(*by) == viewer => GOOD,
                     GameEvent::ConvoyCaptured { .. } => BAD,
                     _ => TEXT,
@@ -731,6 +780,42 @@ impl App {
                     },
                     Err(e) => notes.push(e),
                 },
+                Tool::AirMission(unit) if is_mouse_button_pressed(MouseButton::Left) => match st.check_air_mission(v, unit, hex, slot, false) {
+                    Ok(_) => {
+                        out.push(Command::AirMission { unit, hex, slot: s8, force: false });
+                        self.tool = None;
+                    }
+                    Err(e) if buildastrat_core::war::needs_confirm(&e) => {
+                        self.friendly_confirm = Some(Command::AirMission { unit, hex, slot: s8, force: true });
+                        self.confirm_reason = Some(e);
+                        self.tool = None;
+                    }
+                    Err(e) => notes.push(e),
+                },
+                Tool::Rebase(unit) if is_mouse_button_pressed(MouseButton::Left) => {
+                    // аэродром в клетке или свой авианосец
+                    let to = st.airfield_at(v, hex).or_else(|| match st.slot(hex, slot) {
+                        Some(Slot::Unit(c)) if st.units.get(&c).is_some_and(|c| c.owner == v && c.kind.def().hangar > 0) => Some(c),
+                        _ => None,
+                    });
+                    match to.ok_or_else(|| "Щёлкните по своему аэродрому или авианосцу".to_string()).and_then(|t| st.check_rebase(v, unit, t).map(|_| t)) {
+                        Ok(t) => {
+                            out.push(Command::Rebase { unit, to: t });
+                            self.tool = None;
+                        }
+                        Err(e) => notes.push(e),
+                    }
+                }
+                Tool::Canal if is_mouse_button_pressed(MouseButton::Left) => {
+                    let pr = buildastrat_core::research::Project::Canal(hex);
+                    match st.check_project(v, pr) {
+                        Ok(()) => {
+                            out.push(Command::StartProject { project: pr });
+                            self.tool = None;
+                        }
+                        Err(e) => notes.push(e),
+                    }
+                }
                 Tool::Unit(kind) if is_mouse_button_pressed(MouseButton::Left) => match st.check_buy_unit(v, kind, hex, slot) {
                     Ok(()) => out.push(Command::BuyUnit { kind, hex, slot: s8 }),
                     Err(e) => notes.push(e),
@@ -748,7 +833,13 @@ impl App {
             if crate::touch::rmb_pressed() {
                 if let Selection::Unit(uid) = self.selection {
                     if my_turn && st.units.get(&uid).is_some_and(|u| u.owner == v) {
+                        let div = st.units.get(&uid).and_then(|u| u.division);
                         match st.slot(hex, slot) {
+                            // дивизия идёт целиком
+                            Some(Slot::Empty) if div.is_some() && hex != st.units[&uid].hex => match st.check_move_division(v, uid, hex) {
+                                Ok(_) => out.push(Command::MoveDivision { unit: uid, hex }),
+                                Err(e) => notes.push(e),
+                            },
                             Some(Slot::Empty) => match st.check_move(v, uid, hex, slot) {
                                 Ok(_) => out.push(Command::MoveUnit { unit: uid, hex, slot: s8 }),
                                 Err(e) => notes.push(e),
@@ -873,6 +964,9 @@ impl App {
                 self.tool = None;
             }
             Action::Tool(t) => {
+                if t == Some(Tool::Canal) {
+                    self.show_tech = false;
+                }
                 self.tool = t;
                 if t.is_some() {
                     self.selection = Selection::None;
@@ -909,6 +1003,17 @@ impl App {
             Action::Peace(p) => {
                 self.peace_with = p;
                 self.peace_draft = Default::default();
+                self.ultimatum_mode = false;
+            }
+            Action::UltimatumTo(p) => {
+                self.peace_with = Some(p);
+                self.peace_draft = Default::default();
+                self.ultimatum_mode = true;
+            }
+            Action::MessageTo(p) => {
+                self.msg_to = p;
+                self.msg_text.clear();
+                self.msg_focus = Some(1);
             }
             Action::PeaceCity(h) => {
                 let c = &mut self.peace_draft.cities;

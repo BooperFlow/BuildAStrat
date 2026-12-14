@@ -41,6 +41,51 @@ impl App {
         if self.gfx.button(Rect::new(r.x + r.w - 130.0, r.y + 14.0, 110.0, 30.0), "Закрыть", true) {
             fr.actions.push(Action::Tech(false));
         }
+        // направления, проекты, доктрина
+        let busy = st.researching(v);
+        let slots = st.research_slots(v);
+        self.gfx.text(&format!("Направлений: {}/{slots} (больше — с НИИ и университетами)", busy.len()), r.x + 24.0, r.y + 78.0, 12, SCIENCE, false);
+        {
+            use buildastrat_core::research::Project;
+            let pr = Rect::new(r.x + r.w - 380.0, r.y + 14.0, 120.0, 30.0);
+            let open = self.dropdown == Some((251, 7));
+            let label = match me.project {
+                Some(ps) => format!("{} · {} х.", ps.kind.name(), ps.done_at.saturating_sub(st.turn)),
+                None => "Проекты ▾".to_string(),
+            };
+            let pr = if me.project.is_some() { Rect::new(r.x + r.w - 470.0, pr.y, 210.0, 30.0) } else { pr };
+            if self.gfx.button_sized(pr, &label, me.project.is_none(), 12) {
+                fr.actions.push(Action::Dropdown(if open { None } else { Some((251, 7)) }));
+            }
+            if open {
+                let mut items: Vec<(String, bool, Action)> = Vec::new();
+                for p in [Project::AtomicBomb, Project::SpaceProgram] {
+                    let (m, stl, u, t, _) = p.cost();
+                    let ok = st.check_project(v, p);
+                    items.push((format!("{} — {m} $, {stl} ст.{}, {t} х.", p.name(), if u > 0 { format!(", {u} ур.") } else { String::new() }), ok.is_ok(), Action::Cmd(Command::StartProject { project: p })));
+                }
+                let (m, stl, _, t, techs) = Project::Canal(buildastrat_core::Hex::new(0, 0)).cost();
+                let can = techs.iter().all(|x| me.knows(*x)) && me.project.is_none();
+                items.push((format!("Канал… — {m} $, {stl} ст., {t} х. (выбрать место)"), can, Action::Tool(Some(crate::game::Tool::Canal))));
+                fr.overlay = Some((pr, items));
+            }
+            let dr = Rect::new(r.x + r.w - 250.0, r.y + 14.0, 112.0, 30.0);
+            let dopen = self.dropdown == Some((251, 8));
+            let dl = me.doctrine.map_or("Доктрина ▾".to_string(), |d| d.name().to_string());
+            if self.gfx.button_sized(dr, &dl, me.doctrine.is_none() && me.knows(Tech::MilitaryScience), 12) {
+                fr.actions.push(Action::Dropdown(if dopen { None } else { Some((251, 8)) }));
+            }
+            if dr.contains(umouse()) {
+                fr.tooltip = match me.doctrine {
+                    Some(d) => vec![(d.name().into(), GILT), (d.desc().into(), TEXT)],
+                    None => vec![("Военная доктрина".into(), GILT), ("Выбирается один раз после «Военного дела»".into(), TEXT)],
+                };
+            }
+            if dopen {
+                let items = buildastrat_core::army::Doctrine::ALL.iter().map(|d| (format!("{} — {}", d.name(), d.desc()), true, Action::Cmd(Command::SetDoctrine { doctrine: *d }))).collect();
+                fr.overlay = Some((dr, items));
+            }
+        }
 
         let cols = Tech::ALL.iter().map(|t| depth(*t)).max().unwrap_or(0) + 1;
         // вертикальный экран: эпохи идут сверху вниз, а не слева направо
@@ -101,7 +146,7 @@ impl App {
             let n = pos[&t];
             let d = t.def();
             let known = me.knows(t);
-            let current = me.research == Some(t);
+            let current = busy.contains(&t);
             let avail = st.can_research(v, t);
             let hov = n.contains(umouse());
             let bg = if known {
@@ -122,13 +167,15 @@ impl App {
             let status = if known {
                 "изучено".to_string()
             } else {
-                let left = if current { (cost - me.science).max(0) } else { cost };
+                let share = if busy.is_empty() { sci } else { sci / busy.len() as i64 };
+                let left = if current { (cost - st.progress_of(v, t)).max(0) } else { cost };
+                let sci = if current { share } else { sci };
                 let turns = if sci > 0 { (left + sci - 1) / sci } else { 99 };
                 format!("{cost} очков · ~{turns} х.")
             };
             self.gfx.text(&status, n.x + 10.0, n.y + 38.0, 11, if known { GILT } else { TEXT_DIM }, false);
             if current {
-                let f = (me.science as f32 / cost as f32).clamp(0.0, 1.0);
+                let f = (st.progress_of(v, t) as f32 / cost as f32).clamp(0.0, 1.0);
                 draw_rectangle(n.x + 2.0, n.y + n.h - 5.0, (n.w - 4.0) * f, 3.0, SCIENCE);
             }
             // что открывает
@@ -177,11 +224,16 @@ impl App {
                         tip.push((format!("Уже известна {others} державам: дешевле (−20% за каждую)"), GOOD));
                     }
                 }
-                if avail && !current {
-                    tip.push(("Нажмите, чтобы исследовать".into(), SCIENCE));
+                if t == Tech::NuclearWeapons && !known {
+                    tip.push(("Только через национальный «Атомный проект»".into(), BAD));
+                }
+                if current {
+                    tip.push(("Нажмите, чтобы снять с исследования".into(), SCIENCE));
+                } else if avail {
+                    tip.push(("Нажмите, чтобы исследовать (параллельно, если есть свободное направление)".into(), SCIENCE));
                 }
                 fr.tooltip = tip;
-                if avail && left_click() {
+                if (avail || current) && left_click() {
                     crate::audio::play(crate::audio::Sfx::Click);
                     fr.actions.push(Action::Cmd(Command::SetResearch { tech: t }));
                 }
@@ -197,6 +249,10 @@ impl App {
         }
         if let Some(p) = self.peace_with {
             self.draw_peace(st, v, p, fr);
+            return;
+        }
+        if let Some(p) = self.msg_to {
+            self.draw_hotline(st, p, fr);
             return;
         }
         let realistic = st.victory.realistic;
@@ -215,6 +271,31 @@ impl App {
         let me = &st.players[v as usize];
         let mut y = r.y + 50.0;
         if realistic {
+            // форма правления, нейтралитет, международная организация
+            let gov = format!("{}{}", me.government.name(), if me.neutral { " · нейтралитет" } else { "" });
+            let gr = Rect::new(r.x + 250.0, r.y + 16.0, 220.0, 28.0);
+            let gopen = self.dropdown == Some((250, 9));
+            if self.gfx.button_sized(gr, &format!("{gov} ▾"), true, 12) {
+                fr.actions.push(Action::Dropdown(if gopen { None } else { Some((250, 9)) }));
+            }
+            if gopen {
+                use buildastrat_core::diplomacy::Government;
+                let early = st.turn <= 3;
+                let items = vec![
+                    ("Демократия: войну без повода объявить труднее, демократии доверяют".to_string(), early && me.government != Government::Democracy, Action::Cmd(Command::SetGovernment { government: Government::Democracy })),
+                    ("Диктатура: войны по своей воле, риск переворота".to_string(), early && me.government != Government::Dictatorship, Action::Cmd(Command::SetGovernment { government: Government::Dictatorship })),
+                    (if me.neutral { "Отказаться от нейтралитета".to_string() } else { "Объявить нейтралитет".to_string() }, true, Action::Cmd(Command::SetNeutral { on: !me.neutral })),
+                ];
+                fr.overlay = Some((gr, items));
+            }
+            if let Some(w) = &st.world {
+                let names: Vec<&str> = w.permanent.iter().map(|p| st.players[*p as usize].name.as_str()).collect();
+                let mut t = format!("{}: постоянные члены СБ — {}", w.name(), names.join(", "));
+                if st.sanctioned(v) {
+                    t += &format!(" · против вас санкции до хода {}", me.sanctions_until);
+                }
+                self.gfx.text(&t, r.x + 24.0, r.y + r.h - 56.0, 12, if st.sanctioned(v) { BAD } else { TEXT_DIM }, false);
+            }
             self.gfx.text(&format!("Доверие к вам: {} · воля {}%", me.trust, me.will), r.x + r.w - 24.0 - self.gfx.text_w(&format!("Доверие к вам: {} · воля {}%", me.trust, me.will), 13, false), r.y + 34.0, 13, TEXT_DIM, false);
             // политика: налоги и военная экономика (на узком экране — выпадающее меню)
             y += 6.0;
@@ -233,6 +314,9 @@ impl App {
                         .map(|(i, n)| (format!("Налоги {n}"), me.tax != i as u8, Action::Cmd(Command::SetPolicy { tax: i as u8, war_economy: me.war_economy })))
                         .collect();
                     items.push((if me.war_economy { "Выключить военную экономику".into() } else { "Военная экономика".into() }, true, Action::Cmd(Command::SetPolicy { tax: me.tax, war_economy: !me.war_economy })));
+                    for (i, n) in ["как обычно", "жильё", "промышленность", "армия"].iter().enumerate() {
+                        items.push((format!("Энергия первым: {n}"), me.power_priority != i as u8, Action::Cmd(Command::SetPowerPriority { priority: i as u8 })));
+                    }
                     fr.overlay = Some((br, items));
                 }
             } else {
@@ -252,6 +336,16 @@ impl App {
                             ("Высокие: 130% налогов, рост вдвое медленнее, воля −1 в ход".into(), TEXT),
                         ];
                     }
+                }
+                let pp = Rect::new(r.x + 90.0 + 3.0 * (bw + 6.0) + 226.0, y + 4.0, 200.0, 30.0);
+                let popen = self.dropdown == Some((250, 10));
+                let pnames = ["как обычно", "жильё", "промышленность", "армия"];
+                if self.gfx.button_sized(pp, &format!("Энергия: {} ▾", pnames[me.power_priority.min(3) as usize]), true, 12) {
+                    fr.actions.push(Action::Dropdown(if popen { None } else { Some((250, 10)) }));
+                }
+                if popen {
+                    let items = pnames.iter().enumerate().map(|(i, n)| (format!("При нехватке энергии первым — {n}"), me.power_priority != i as u8, Action::Cmd(Command::SetPowerPriority { priority: i as u8 }))).collect();
+                    fr.overlay = Some((pp, items));
                 }
                 let we = Rect::new(r.x + 90.0 + 3.0 * (bw + 6.0) + 10.0, y + 4.0, 210.0, 30.0);
                 if self.gfx.button(we, if me.war_economy { "● Военная экономика" } else { "Военная экономика" }, true) {
@@ -328,13 +422,17 @@ impl App {
         if realistic && !pl.defeated {
             let rel = st.relation(v, p);
             let rc = if rel > 15 { GOOD } else if rel < -15 { BAD } else { TEXT };
+            let intel = st.intel(v, p);
             let info = format!(
-                "отношения {}{rel} · доверие {} · воля {}% · счёт {}:{}",
+                "{} · отношения {}{rel} · доверие {} · воля {}% · счёт {}:{}{}{}",
+                pl.government.name(),
                 if rel > 0 { "+" } else { "" },
                 pl.trust,
                 pl.will,
                 st.score_vs(v, p),
-                st.score_vs(p, v)
+                st.score_vs(p, v),
+                if intel > 0 { format!(" · агентура {intel}%") } else { String::new() },
+                if st.sanctioned(p) { " · под санкциями" } else { "" }
             );
             let ix = if nr { rr.x + 44.0 } else { rr.x + 250.0 };
             let iy = if nr { rr.y + 58.0 } else { rr.y + 42.0 };
@@ -354,7 +452,7 @@ impl App {
         }
         // кнопки: обмен и два выпадающих меню, чтобы строка не разрасталась
         let by = if nr { rr.y + 70.0 } else { rr.y + 58.0 };
-        let bw = ((rr.w - 40.0) / 3.0).min(260.0);
+        let bw = ((rr.w - 48.0) / 4.0).min(220.0);
         let b0 = Rect::new(rr.x + 12.0, by, bw, 34.0);
         let incoming_trade = st.trades.contains_key(&format!("{p}-{v}"));
         if self.gfx.button(b0, if incoming_trade { "Обмен ●" } else if realistic { "Обмен / ленд-лиз" } else { "Обмен" }, !war) {
@@ -418,8 +516,40 @@ impl App {
                 warpeace.push(("Объявить войну".into(), ok, act.unwrap_or(Action::Diplomacy(true))));
             }
         }
-        let w_badge = peace_in.is_some();
-        let menus = [(1u8, "Договоры", treaties, t_badge), (2u8, "Война и мир", warpeace, w_badge)];
+        let ult_in = st.ultimatums.get(&format!("{p}-{v}")).cloned();
+        if realistic {
+            if let Some(u) = &ult_in {
+                warpeace.insert(0, (format!("Принять ультиматум (городов {}, {} $), срок до хода {}", u.terms.cities.len(), u.terms.money, u.deadline), true, Action::Cmd(Command::AnswerUltimatum { from: p, accept: true })));
+                warpeace.insert(1, ("Отвергнуть ультиматум".into(), true, Action::Cmd(Command::AnswerUltimatum { from: p, accept: false })));
+            }
+            if !war && !ally {
+                warpeace.push(("Предъявить ультиматум…".into(), !st.ultimatums.contains_key(&format!("{v}-{p}")), Action::UltimatumTo(p)));
+            }
+            let g = st.guarantees.contains(&(v, p));
+            warpeace.push((if g { "Отозвать гарантию независимости".into() } else { "Гарантировать независимость".into() }, true, Action::Cmd(Command::Guarantee { target: p })));
+        }
+        let w_badge = peace_in.is_some() || ult_in.is_some();
+        // разведка и связь
+        let mut intel_items: Vec<(String, bool, Action)> = Vec::new();
+        if realistic {
+            let cur = me_budget(st, v, p);
+            for (b, n) in [(0u8, "не вести"), (1, "агентура: 10 $/ход"), (2, "агентура: 20 $/ход"), (3, "агентура: 30 $/ход")] {
+                intel_items.push((format!("{}{n}", if cur == b { "● " } else { "" }), cur != b, Action::Cmd(Command::SetIntel { target: p, budget: b })));
+            }
+            let steal = st.check_steal_tech(v, p);
+            intel_items.push((match &steal { Ok(t) => format!("Украсть «{}» (риск провала 50%)", t.def().name), Err(e) => format!("Кража технологий: {e}") }, steal.is_ok(), Action::Cmd(Command::StealTech { from: p })));
+            if ally {
+                let me_pl = &st.players[v as usize];
+                let gifts: Vec<Tech> = Tech::ALL.iter().copied().filter(|t| me_pl.knows(*t) && !pl.knows(*t) && *t != Tech::NuclearWeapons).collect();
+                for t in gifts.into_iter().rev().take(3) {
+                    intel_items.push((format!("Передать союзнику «{}»", t.def().name), true, Action::Cmd(Command::GiveTech { to: p, tech: t })));
+                }
+            }
+        }
+        if !pl.ai {
+            intel_items.push(("Горячая линия: написать…".into(), true, Action::MessageTo(Some(p))));
+        }
+        let menus = [(1u8, "Договоры", treaties, t_badge), (2u8, "Война и мир", warpeace, w_badge), (3u8, "Разведка", intel_items, false)];
         let mut i = 0usize;
         for (id, title, items, badge) in menus {
             if items.is_empty() {
@@ -478,11 +608,17 @@ impl App {
         fr.rects.push(r);
         panel(r);
         let pl = &st.players[p as usize];
-        self.gfx.text(&format!("МИРНЫЕ ПЕРЕГОВОРЫ: {}", pl.name.to_uppercase()), r.x + 24.0, r.y + 38.0, 20, GILT, true);
+        let ult = self.ultimatum_mode;
+        self.gfx.text(&format!("{}: {}", if ult { "УЛЬТИМАТУМ" } else { "МИРНЫЕ ПЕРЕГОВОРЫ" }, pl.name.to_uppercase()), r.x + 24.0, r.y + 38.0, 20, GILT, true);
         let edge = (st.score_vs(v, p) - st.score_vs(p, v)).max(0);
         let d = &self.peace_draft;
         let mut y = r.y + 64.0;
-        for l in self.gfx.wrap(&format!("Военный перевес: {edge}. Город стоит 25 очков, каждые 10 денег репараций — 1 очко. Мир без условий можно предложить всегда."), 13, r.w - 48.0) {
+        let intro = if ult {
+            "Требование с крайним сроком в 3 хода. Примут — получите города и деньги без войны; отвергнут или промолчат — у вас законный повод для войны.".to_string()
+        } else {
+            format!("Военный перевес: {edge}. Город стоит 25 очков, каждые 10 денег репараций — 1 очко. Мир без условий можно предложить всегда.")
+        };
+        for l in self.gfx.wrap(&intro, 13, r.w - 48.0) {
             self.gfx.text(&l, r.x + 24.0, y, 13, TEXT_DIM, false);
             y += 18.0;
         }
@@ -511,7 +647,17 @@ impl App {
             }
         }
         y += 44.0;
-        let check = st.check_peace(v, p, d);
+        let check = if ult {
+            if d.value() == 0 {
+                Err("Укажите требования".to_string())
+            } else if d.money < 0 {
+                Err("В ультиматуме можно только требовать".to_string())
+            } else {
+                Ok(())
+            }
+        } else {
+            st.check_peace(v, p, d)
+        };
         let (txt, col) = match &check {
             Ok(()) => (format!("Цена требований: {} из {edge}", d.value()), GOOD),
             Err(e) => (e.clone(), BAD),
@@ -525,9 +671,34 @@ impl App {
         if self.gfx.button(Rect::new(r.x + 24.0, by, bw, 36.0), "Назад", true) {
             fr.actions.push(Action::Peace(None));
         }
-        if self.gfx.button(Rect::new(r.x + r.w - 24.0 - bw, by, bw, 36.0), "Предложить мир", check.is_ok()) {
-            fr.actions.push(Action::Cmd(Command::ProposePeace { to: p, terms: d.clone() }));
+        if self.gfx.button(Rect::new(r.x + r.w - 24.0 - bw, by, bw, 36.0), if ult { "Предъявить" } else { "Предложить мир" }, check.is_ok()) {
+            fr.actions.push(Action::Cmd(if ult { Command::Ultimatum { to: p, terms: d.clone() } } else { Command::ProposePeace { to: p, terms: d.clone() } }));
             fr.actions.push(Action::Peace(None));
+        }
+    }
+
+    /// «Горячая линия»: личное сообщение игроку.
+    fn draw_hotline(&self, st: &GameState, p: u8, fr: &mut Frame) {
+        let w = if narrow() { uw() - 16.0 } else { 560.0 };
+        let r = Rect::new((uw() - w) / 2.0, (uh() - 200.0) / 2.0, w, 200.0);
+        draw_rectangle(-500.0, -500.0, uw() + 1000.0, uh() + 1000.0, Color::new(0.0, 0.02, 0.05, 0.75));
+        fr.rects.push(r);
+        panel(r);
+        self.gfx.text(&format!("ГОРЯЧАЯ ЛИНИЯ: {}", st.players[p as usize].name), r.x + 24.0, r.y + 36.0, 18, GILT, true);
+        self.gfx.text("Сообщение увидит только получатель", r.x + 24.0, r.y + 58.0, 12, TEXT_DIM, false);
+        // поле ввода — в состоянии приложения (только чтение здесь; набор — в game.rs)
+        let fr_rect = Rect::new(r.x + 24.0, r.y + 74.0, r.w - 48.0, 40.0);
+        draw_rectangle(fr_rect.x, fr_rect.y, fr_rect.w, fr_rect.h, Color::new(0.02, 0.05, 0.09, 1.0));
+        draw_rectangle_lines(fr_rect.x, fr_rect.y, fr_rect.w, fr_rect.h, 1.5, GILT);
+        let shown: String = self.msg_text.chars().rev().take(60).collect::<Vec<_>>().into_iter().rev().collect();
+        self.gfx.text(&format!("{shown}▏"), fr_rect.x + 10.0, fr_rect.y + 26.0, 15, TEXT, false);
+        let bw = (r.w - 64.0) / 2.0;
+        if self.gfx.button(Rect::new(r.x + 24.0, r.y + r.h - 52.0, bw, 34.0), "Отмена", true) {
+            fr.actions.push(Action::MessageTo(None));
+        }
+        if self.gfx.button(Rect::new(r.x + r.w - 24.0 - bw, r.y + r.h - 52.0, bw, 34.0), "Отправить", !self.msg_text.trim().is_empty()) {
+            fr.actions.push(Action::Cmd(Command::Message { to: p, text: self.msg_text.clone() }));
+            fr.actions.push(Action::MessageTo(None));
         }
     }
 
@@ -730,4 +901,9 @@ impl App {
             }
         }
     }
+}
+
+/// Бюджет разведки игрока против державы.
+fn me_budget(st: &GameState, v: u8, p: u8) -> u8 {
+    st.players[v as usize].intel_budget.get(&p).copied().unwrap_or(0)
 }

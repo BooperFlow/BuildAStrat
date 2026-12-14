@@ -47,6 +47,11 @@ pub fn terrain_color(t: Terrain) -> Color {
         Terrain::Mountains => [118, 112, 108],
         Terrain::Water => [52, 110, 170],
         Terrain::Ocean => [26, 62, 120],
+        Terrain::Swamp => [86, 110, 74],
+        Terrain::Jungle => [34, 96, 46],
+        Terrain::Tundra => [160, 168, 150],
+        Terrain::Steppe => [176, 170, 98],
+        Terrain::Ice => [228, 236, 242],
     };
     rgb(c)
 }
