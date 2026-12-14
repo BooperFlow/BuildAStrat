@@ -19,7 +19,8 @@ pub enum MenuOut {
     LoadLocal(PathBuf),
     LoadHost(PathBuf),
     Host(ServerConfig),
-    Join(String, String),
+    /// Адрес, пароль, зрителем.
+    Join(String, String, bool),
     Settings,
     Quit,
 }
@@ -63,6 +64,13 @@ pub struct Menu {
     economic: bool,
     /// Раскрытые разделы настройки мира: мир, правила, природа.
     world_open: [bool; 3],
+    /// Сеть: таймер хода (индекс в списке) и команды.
+    timer: usize,
+    teams: bool,
+    /// Вход зрителем.
+    spectate: bool,
+    /// Поиск серверов в локальной сети (идёт в фоне).
+    lan: Option<std::sync::Arc<std::sync::Mutex<Option<Vec<(std::net::SocketAddr, serde_json::Value)>>>>>,
     /// Предпросмотр: ключ настроек и сгенерированная карта.
     preview: Option<(String, Map)>,
     saves: Vec<SaveInfo>,
@@ -125,6 +133,10 @@ impl Menu {
             victory: 0,
             economic: false,
             world_open: [true, true, !narrow()],
+            timer: 0,
+            teams: false,
+            spectate: false,
+            lan: None,
             preview: None,
             saves: saves::list(),
             scroll: 0.0,
@@ -384,11 +396,11 @@ impl Menu {
         // хост
         let fx = lx + col - 220.0;
         let mut y = top + 54.0;
-        let humans = ["2", "3", "4"];
+        let humans = ["2", "3", "4", "5", "6", "7", "8"];
         g.text("Мест для людей", lx + 18.0, y + 22.0, 15, TEXT, false);
         g.choice(Rect::new(fx, y, 200.0, 34.0), &mut self.host_humans, &humans);
         y += 46.0;
-        let max_ai = 4 - (self.host_humans + 2);
+        let max_ai = buildastrat_core::state::MAX_PLAYERS - (self.host_humans + 2);
         self.host_ai = self.host_ai.min(max_ai);
         let ai_opts: Vec<String> = (0..=max_ai).map(|i| i.to_string()).collect();
         let ai_refs: Vec<&str> = ai_opts.iter().map(|s| s.as_str()).collect();
@@ -430,6 +442,9 @@ impl Menu {
                         autosave: None,
                         mode: if self.realtime { buildastrat_core::GameMode::RealTime } else { buildastrat_core::GameMode::TurnBased },
                         victory: self.victory_rules(),
+                        turn_secs: [0, 60, 120, 300, 600][self.timer.min(4)],
+                        teams: self.teams,
+                        hot_join: true,
                     }));
                 }
                 _ => self.error("Неверный порт"),
@@ -450,10 +465,43 @@ impl Menu {
         g.text("Пароль комнаты (если задан)", rx + 18.0, y + 16.0, 15, TEXT, false);
         y += 26.0;
         g.text_field(Rect::new(rx + 18.0, y, col - 36.0, 36.0), &mut self.join_pw, 5, &mut self.focus, 32, any_char);
+        y += 46.0;
+        // поиск серверов в локальной сети и вход зрителем
+        let half = (col - 46.0) / 2.0;
+        let searching = self.lan.as_ref().is_some_and(|l| l.lock().is_ok_and(|x| x.is_none()));
+        if g.button_sized(Rect::new(rx + 18.0, y, half, 32.0), if searching { "Ищем…" } else { "Найти в локальной сети" }, !searching, 12) {
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let s2 = slot.clone();
+            std::thread::spawn(move || {
+                let found = buildastrat_server::discover();
+                if let Ok(mut x) = s2.lock() {
+                    *x = Some(found);
+                }
+            });
+            self.lan = Some(slot);
+        }
+        g.text("Зрителем", rx + 28.0 + half, y + 21.0, 14, TEXT, false);
+        g.toggle(Rect::new(rx + col - 70.0, y + 3.0, 52.0, 26.0), &mut self.spectate);
+        y += 38.0;
+        let found: Vec<(std::net::SocketAddr, serde_json::Value)> = self.lan.as_ref().and_then(|l| l.lock().ok().and_then(|x| x.clone())).unwrap_or_default();
+        if self.lan.is_some() && !searching && found.is_empty() {
+            g.text("В локальной сети серверов не найдено", rx + 18.0, y + 14.0, 12, TEXT_DIM, false);
+        }
+        for (addr, v) in found.iter().take(2) {
+            let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("Сервер");
+            let pl = v.get("players").and_then(|x| x.as_u64()).unwrap_or(0);
+            let mx = v.get("max").and_then(|x| x.as_u64()).unwrap_or(0);
+            let started = v.get("started").and_then(|x| x.as_bool()).unwrap_or(false);
+            let label = format!("{name} · {pl}/{mx}{} · {addr}", if started { " · идёт игра" } else { "" });
+            if g.button_sized(Rect::new(rx + 18.0, y, col - 36.0, 28.0), &label, true, 12) {
+                self.address = addr.to_string();
+            }
+            y += 32.0;
+        }
         let can_join = !self.address.trim().is_empty();
         if g.button_sized(Rect::new(rx + 18.0, ctop + cbh - 56.0, col - 36.0, 42.0), "Подключиться", can_join, 16) || (can_join && self.focus == Some(3) && is_key_pressed(KeyCode::Enter)) {
             settings.last_address = self.address.trim().to_string();
-            out = Some(MenuOut::Join(self.address.trim().to_string(), self.join_pw.trim().to_string()));
+            out = Some(MenuOut::Join(self.address.trim().to_string(), self.join_pw.trim().to_string(), self.spectate));
         }
 
         // справка о способах подключения (на узком экране — только про шифрование)
@@ -579,6 +627,14 @@ impl Menu {
                 y += 4.0;
                 g.text(if nr { "Экон. победа" } else { "Экономическая победа" }, lx, y + 22.0, 15, TEXT, false);
                 g.toggle(Rect::new(cx + fw - 52.0, y + 4.0, 52.0, 26.0), &mut self.economic);
+                y += 36.0;
+            }
+            if self.world_back == Page::Multi {
+                g.text("Таймер хода (сеть)", lx, y + 22.0, 15, TEXT, false);
+                g.choice(Rect::new(cx, y, fw, 34.0), &mut self.timer, &["Без таймера", "1 минута", "2 минуты", "5 минут", "10 минут"]);
+                y += 40.0;
+                g.text(if nr { "Команды 2 на 2" } else { "Команды: по двое в союзе" }, lx, y + 22.0, 15, TEXT, false);
+                g.toggle(Rect::new(cx + fw - 52.0, y + 4.0, 52.0, 26.0), &mut self.teams);
                 y += 36.0;
             }
             y += 6.0;
@@ -839,6 +895,10 @@ impl Lobby {
             }
             i += 1;
             y += 28.0;
+        }
+        if !lobby.info.is_empty() {
+            g.text(&format!("Настройки хоста: {}", lobby.info), r.x + 28.0, y + 16.0, 12, TEXT_DIM, false);
+            y += 22.0;
         }
         if lobby.seats.is_empty() {
             for _ in lobby.players.len()..lobby.max {

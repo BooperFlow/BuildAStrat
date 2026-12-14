@@ -362,6 +362,63 @@ impl App {
     }
 }
 
+impl App {
+    /// Хроника: карта городов и линий фронта по ходам (вся карта — после партии).
+    pub fn draw_chronicle(&self, st: &GameState, fr: &mut Frame) {
+        let r = self.modal((uw() - 40.0).min(1000.0), (uh() - 40.0).min(700.0));
+        self.gfx.text("ХРОНИКА ПАРТИИ", r.x + 24.0, r.y + 34.0, 20, GILT, true);
+        let h = &st.history;
+        if h.is_empty() {
+            return;
+        }
+        let t = self.chron.min(h.len() - 1);
+        let snap = &h[t];
+        self.gfx.text(&format!("Ход {} · {} год", snap.turn, buildastrat_core::war::FIRST_YEAR + snap.turn), r.x + 260.0, r.y + 32.0, 16, TEXT, true);
+        let area = Rect::new(r.x + 20.0, r.y + 52.0, r.w - 40.0, r.h - 130.0);
+        let (mn, mx) = st.map.hexes().map(hex_center).fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(a, b), c| (a.min(c), b.max(c)));
+        let span = mx - mn + Vec2::splat(HEX * 2.0);
+        let sc = (area.w / span.x).min(area.h / span.y);
+        let off = vec2(area.x, area.y) + (vec2(area.w, area.h) - span * sc) * 0.5;
+        // кому принадлежала земля: ближайший город того хода
+        for (i, tile) in st.map.tiles.iter().enumerate() {
+            let hx = st.map.hex_at(i);
+            let c = off + (hex_center(hx) - mn + Vec2::splat(HEX)) * sc;
+            let mut col = terrain_color(tile.terrain);
+            if let Some((o, _)) = snap.cities.iter().filter(|(_, ch)| st.map.dist(*ch, hx) <= 3).min_by_key(|(_, ch)| st.map.dist(*ch, hx)) {
+                let pc = rgb(st.players[*o as usize].color);
+                col = Color::new(col.r * 0.5 + pc.r * 0.5, col.g * 0.5 + pc.g * 0.5, col.b * 0.5 + pc.b * 0.5, 1.0);
+            }
+            draw_poly(c.x, c.y, 6, HEX * sc * 1.05, 30.0, col);
+        }
+        for (o, ch) in &snap.cities {
+            let c = off + (hex_center(*ch) - mn + Vec2::splat(HEX)) * sc;
+            draw_circle(c.x, c.y, (HEX * sc * 0.6).max(3.0), rgb(st.players[*o as usize].color));
+            draw_circle_lines(c.x, c.y, (HEX * sc * 0.6).max(3.0), 1.5, BLACK);
+        }
+        // ползунок времени
+        let bar = Rect::new(r.x + 120.0, r.y + r.h - 64.0, r.w - 240.0, 20.0);
+        draw_rectangle(bar.x, bar.y + 8.0, bar.w, 4.0, GILT_DIM);
+        let k = t as f32 / (h.len() - 1).max(1) as f32;
+        draw_circle(bar.x + bar.w * k, bar.y + 10.0, 8.0, GILT);
+        if bar.contains(umouse()) && is_mouse_button_down(MouseButton::Left) {
+            let nk = ((umouse().x - bar.x) / bar.w).clamp(0.0, 1.0);
+            let nt = (nk * (h.len() - 1) as f32).round() as usize;
+            if nt != t {
+                fr.actions.push(Action::Chronicle(nt));
+            }
+        }
+        if self.gfx.button(Rect::new(r.x + 20.0, r.y + r.h - 70.0, 90.0, 30.0), "◀", t > 0) {
+            fr.actions.push(Action::Chronicle(t.saturating_sub(1)));
+        }
+        if self.gfx.button(Rect::new(r.x + r.w - 110.0, r.y + r.h - 70.0, 90.0, 30.0), "▶", t + 1 < h.len()) {
+            fr.actions.push(Action::Chronicle(t + 1));
+        }
+        if self.gfx.button(Rect::new(r.x + r.w / 2.0 - 80.0, r.y + r.h - 38.0, 160.0, 30.0), "Закрыть", true) {
+            fr.actions.push(Action::Window(0));
+        }
+    }
+}
+
 /// Справочник по механикам (кратко).
 const MECHANICS: [(&str, &str); 12] = [
     ("Ход и приказы", "Все люди отдают приказы одновременно; после «Готово» они выполняются по порядку отдачи, затем ходят компьютеры. В реальном времени — без ходов, экономика считается циклами по 20 секунд."),

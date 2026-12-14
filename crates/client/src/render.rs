@@ -428,6 +428,15 @@ impl App {
                 None => tri(c, s, k, Color::new(1.0, 1.0, 1.0, 0.16)),
             }
         }
+        // метки союзников
+        for (h, text, col, born) in &self.markers {
+            let c = self.hex_screen(*h);
+            let a = (1.0 - (self.time - born) / 40.0).clamp(0.2, 1.0);
+            draw_circle_lines(c.x, c.y, s * 0.9, 3.0, alpha(*col, a));
+            draw_line(c.x, c.y - s * 0.9, c.x, c.y - s * 1.6, 2.0, alpha(*col, a));
+            draw_triangle(vec2(c.x, c.y - s * 1.6), vec2(c.x + s * 0.5, c.y - s * 1.4), vec2(c.x, c.y - s * 1.2), alpha(*col, a));
+            self.gfx.text(text, c.x + 6.0, c.y - s * 1.65, 13, alpha(TEXT, a), true);
+        }
         // свои мины (видны только хозяину)
         for &(i, _, c) in known.iter().filter(|_| detail) {
             if st.map.tiles[i].mines.is_some() {

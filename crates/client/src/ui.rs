@@ -179,6 +179,7 @@ impl App {
             2 => return self.draw_graphs(st, fr),
             3 => return self.draw_handbook(st, fr),
             4 => return self.draw_summary(fr),
+            5 => return self.draw_chronicle(st, fr),
             _ => {}
         }
         if self.paused {
@@ -992,6 +993,14 @@ impl App {
         }
         self.gfx.text_c(&format!("{left:.0}"), c.x, c.y, if compact() { 18 } else { 26 }, TEXT, true);
         // скорость (одиночная игра)
+        // сетевая игра: пауза по просьбе (у каждого 3 паузы)
+        if let Some(n) = self.backend.net() {
+            let r = if compact() { Rect::new(196.0, uh() - 50.0, 120.0, 34.0) } else { Rect::new(banner.x, banner.y - 36.0, 150.0, 30.0) };
+            fr.rects.push(r);
+            if self.gfx.button(r, if n.paused { "Продолжить" } else { "Пауза (просьба)" }, true) {
+                fr.actions.push(Action::NetPause(!n.paused));
+            }
+        }
         if let Some(sp) = self.backend.speed() {
             let opts = [(0.0, "‖"), (1.0, "x1"), (2.0, "x2"), (4.0, "x4")];
             for (i, (v, l)) in opts.iter().enumerate() {
@@ -1438,6 +1447,12 @@ impl App {
                     self.gfx.text(&l, tx, y, 13, TEXT, false);
                     y += 18.0;
                 }
+                if viewer.is_some() {
+                    let mr = Rect::new(r.x + r.w - 150.0, r.y + r.h - 38.0, 138.0, 28.0);
+                    if self.gfx.button(mr, "Метка союзникам", true) {
+                        fr.actions.push(Action::Cmd(Command::Marker { hex: h, text: "Внимание!".into() }));
+                    }
+                }
                 if t.terrain == buildastrat_core::Terrain::Swamp {
                     if let Some(v) = viewer {
                         let dr = Rect::new(r.x + r.w - 150.0, r.y + 38.0, 138.0, 28.0);
@@ -1698,7 +1713,10 @@ impl App {
             }
         }
         self.gfx.text_c(&format!("Ходов сыграно: {} · {} год", st.turn, st.year()), r.x + r.w / 2.0, r.y + r.h - 70.0, 13, TEXT_DIM, false);
-        if self.gfx.button(Rect::new(r.x + r.w / 2.0 - 100.0, r.y + r.h - 52.0, 200.0, 36.0), "В главное меню", true) {
+        if self.gfx.button(Rect::new(r.x + r.w / 2.0 - 210.0, r.y + r.h - 52.0, 200.0, 36.0), "Хроника партии", !st.history.is_empty()) {
+            fr.actions.push(Action::Chronicle(0));
+        }
+        if self.gfx.button(Rect::new(r.x + r.w / 2.0 + 10.0, r.y + r.h - 52.0, 200.0, 36.0), "В главное меню", true) {
             fr.actions.push(Action::Request(Request::ToMenu));
         }
     }

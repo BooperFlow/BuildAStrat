@@ -90,10 +90,14 @@ pub enum Action {
     /// Выбрать объект и показать его.
     Focus(Selection, Vec2),
     Layer(u8),
+    /// Сетевая RTS: пауза по просьбе.
+    NetPause(bool),
     /// Открыть окно (0 — закрыть).
     Window(u8),
     HandbookTab(usize),
     HandbookScroll(f32),
+    /// Хроника партии: показать ход.
+    Chronicle(usize),
     /// Свернуть/развернуть раздел магазина.
     Collapse(&'static str),
     /// Черновик мира: требовать/не требовать город.
@@ -185,6 +189,10 @@ pub struct App {
     pub handbook_scroll: f32,
     /// События с прошлой сводки хода.
     pub summary: Vec<(String, Color)>,
+    /// Метки на карте: клетка, текст, цвет, когда появилась.
+    pub markers: Vec<(Hex, String, Color, f32)>,
+    /// Хроника: ход, который показываем.
+    pub chron: usize,
     /// Окно условий — для ультиматума, а не для мира.
     pub ultimatum_mode: bool,
     /// «Горячая линия»: кому пишем и текст.
@@ -250,6 +258,8 @@ impl App {
             handbook_tab: 0,
             handbook_scroll: 0.0,
             summary: Vec::new(),
+            markers: Vec::new(),
+            chron: 0,
             ultimatum_mode: false,
             msg_to: None,
             msg_text: String::new(),
@@ -290,6 +300,7 @@ impl App {
         let now = self.time;
         self.floaters.retain(|f| now - f.born < 1.6);
         self.blasts.retain(|b| now - b.1 < 2.5);
+        self.markers.retain(|m| now - m.3 < 40.0);
         clear_background(OCEAN);
 
         for fb in self.backend.poll() {
@@ -417,6 +428,10 @@ impl App {
             };
             if let Some(x) = sfx {
                 play(x);
+            }
+            if let GameEvent::Marker { from, hex, text } = e {
+                let col = rgb(st.players[*from as usize].color);
+                self.markers.push((*hex, text.clone(), col, self.time));
             }
             if let GameEvent::TechLearned { player, tech } = e {
                 if Some(*player) == viewer {
@@ -1096,6 +1111,7 @@ impl App {
             }
             Action::PeaceMoney(d) => self.peace_draft.money += d,
             Action::Dropdown(d) => self.dropdown = d,
+            Action::NetPause(on) => self.backend.request_pause(on),
             Action::Layer(l) => {
                 self.layer = l;
                 self.dropdown = None;
@@ -1112,6 +1128,10 @@ impl App {
                 self.handbook_scroll = 0.0;
             }
             Action::HandbookScroll(v) => self.handbook_scroll = v,
+            Action::Chronicle(t) => {
+                self.chron = t;
+                self.window = 5;
+            }
             Action::Focus(sel, p) => {
                 self.selection = sel;
                 self.view.pos = p;

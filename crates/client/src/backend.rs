@@ -22,6 +22,8 @@ pub struct LobbyInfo {
     pub max: usize,
     pub host: bool,
     pub seats: Vec<String>,
+    /// Настройки партии от хоста.
+    pub info: String,
 }
 
 enum NetIn {
@@ -47,6 +49,9 @@ pub struct NetClient {
     pub lobby: Option<LobbyInfo>,
     pub lost: bool,
     inbox: Vec<Feedback>,
+    spectate: bool,
+    /// Реальное время: сетевая игра на паузе.
+    pub paused: bool,
 }
 
 pub enum Backend {
@@ -101,8 +106,17 @@ impl Backend {
 
     /// Подключение идёт в фоне — интерфейс не зависает.
     pub fn connect(addr: &str, name: &str, password: &str) -> Self {
+        Self::connect_ex(addr, name, password, false)
+    }
+
+    /// Войти зрителем: без державы, вся карта с задержкой в 2 хода.
+    pub fn spectate(addr: &str, name: &str, password: &str) -> Self {
+        Self::connect_ex(addr, name, password, true)
+    }
+
+    fn connect_ex(addr: &str, name: &str, password: &str, spectate: bool) -> Self {
         let addr = with_port(addr);
-        let rx = spawn_conn(addr.clone(), name.to_string(), None, password.to_string());
+        let rx = spawn_conn(addr.clone(), name.to_string(), None, password.to_string(), spectate);
         Backend::Net(Box::new(NetClient {
             status: format!("Подключение к {addr}…"),
             addr,
@@ -120,6 +134,8 @@ impl Backend {
             lobby: None,
             lost: false,
             inbox: Vec::new(),
+            spectate,
+            paused: false,
         }))
     }
 
@@ -204,6 +220,13 @@ impl Backend {
         }
     }
 
+    /// Сетевая игра в реальном времени: попросить паузу или продолжить.
+    pub fn request_pause(&mut self, on: bool) {
+        if let Backend::Net(nc) = self {
+            nc.send(ClientMsg::Pause(on));
+        }
+    }
+
     /// Хост меняет число ботов в лобби.
     pub fn set_bots(&mut self, n: usize) {
         if let Backend::Net(nc) = self {
@@ -236,10 +259,26 @@ impl Backend {
                     n.retry_at = None;
                     n.attempts += 1;
                     n.status = format!("Переподключение к {} (попытка {})…", n.addr, n.attempts);
-                    n.rx = spawn_conn(n.addr.clone(), n.name.clone(), n.token.clone(), n.password.clone());
+                    n.rx = spawn_conn(n.addr.clone(), n.name.clone(), n.token.clone(), n.password.clone(), n.spectate);
                 }
+                let mut queue: Vec<NetIn> = Vec::new();
                 while let Ok(msg) = n.rx.try_recv() {
+                    queue.push(msg);
+                }
+                let mut i = 0;
+                while i < queue.len() {
+                    let msg = std::mem::replace(&mut queue[i], NetIn::Lost(String::new()));
+                    i += 1;
                     match msg {
+                        // сжатый снимок — распаковать и обработать как обычное сообщение
+                        NetIn::Msg(ServerMsg::Packed(data)) => match buildastrat_core::protocol::unpack(&data) {
+                            Ok(m) => queue.insert(i, NetIn::Msg(m)),
+                            Err(e) => n.inbox.push(Feedback::Error(format!("Ошибка данных от сервера: {e}"))),
+                        },
+                        NetIn::Msg(ServerMsg::Paused { by, on }) => {
+                            n.paused = on;
+                            n.inbox.push(Feedback::Info(if on { format!("{by} поставил игру на паузу") } else { format!("{by} продолжил игру") }));
+                        }
                         NetIn::Connected(w) => {
                             n.writer = Some(w);
                             if !n.reconnecting {
@@ -249,9 +288,9 @@ impl Backend {
                                 }
                             }
                         }
-                        NetIn::Msg(ServerMsg::Lobby { players, ai, max, host, seats }) => {
+                        NetIn::Msg(ServerMsg::Lobby { players, ai, max, host, seats, info }) => {
                             n.status = format!("В лобби {}/{}", players.len(), max);
-                            n.lobby = Some(LobbyInfo { players, ai, max, host, seats });
+                            n.lobby = Some(LobbyInfo { players, ai, max, host, seats, info });
                         }
                         NetIn::Msg(ServerMsg::Welcome { you, token }) => {
                             n.me = Some(you);
@@ -300,9 +339,9 @@ impl Backend {
     }
 }
 
-fn spawn_conn(addr: String, name: String, token: Option<String>, password: String) -> Receiver<NetIn> {
+fn spawn_conn(addr: String, name: String, token: Option<String>, password: String, spectate: bool) -> Receiver<NetIn> {
     let (tx, rx) = channel();
-    let hello = ClientMsg::Hello { name, protocol: PROTOCOL_VERSION, token, rules: buildastrat_core::protocol::rules_fingerprint() };
+    let hello = ClientMsg::Hello { name, protocol: PROTOCOL_VERSION, token, rules: buildastrat_core::protocol::rules_fingerprint(), spectate };
     thread::spawn(move || {
         let stream = (|| {
             let sa = addr.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("адрес не найден")?;

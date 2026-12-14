@@ -1278,6 +1278,7 @@ impl GameState {
                 | Command::SetGovernment { .. }
                 | Command::SetWaypoint { .. }
                 | Command::SetRally { .. }
+                | Command::Marker { .. }
         );
         if !anytime && !self.can_act(player) {
             return Err(if self.ready.get(player as usize).copied().unwrap_or(false) { "Вы уже завершили ход" } else { "Сейчас не ваш ход" }.into());
@@ -1549,6 +1550,10 @@ impl GameState {
             Command::Drain { hex } => self.drain(player, hex)?,
             Command::SetWaypoint { unit, hex } => self.set_waypoint(player, unit, hex)?,
             Command::SetRally { building, hex, produce } => self.set_rally(player, building, hex, produce)?,
+            Command::Marker { hex, ref text } => {
+                let text: String = text.chars().filter(|c| !c.is_control()).take(60).collect();
+                vec![GameEvent::Marker { from: player, hex, text }]
+            }
             Command::Upgrade { hex, slot, to } => {
                 let (id, money, steel) = self.check_upgrade(player, hex, slot as usize, to)?;
                 let pl = &mut self.players[player as usize];
@@ -1779,14 +1784,16 @@ impl GameState {
                 }
             }
         };
-        for b in self.buildings.values().filter(|b| b.owner == p) {
+        // союзники делятся разведданными: видно и то, что видят они
+        let eyes = |o: PlayerId| o == p || self.is_ally(o, p);
+        for b in self.buildings.values().filter(|b| eyes(b.owner)) {
             mark(&mut v, b.hex, match b.kind {
                 BuildingKind::CityHall => CITY_RADIUS + 1,
                 BuildingKind::Town => TOWN_RADIUS + 1,
                 _ => 2,
             });
         }
-        for u in self.units.values().filter(|u| u.owner == p && !u.kind.def().air) {
+        for u in self.units.values().filter(|u| eyes(u.owner) && !u.kind.def().air) {
             // с холмов видно дальше, горы и холмы закрывают обзор
             let high = self.map.get(u.hex).is_some_and(|t| t.terrain == Terrain::Hills);
             for x in u.hex.range(u.kind.def().sight + i32::from(high)) {
@@ -1797,7 +1804,7 @@ impl GameState {
                 }
             }
         }
-        for r in self.recon.iter().filter(|r| r.0 == p) {
+        for r in self.recon.iter().filter(|r| eyes(r.0)) {
             mark(&mut v, r.1, 2);
         }
         v

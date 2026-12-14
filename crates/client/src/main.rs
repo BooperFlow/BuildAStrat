@@ -149,6 +149,10 @@ impl Shell {
                 match app.request.take() {
                     Some(Request::Settings) => self.settings_ui = Some(SettingsUi::new(&self.settings)),
                     Some(Request::ToMenu) => {
+                        // хост уходит — партия сохраняется, чтобы её можно было продолжить со всеми
+                        if app.server.is_some() && app.backend.state().is_some_and(|s| !s.is_over()) {
+                            app.save_game(Some("host-left"), true);
+                        }
                         self.screen = Screen::Menu;
                         self.menu.refresh();
                     }
@@ -201,9 +205,9 @@ impl Shell {
                     Err(e) => self.menu.error(format!("Не удалось открыть порт {port}: {e}")),
                 }
             }
-            MenuOut::Join(addr, pw) => {
+            MenuOut::Join(addr, pw, spectate) => {
                 self.save();
-                let backend = Backend::connect(&addr, &self.settings.name, &pw);
+                let backend = if spectate { Backend::spectate(&addr, &self.settings.name, &pw) } else { Backend::connect(&addr, &self.settings.name, &pw) };
                 self.screen = Screen::Lobby(Box::new(Lobby::new(backend, None, !pw.is_empty())));
             }
             MenuOut::LoadLocal(path) => match saves::load(&path) {

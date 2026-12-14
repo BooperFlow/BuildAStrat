@@ -1,6 +1,8 @@
 //! Выделенный сервер: `buildastrat-server --port 7777 --players 2 --ai 1 --seed 42 --map medium [--no-fog] [--load save.json] [--password пароль] [--save файл] [--realtime] [--classic] [--end-year 2000|0] [--economic]`
 //! `--classic` — классическая победа (потеря мэрии — поражение); по умолчанию реалистичные правила:
 //! капитуляция, перенос столицы, объявление войны, мир, конец партии в `--end-year` (0 — без даты).
+//! `--turn-secs N` — таймер хода; `--teams` — по двое в союзе; `--no-hotjoin` — не пускать новых игроков на места компьютеров.
+//! Сервер отвечает на поиск в локальной сети (UDP, порт игры + 1).
 //! Партия сохраняется в начале каждого хода (по умолчанию buildastrat-server-autosave.json) —
 //! продолжить: `--load buildastrat-server-autosave.json`.
 //! Трафик всегда зашифрован (Noise); с паролем в комнату не войдёт посторонний.
@@ -34,6 +36,9 @@ fn main() {
         auto_start: true,
         log: true,
         load: None,
+        turn_secs: arg("--turn-secs", 0u32),
+        teams: std::env::args().any(|a| a == "--teams"),
+        hot_join: !std::env::args().any(|a| a == "--no-hotjoin"),
         victory: if std::env::args().any(|a| a == "--classic") {
             buildastrat_core::war::VictoryRules::classic()
         } else {

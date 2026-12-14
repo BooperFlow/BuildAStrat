@@ -122,6 +122,8 @@ pub enum Command {
     SetWaypoint { unit: u32, hex: Option<Hex> },
     /// Точка сбора и постоянный выпуск у базы или верфи (`produce`: None — не менять).
     SetRally { building: u32, hex: Option<Hex>, produce: Option<Option<UnitKind>> },
+    /// Метка на карте для себя и союзников («радиограмма с координатами»).
+    Marker { hex: Hex, text: String },
 }
 
 impl Command {
@@ -182,6 +184,7 @@ impl Command {
             Command::Drain { .. } => "осушение".into(),
             Command::SetWaypoint { .. } => "маршрут".into(),
             Command::SetRally { .. } => "точка сбора".into(),
+            Command::Marker { .. } => "метка".into(),
             Command::Upgrade { to, .. } => format!("перестройка в «{}»", to.def().name),
         }
     }
@@ -283,6 +286,8 @@ pub enum GameEvent {
     Coup { player: u8 },
     HotLine { from: u8, to: u8, text: String },
     Surveyed { player: u8, hex: Hex },
+    /// Метка на карте (видят отправитель и союзники).
+    Marker { from: u8, hex: Hex, text: String },
 }
 
 impl GameEvent {
@@ -392,6 +397,7 @@ impl GameEvent {
             GameEvent::Neutrality { player, on: true } => format!("{} объявил нейтралитет", name(player)),
             GameEvent::Neutrality { player, on: false } => format!("{} отказался от нейтралитета", name(player)),
             GameEvent::Coup { player } => format!("Военный переворот у {}!", name(player)),
+            GameEvent::Marker { from, text, .. } => format!("Метка от {}: {text}", name(from)),
             GameEvent::Surveyed { player, .. } => format!("{}: геологи обследовали недра", name(player)),
             GameEvent::HotLine { from, text, .. } => format!("Горячая линия от {}: {text}", name(from)),
             GameEvent::TileCaptured { by, from, buildings, .. } => {

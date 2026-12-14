@@ -12,7 +12,7 @@ pub mod secure;
 
 use buildastrat_core::protocol::{ClientMsg, ServerMsg, PROTOCOL_VERSION};
 use secure::{SecureReader, SecureWriter};
-use buildastrat_core::{GameConfig, GameEvent, GameState, MapSize, PlayerSetup};
+use buildastrat_core::{Command, GameConfig, GameEvent, GameState, MapSize, PlayerSetup};
 use std::hash::{BuildHasher, Hasher};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,6 +46,12 @@ pub struct ServerConfig {
     pub mode: buildastrat_core::GameMode,
     /// Условия победы.
     pub victory: buildastrat_core::war::VictoryRules,
+    /// Таймер хода, секунд (0 — без таймера): по истечении ход завершается сам.
+    pub turn_secs: u32,
+    /// Команды: игроки по двое в союзе с начала (общий обзор, общая победа).
+    pub teams: bool,
+    /// Новый игрок может занять державу компьютера в идущей партии.
+    pub hot_join: bool,
 }
 
 impl Default for ServerConfig {
@@ -65,12 +71,15 @@ impl Default for ServerConfig {
             autosave: None,
             mode: Default::default(),
             victory: buildastrat_core::war::VictoryRules::realistic(),
+            turn_secs: 0,
+            teams: false,
+            hot_join: true,
         }
     }
 }
 
 enum Ev {
-    Join(SecureWriter, String, Option<String>, SecureReader),
+    Join(SecureWriter, String, Option<String>, SecureReader, bool),
     Msg(usize, ClientMsg),
     Gone(usize),
     Stop,
@@ -81,6 +90,10 @@ struct Conn {
     name: String,
     alive: bool,
     pid: Option<u8>,
+    /// Хэш последнего отправленного снимка (повторы не шлём).
+    last: u64,
+    spectator: bool,
+    pauses: u8,
 }
 
 /// Запущенный сервер. При уничтожении останавливается.
@@ -130,6 +143,23 @@ fn send(w: &mut SecureWriter, msg: &ServerMsg) {
     let _ = w.send_json(msg);
 }
 
+fn hash_str(s: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    h.write(s.as_bytes());
+    h.finish()
+}
+
+/// Видит ли игрок `p` событие (личные сообщения и метки — только адресатам и союзникам).
+fn visible_event(st: &GameState, p: u8, e: &GameEvent) -> bool {
+    match e {
+        GameEvent::OrderCancelled { player, .. } => *player == p,
+        GameEvent::HotLine { from, to, .. } => *from == p || *to == p,
+        GameEvent::Marker { from, .. } => *from == p || st.is_ally(*from, p),
+        GameEvent::SpyCaught { spy, by } => *spy == p || *by == p,
+        _ => true,
+    }
+}
+
 fn new_token() -> String {
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
@@ -143,6 +173,14 @@ struct Server {
     tokens: Vec<String>,
     shared: Arc<Mutex<Option<GameState>>>,
     tx: Sender<Ev>,
+    /// Начало текущего хода (таймер) и его номер.
+    turn_start: std::time::Instant,
+    turn_seen: u32,
+    paused: bool,
+    /// Снимки по ходам для зрителей (задержка 2 хода).
+    replay: std::collections::VecDeque<GameState>,
+    /// Что отвечать на поиск в локальной сети.
+    lan: Arc<Mutex<String>>,
 }
 
 impl Server {
@@ -161,9 +199,50 @@ impl Server {
         self.cfg.load.as_ref().map(|s| s.players.iter().filter(|p| !p.ai && !p.defeated).map(|p| p.name.clone()).collect()).unwrap_or_default()
     }
 
+    /// Настройки партии одной строкой (для лобби и поиска в сети).
+    fn info(&self) -> String {
+        let v = &self.cfg.victory;
+        let victory = if !v.realistic {
+            "классика".to_string()
+        } else {
+            match v.end_year {
+                Some(y) => format!("реализм до {y}"),
+                None => "реализм".to_string(),
+            }
+        };
+        let mut s = format!("{} · {} · {}", self.cfg.map.name(), if self.cfg.mode == buildastrat_core::GameMode::RealTime { "реальное время" } else { "пошагово" }, victory);
+        if self.cfg.turn_secs > 0 {
+            s += &format!(" · таймер {} с", self.cfg.turn_secs);
+        }
+        if self.cfg.teams {
+            s += " · команды";
+        }
+        if !self.cfg.fog {
+            s += " · без тумана";
+        }
+        s
+    }
+
+    fn update_lan(&self) {
+        let host = self.conns.iter().find(|c| c.alive && !c.spectator).map_or("Сервер".to_string(), |c| c.name.clone());
+        let players = self.conns.iter().filter(|c| c.alive && !c.spectator).count();
+        let msg = serde_json::json!({
+            "name": host,
+            "port": 0,
+            "players": players,
+            "max": self.cfg.max_humans,
+            "started": self.state.is_some(),
+            "password": !self.cfg.password.is_empty(),
+            "info": self.info(),
+        });
+        if let Ok(mut l) = self.lan.lock() {
+            *l = msg.to_string();
+        }
+    }
+
     fn add_conn(&mut self, writer: SecureWriter, name: String, mut reader: SecureReader, pid: Option<u8>) -> usize {
         let idx = self.conns.len();
-        self.conns.push(Conn { writer, name, alive: true, pid });
+        self.conns.push(Conn { writer, name, alive: true, pid, last: 0, spectator: false, pauses: 3 });
         let tx = self.tx.clone();
         thread::spawn(move || {
             // любая ошибка (обрыв, подделка, мусор) — разрываем соединение
@@ -177,8 +256,36 @@ impl Server {
         idx
     }
 
-    fn on_join(&mut self, mut writer: SecureWriter, name: String, token: Option<String>, reader: SecureReader) {
-        // идёт игра — только возвращение на своё место
+    fn on_join(&mut self, mut writer: SecureWriter, name: String, token: Option<String>, reader: SecureReader, spectate: bool) {
+        // зритель: без державы, видит всё с задержкой
+        if spectate {
+            self.say(format!("Зритель «{name}»"));
+            let idx = self.add_conn(writer, name, reader, None);
+            self.conns[idx].spectator = true;
+            if let Some(old) = self.replay.front().cloned().or_else(|| self.state.clone()) {
+                let mut v = old;
+                v.fog = false;
+                send(&mut self.conns[idx].writer, &buildastrat_core::protocol::pack(&ServerMsg::Snapshot(Box::new(v))));
+            } else {
+                self.broadcast_lobby();
+            }
+            return;
+        }
+        // идёт игра: возвращение на своё место или (если можно) держава компьютера
+        if self.state.is_some() && self.cfg.hot_join {
+            let st = self.state.as_ref().unwrap();
+            let by_token = token.as_ref().and_then(|t| self.tokens.iter().position(|x| x == t));
+            let by_name = st.players.iter().position(|p| !p.ai && p.away && same_name(&p.name, &name));
+            if by_token.is_none() && by_name.is_none() {
+                if let Some(i) = st.players.iter().position(|p| p.ai && !p.defeated) {
+                    let st = self.state.as_mut().unwrap();
+                    st.players[i].ai = false;
+                    st.players[i].away = true;
+                    st.players[i].name = name.clone();
+                    self.say(format!("«{name}» занял державу компьютера"));
+                }
+            }
+        }
         if let Some(st) = &self.state {
             let by_token = token.and_then(|t| self.tokens.iter().position(|x| *x == t));
             let by_name = st.players.iter().position(|p| !p.ai && p.away && same_name(&p.name, &name));
@@ -230,10 +337,12 @@ impl Server {
         let host = self.conns.iter().position(|c| c.alive);
         let seats = self.seats();
         let (ai, max) = (self.cfg.ai, self.cfg.max_humans);
+        let info = self.info();
         for (i, c) in self.conns.iter_mut().enumerate().filter(|(_, c)| c.alive) {
-            let msg = ServerMsg::Lobby { players: players.clone(), ai, max, host: host == Some(i), seats: seats.clone() };
+            let msg = ServerMsg::Lobby { players: players.clone(), ai, max, host: host == Some(i), seats: seats.clone(), info: info.clone() };
             send(&mut c.writer, &msg);
         }
+        self.update_lan();
     }
 
     fn begin(&mut self) {
@@ -274,6 +383,15 @@ impl Server {
             GameState::new(&GameConfig { fog: self.cfg.fog, gen: self.cfg.gen, mode: self.cfg.mode, victory: self.cfg.victory, ..GameConfig::new(self.cfg.map, self.cfg.seed, setups) })
         };
         self.tokens = (0..st.players.len()).map(|_| new_token()).collect();
+        // команды: по двое в союзе с начала партии
+        if self.cfg.teams && self.cfg.load.is_none() {
+            let n = st.players.len() as u8;
+            for a in (0..n).step_by(2) {
+                if a + 1 < n {
+                    st.alliances.insert((a, a + 1));
+                }
+            }
+        }
         let events = st.run_ai();
         for c in self.conns.iter_mut().filter(|c| c.alive) {
             if let Some(p) = c.pid {
@@ -281,12 +399,17 @@ impl Server {
             }
         }
         self.state = Some(st);
+        self.turn_start = std::time::Instant::now();
         self.say("Игра началась".into());
+        self.update_lan();
         self.publish(events);
     }
 
     /// Реальное время: шаг симуляции и лёгкая рассылка юнитов.
     fn rt_step(&mut self, dt: f32, full: bool) {
+        if self.paused {
+            return;
+        }
         let Some(st) = self.state.as_mut() else { return };
         if !st.is_realtime() {
             return;
@@ -302,8 +425,9 @@ impl Server {
             let view = st.view_for(p);
             let units = view.units.into_values().collect();
             send(&mut c.writer, &ServerMsg::Units { clock: st.clock, turn: st.turn, units });
-            if !events.is_empty() {
-                send(&mut c.writer, &ServerMsg::Events(events.clone()));
+            let mine: Vec<GameEvent> = events.iter().filter(|e| visible_event(st, p, e)).cloned().collect();
+            if !mine.is_empty() {
+                send(&mut c.writer, &ServerMsg::Events(mine));
             }
         }
     }
@@ -323,12 +447,41 @@ impl Server {
                 }
             }
         }
+        // новый ход: таймер заново, снимок для зрителей
+        if st.turn != self.turn_seen {
+            self.turn_seen = st.turn;
+            self.turn_start = std::time::Instant::now();
+            let mut snap = st.clone();
+            snap.fog = false;
+            self.replay.push_back(snap);
+            while self.replay.len() > 3 {
+                self.replay.pop_front();
+            }
+        }
+        let delayed = self.replay.front().cloned();
         for c in self.conns.iter_mut().filter(|c| c.alive) {
+            if c.spectator {
+                if let Some(d) = &delayed {
+                    let json = serde_json::to_string(d).unwrap_or_default();
+                    let h = hash_str(&json);
+                    if h != c.last {
+                        c.last = h;
+                        send(&mut c.writer, &buildastrat_core::protocol::pack(&ServerMsg::Snapshot(Box::new(d.clone()))));
+                    }
+                }
+                continue;
+            }
             let Some(p) = c.pid else { continue };
-            let mine: Vec<GameEvent> = events.iter().filter(|e| !matches!(e, GameEvent::OrderCancelled { player, .. } if *player != p)).cloned().collect();
+            let mine: Vec<GameEvent> = events.iter().filter(|e| visible_event(st, p, e)).cloned().collect();
             let ev = ServerMsg::Events(mine);
-            // проекция: мир + свои приказы в очереди, с туманом войны
-            send(&mut c.writer, &ServerMsg::Snapshot(Box::new(st.projected(p).view_for(p))));
+            // проекция: мир + свои приказы в очереди, с туманом войны; сжато и без повторов
+            let view = st.projected(p).into_view(p);
+            let json = serde_json::to_string(&view).unwrap_or_default();
+            let h = hash_str(&json);
+            if h != c.last {
+                c.last = h;
+                send(&mut c.writer, &buildastrat_core::protocol::pack(&ServerMsg::Snapshot(Box::new(view))));
+            }
             send(&mut c.writer, &ev);
         }
     }
@@ -357,7 +510,22 @@ pub fn start(cfg: ServerConfig) -> std::io::Result<ServerHandle> {
         });
     }
 
-    let mut srv = Server { cfg, conns: Vec::new(), state: None, tokens: Vec::new(), shared: shared.clone(), tx: tx.clone() };
+    let lan = Arc::new(Mutex::new(String::new()));
+    lan_responder(port, lan.clone(), stop.clone());
+    let mut srv = Server {
+        cfg,
+        conns: Vec::new(),
+        state: None,
+        tokens: Vec::new(),
+        shared: shared.clone(),
+        tx: tx.clone(),
+        turn_start: std::time::Instant::now(),
+        turn_seen: 0,
+        paused: false,
+        replay: Default::default(),
+        lan,
+    };
+    srv.update_lan();
     let thread = thread::spawn(move || {
         let mut last = std::time::Instant::now();
         let mut last_full = std::time::Instant::now();
@@ -376,11 +544,40 @@ pub fn start(cfg: ServerConfig) -> std::io::Result<ServerHandle> {
                     last_full = std::time::Instant::now();
                 }
                 srv.rt_step(dt, full);
+                // таймер хода: время вышло — ход людей завершается сам
+                let timeout = srv.cfg.turn_secs > 0 && srv.turn_start.elapsed() >= Duration::from_secs(srv.cfg.turn_secs as u64);
+                if let (true, Some(st)) = (timeout, srv.state.as_mut()) {
+                    if !st.is_realtime() && !st.is_over() {
+                        let mut events = Vec::new();
+                        for p in st.waiting_humans() {
+                            if let Ok(e) = st.apply(p, &Command::EndTurn) {
+                                events.extend(e);
+                            }
+                        }
+                        events.extend(st.run_ai());
+                        srv.turn_start = std::time::Instant::now();
+                        srv.publish(events);
+                    }
+                }
             }
             let Some(ev) = ev else { continue };
             match ev {
                 Ev::Stop => break,
-                Ev::Join(w, name, token, reader) => srv.on_join(w, name, token, reader),
+                Ev::Join(w, name, token, reader, spectate) => srv.on_join(w, name, token, reader, spectate),
+                Ev::Msg(idx, ClientMsg::Pause(on)) => {
+                    let rt = srv.state.as_ref().is_some_and(|s| s.is_realtime());
+                    let c = &mut srv.conns[idx];
+                    if rt && c.alive && !c.spectator && (!on || c.pauses > 0) && srv.paused != on {
+                        if on {
+                            c.pauses -= 1;
+                        }
+                        let by = c.name.clone();
+                        srv.paused = on;
+                        for c in srv.conns.iter_mut().filter(|c| c.alive) {
+                            send(&mut c.writer, &ServerMsg::Paused { by: by.clone(), on });
+                        }
+                    }
+                }
                 Ev::Msg(idx, ClientMsg::Start) => {
                     let host = srv.conns.iter().position(|c| c.alive);
                     if srv.state.is_none() && host == Some(idx) {
@@ -446,14 +643,65 @@ fn handshake(stream: TcpStream, key: &[u8; 32], tx: Sender<Ev>) {
         Ok(ClientMsg::Hello { protocol, rules, .. }) if protocol == PROTOCOL_VERSION && rules != buildastrat_core::protocol::rules_fingerprint() => {
             send(&mut w, &ServerMsg::Rejected("Правила игры на сервере и у вас различаются — обновите игру".into()))
         }
-        Ok(ClientMsg::Hello { name, protocol, token, .. }) if protocol == PROTOCOL_VERSION => {
+        Ok(ClientMsg::Hello { name, protocol, token, spectate, .. }) if protocol == PROTOCOL_VERSION => {
             let _ = r.set_read_timeout(None);
             let name: String = name.trim().chars().filter(|c| !c.is_control()).take(24).collect();
             let name = if name.is_empty() { "Игрок".to_string() } else { name };
             let token = token.filter(|t| t.len() <= 64);
-            let _ = tx.send(Ev::Join(w, name, token, r));
+            let _ = tx.send(Ev::Join(w, name, token, r, spectate));
         }
         Ok(ClientMsg::Hello { .. }) => send(&mut w, &ServerMsg::Rejected("Разные версии игры — обновитесь".into())),
         _ => {}
     }
+}
+
+/// Порт для поиска серверов в локальной сети (на 1 больше игрового).
+pub fn lan_port(game_port: u16) -> u16 {
+    game_port.wrapping_add(1)
+}
+
+/// Запрос поиска в локальной сети.
+pub const LAN_QUERY: &[u8] = b"BUILDASTRAT?";
+
+/// Отвечать на поиск в локальной сети: имя хоста, места, настройки.
+fn lan_responder(port: u16, info: Arc<Mutex<String>>, stop: Arc<AtomicBool>) {
+    let Ok(sock) = std::net::UdpSocket::bind(("0.0.0.0", lan_port(buildastrat_core::protocol::DEFAULT_PORT))).or_else(|_| std::net::UdpSocket::bind(("0.0.0.0", lan_port(port)))) else { return };
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+    thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        while !stop.load(Ordering::SeqCst) {
+            if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                if &buf[..n] == LAN_QUERY {
+                    let text = info.lock().map(|s| s.clone()).unwrap_or_default();
+                    let reply = text.replace("\"port\":0", &format!("\"port\":{port}"));
+                    let _ = sock.send_to(reply.as_bytes(), from);
+                }
+            }
+        }
+    });
+}
+
+/// Найти серверы в локальной сети (ждёт ответов ~1 с).
+pub fn discover() -> Vec<(std::net::SocketAddr, serde_json::Value)> {
+    let Ok(sock) = std::net::UdpSocket::bind(("0.0.0.0", 0)) else { return vec![] };
+    let _ = sock.set_broadcast(true);
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
+    let target = ("255.255.255.255", lan_port(buildastrat_core::protocol::DEFAULT_PORT));
+    let _ = sock.send_to(LAN_QUERY, target);
+    let _ = sock.send_to(LAN_QUERY, ("127.0.0.1", lan_port(buildastrat_core::protocol::DEFAULT_PORT)));
+    let mut out = Vec::new();
+    let end = std::time::Instant::now() + Duration::from_millis(1000);
+    let mut buf = [0u8; 2048];
+    while std::time::Instant::now() < end {
+        if let Ok((n, from)) = sock.recv_from(&mut buf) {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf[..n]) {
+                let port = v.get("port").and_then(|p| p.as_u64()).unwrap_or(buildastrat_core::protocol::DEFAULT_PORT as u64) as u16;
+                let addr = std::net::SocketAddr::new(from.ip(), port);
+                if !out.iter().any(|(a, _)| *a == addr) {
+                    out.push((addr, v));
+                }
+            }
+        }
+    }
+    out
 }
