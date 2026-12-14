@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "buildastrat"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "buildastrat-core",
  "buildastrat-server",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "buildastrat-core"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "miniz_oxide 0.8.9",
  "serde",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "buildastrat-server"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "blake2",
  "buildastrat-core",

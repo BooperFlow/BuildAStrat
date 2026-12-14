@@ -124,7 +124,7 @@ impl GameState {
         for b in self.buildings.values_mut().filter(|b| b.owner == p && b.building > 0) {
             b.building -= 1;
         }
-        // годовой бюджет: доходы, выпуск, еда, рост и наука — раз в год (в конце IV квартала);
+        // годовой бюджет: доходы, выпуск, еда, рост и наука — раз в год (в конце года);
         // в остальные ходы — только перевозки и ремонт
         if !self.budget_turn() {
             self.dispatch(p);

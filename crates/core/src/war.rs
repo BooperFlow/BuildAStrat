@@ -240,12 +240,12 @@ impl GameState {
     }
 
     /// Лет с начала партии.
-    /// Ходы считаются с 1: первый ход — 1900 г., I квартал (при ходе-годе age == turn).
+    /// Ходы считаются с 1: первый ход — январь 1900 г. (при ходе-годе age == turn).
     pub fn age(&self) -> u32 {
         self.turn.saturating_sub(1) * self.months.max(1) as u32 / 12 + u32::from(self.turn > 0)
     }
 
-    /// Ходов в году: 1 (ход — год), 2 (полгода), 4 (квартал).
+    /// Ходов в году: 1 (ход — год), 2 (полгода), 4 (квартал), 12 (месяц).
     pub fn turns_per_year(&self) -> i64 {
         (12 / self.months.max(1) as i64).max(1)
     }
@@ -265,11 +265,13 @@ impl GameState {
     pub fn date(&self) -> String {
         let m = self.months.max(1) as u32;
         let part = (self.turn.saturating_sub(1) * m % 12) / m;
+        const MONTHS: [&str; 12] = ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь"];
         const ROMAN: [&str; 12] = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"];
         match m {
             12.. => format!("{} г.", self.year()),
             6 => format!("{} г., {} полугодие", self.year(), ROMAN[part as usize]),
             3 => format!("{} г., {} кв.", self.year(), ROMAN[part as usize]),
+            1 => format!("{} {} г.", MONTHS[part as usize], self.year()),
             _ => format!("{} г., {} мес.", self.year(), part + 1),
         }
     }
@@ -281,7 +283,7 @@ impl GameState {
         }
         let c = kind.def().cost;
         let half_years = if c <= 45 { 1 } else if c <= 90 { 2 } else if c <= 150 { 3 } else { 4 };
-        ((half_years * self.turns_per_year() + 1) / 2).clamp(1, 16) as u8
+        ((half_years * self.turns_per_year() + 1) / 2).clamp(1, 48) as u8
     }
 
     /// Строек идёт одновременно.

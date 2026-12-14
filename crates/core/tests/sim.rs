@@ -110,7 +110,7 @@ fn report() {
     let (mut leader_won, mut decided, mut first_war, mut wars, mut turns) = (0, 0, Vec::new(), 0, 0);
     let runs = [(1, 2), (2, 3), (3, 4), (4, 2), (5, 3), (6, 4)];
     for (seed, n) in runs {
-        let s = play(seed, n, 401, MapSize::Medium);
+        let s = play(seed, n, 1201, MapSize::Medium);
         println!("seed {seed}, {n} ботов: ходов {} (лет {}), войн {}, капитуляций {}, первая {:?}, итог {:?}, кривая {:?}, конец {:?}", s.turns, s.years, s.wars, s.capitulations, s.first_war, s.outcome, s.curve, s.end);
         for (k, v) in &s.bought {
             *bought.entry(k.clone()).or_default() += v;

@@ -340,6 +340,7 @@ impl App {
             self.backend.recolor(&[[0, 114, 178], [230, 159, 0], [0, 158, 115], [240, 228, 66], [86, 180, 233], [213, 94, 0], [204, 121, 167], [150, 150, 150]]);
         }
         self.on_state_changes();
+        self.plane_selected();
         self.update_mood();
         self.refresh_caches();
         if self.confirm_end.is_some_and(|t| self.time - t > 4.0) {
@@ -1332,6 +1333,21 @@ fn attack_sound(k: buildastrat_core::UnitKind, year: u32) -> Sfx {
 
 impl App {
     /// Музыка по обстановке: война, напряжённость (плохие отношения, ультиматум), мир.
+    /// Самолёт выбран как отряд (из списков, обзора): открыть его базу с выбором
+    /// самолётов и сразу назначить вылет этому самолёту.
+    fn plane_selected(&mut self) {
+        let Selection::Unit(id) = self.selection else { return };
+        let Some(st) = self.backend.state() else { return };
+        let Some(u) = st.units.get(&id).filter(|u| u.kind.def().air) else { return };
+        let Some(base) = u.aboard else { return };
+        let mine = self.backend.viewer() == Some(u.owner);
+        let ready = mine && !u.attacked && st.is_turn_of(u.owner);
+        self.selection = if st.buildings.contains_key(&base) { Selection::Building(base) } else { Selection::Unit(base) };
+        if ready {
+            self.tool = Some(Tool::AirMission(id));
+        }
+    }
+
     fn update_mood(&self) {
         use crate::audio::{set_mood, Mood};
         let (Some(st), Some(v)) = (self.backend.state(), self.backend.viewer()) else { return set_mood(Mood::Peace) };

@@ -62,7 +62,7 @@ pub struct Menu {
     victory: usize,
     /// Экономическая победа.
     economic: bool,
-    /// Длительность хода: 0 — квартал, 1 — полгода, 2 — год.
+    /// Длительность хода: 0 — месяц, 1 — квартал, 2 — полгода, 3 — год.
     pace: usize,
     /// Раскрытые разделы настройки мира: мир, правила, природа.
     world_open: [bool; 3],
@@ -150,7 +150,7 @@ impl Menu {
 
     /// Месяцев в ходе по настройке.
     pub fn months(&self) -> u8 {
-        [3, 6, 12][self.pace.min(2)]
+        [1, 3, 6, 12][self.pace.min(3)]
     }
 
     /// Условия победы из настроек меню.
@@ -555,7 +555,7 @@ impl Menu {
     }
 
     fn world_summary(&self) -> String {
-        let mode = if self.realtime { "реальное время" } else { ["ход — квартал", "ход — полгода", "ход — год"][self.pace.min(2)] };
+        let mode = if self.realtime { "реальное время" } else { ["ход — месяц", "ход — квартал", "ход — полгода", "ход — год"][self.pace.min(3)] };
         format!("{} · {} · {mode}", self.gen.world.name(), MapSize::ALL[self.map_idx].name())
     }
 
@@ -621,7 +621,7 @@ impl Menu {
             }
             y += 40.0;
             g.text("Ход длится", lx, y + 22.0, 15, TEXT, false);
-            g.choice(Rect::new(cx, y, fw, 34.0), &mut self.pace, &["Квартал (долгая партия)", "Полгода", "Год (быстрая)"]);
+            g.choice(Rect::new(cx, y, fw, 34.0), &mut self.pace, &["Месяц", "Квартал", "Полгода", "Год"]);
             y += 40.0;
             g.text("Победа", lx, y + 22.0, 15, TEXT, false);
             g.choice(Rect::new(cx, y, fw, 34.0), &mut self.victory, &["Реализм, до 2000 г.", "Реализм, без даты", "Реализм, до 1950 г.", "Классика (мэрия)"]);

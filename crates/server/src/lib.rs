@@ -52,7 +52,7 @@ pub struct ServerConfig {
     pub teams: bool,
     /// Новый игрок может занять державу компьютера в идущей партии.
     pub hot_join: bool,
-    /// Месяцев в ходе: 3 — квартал, 6 — полгода, 12 — год.
+    /// Месяцев в ходе: 1 — месяц, 3 — квартал, 6 — полгода, 12 — год.
     pub months: u8,
 }
 
@@ -75,7 +75,7 @@ impl Default for ServerConfig {
             victory: buildastrat_core::war::VictoryRules::realistic(),
             turn_secs: 0,
             teams: false,
-            months: 3,
+            months: 1,
             hot_join: true,
         }
     }

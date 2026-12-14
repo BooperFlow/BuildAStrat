@@ -141,7 +141,7 @@ fn yes() -> bool {
 impl GameConfig {
     pub fn new(size: MapSize, seed: u64, players: Vec<PlayerSetup>) -> Self {
         let (width, height) = size.dims();
-        GameConfig { width, height, seed, players, fog: true, gen: MapGen::default(), mode: GameMode::TurnBased, victory: crate::war::VictoryRules::realistic(), months: if cfg!(test) { 12 } else { 3 } }
+        GameConfig { width, height, seed, players, fog: true, gen: MapGen::default(), mode: GameMode::TurnBased, victory: crate::war::VictoryRules::realistic(), months: if cfg!(test) { 12 } else { 1 } }
     }
 }
 

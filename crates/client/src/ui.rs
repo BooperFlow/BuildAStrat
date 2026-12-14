@@ -1455,6 +1455,7 @@ impl App {
                 if me_owner.is_some() && my_turn {
                     if b.kind == BuildingKind::Airfield {
                         self.plane_strip(st, id, r, fr);
+                        self.plane_shop(st, b, r, fr);
                     }
                     if matches!(b.kind, BuildingKind::MilitaryBase | BuildingKind::Shipyard) && !st.is_realtime() {
                         let rr = Rect::new(r.x + 12.0, r.y - 36.0, 170.0, 30.0);
@@ -1586,6 +1587,29 @@ impl App {
             }
             if rb.contains(mouse()) {
                 fr.tooltip = vec![("Перебазировать на другой аэродром или авианосец".into(), TEXT)];
+            }
+        }
+    }
+
+    /// Выбор класса самолёта для покупки прямо на аэродроме.
+    fn plane_shop(&self, st: &GameState, b: &buildastrat_core::Building, r: Rect, fr: &mut Frame) {
+        use buildastrat_core::UnitKind as U;
+        let rows = st.planes_at(b.id).len().div_ceil(3);
+        let y = r.y - 40.0 - rows as f32 * 36.0;
+        let kinds = [(U::ReconPlane, "Разведчик"), (U::Fighter, "Истребитель"), (U::GroundAttack, "Штурмовик"), (U::Bomber, "Бомбардир.")];
+        let w = 140.0;
+        for (n, (k, short)) in kinds.iter().enumerate() {
+            let d = k.def();
+            let rr = Rect::new(r.x + n as f32 * (w + 6.0), y, w, 30.0);
+            fr.rects.push(rr);
+            let known = d.tech.is_none_or(|t| st.players[b.owner as usize].knows(t));
+            let ok = st.check_buy_unit(b.owner, *k, b.hex, b.slot as usize);
+            if self.gfx.button_sized(rr, &format!("+ {short} · {}", st.unit_cost(b.owner, *k)), known && ok.is_ok(), 12) {
+                fr.actions.push(Action::Cmd(Command::BuyUnit { kind: *k, hex: b.hex, slot: b.slot }));
+            }
+            if rr.contains(mouse()) {
+                let why = if !known { d.tech.map(|t| format!("Нужно исследование «{}»", t.def().name)).unwrap_or_default() } else { ok.err().unwrap_or_else(|| "Купить на этот аэродром".into()) };
+                fr.tooltip = vec![(d.name.to_string(), GILT), (why, TEXT), (d.desc.to_string(), TEXT_DIM)];
             }
         }
     }
