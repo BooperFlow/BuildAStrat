@@ -93,7 +93,10 @@ impl App {
         // в вертикальном окне эпоха занимает несколько строк по per_row технологий
         let per_row = if tall { (((r.w - 36.0) / 202.0).floor() as usize).max(1) } else { usize::MAX };
         let nw = if tall { (r.w - 48.0 - 12.0 * (per_row as f32 - 1.0)) / per_row as f32 } else { 196.0 };
-        let nh = 76.0;
+        // по высоте всё дерево должно влезать в окно: узлы ниже, если технологий в эпохе много
+        let max_rows = (0..cols).map(|c| Tech::ALL.iter().filter(|t| depth(**t) == c).count()).max().unwrap_or(1).max(1) as f32;
+        let step_y = if tall { 90.0 } else { ((r.h - 124.0) / max_rows).min(102.0) };
+        let nh: f32 = if tall { 76.0 } else { (step_y - 8.0).clamp(58.0, 76.0) };
         let gap_x = ((r.w - 60.0 - nw * cols as f32) / (cols as f32 - 1.0)).max(14.0);
         let lines: Vec<usize> = (0..cols).map(|c| Tech::ALL.iter().filter(|t| depth(**t) == c).count().div_ceil(per_row.min(16)).max(1)).collect();
         let total: f32 = lines.iter().map(|l| *l as f32 * (nh + 14.0) + 24.0).sum();
@@ -106,7 +109,7 @@ impl App {
             let (x, y) = if tall {
                 (r.x + 24.0 + (rows[c] % per_row) as f32 * (nw + 12.0), era_y(c) + 20.0 + (rows[c] / per_row) as f32 * (nh + 14.0))
             } else {
-                (r.x + 30.0 + c as f32 * (nw + gap_x), r.y + 100.0 + rows[c] as f32 * (nh + 26.0))
+                (r.x + 30.0 + c as f32 * (nw + gap_x), r.y + 114.0 + rows[c] as f32 * step_y)
             };
             rows[c] += 1;
             pos.insert(t, Rect::new(x, y, nw, nh));
@@ -139,7 +142,7 @@ impl App {
                 self.gfx.text(&format!("{first}-е"), r.x + 24.0, era_y(c) + 12.0, 13, GILT_DIM, true);
             } else {
                 let x = r.x + 30.0 + c as f32 * (nw + gap_x);
-                self.gfx.text(&format!("{first}-е"), x, r.y + 90.0, 13, GILT_DIM, true);
+                self.gfx.text(&format!("{first}-е"), x, r.y + 106.0, 13, GILT_DIM, true);
             }
         }
         for t in Tech::ALL {
@@ -161,8 +164,8 @@ impl App {
             draw_rectangle(n.x, n.y, n.w, n.h, bg);
             draw_rectangle_lines(n.x, n.y, n.w, n.h, if current { 2.5 } else { 1.5 }, if known { GILT } else if current { SCIENCE } else if avail { GILT_DIM } else { alpha(TEXT_DIM, 0.4) });
             let tc = if known || avail || current { TEXT } else { TEXT_DIM };
-            self.gfx.text(d.name, n.x + 10.0, n.y + 20.0, 14, tc, true);
-            self.gfx.text(&d.year.to_string(), n.x + n.w - 40.0, n.y + 38.0, 11, GILT_DIM, false);
+            self.gfx.text_fit(d.name, n.x + 10.0, n.y + 19.0, 14, n.w - 18.0, tc, true);
+            self.gfx.text(&d.year.to_string(), n.x + n.w - 40.0, n.y + 35.0, 11, GILT_DIM, false);
             let cost = st.research_cost(v, t);
             let status = if known {
                 "изучено".to_string()
@@ -173,7 +176,7 @@ impl App {
                 let turns = if sci > 0 { (left + sci - 1) / sci } else { 99 };
                 format!("{cost} очков · ~{turns} х.")
             };
-            self.gfx.text(&status, n.x + 10.0, n.y + 38.0, 11, if known { GILT } else { TEXT_DIM }, false);
+            self.gfx.text_fit(&status, n.x + 10.0, n.y + 35.0, 11, n.w - 58.0, if known { GILT } else { TEXT_DIM }, false);
             if current {
                 let f = (st.progress_of(v, t) as f32 / cost as f32).clamp(0.0, 1.0);
                 draw_rectangle(n.x + 2.0, n.y + n.h - 5.0, (n.w - 4.0) * f, 3.0, SCIENCE);
@@ -181,16 +184,19 @@ impl App {
             // что открывает
             let (bs, us, is) = unlocks(t);
             let mut ix = n.x + 14.0;
-            let iy = n.y + 58.0;
+            let iy = n.y + (nh - 14.0).max(50.0);
+            // значки не выходят за узел: при нехватке места сдвигаются плотнее
+            let count = bs.len() + us.len() + is.len() + usize::from(t == Tech::NuclearWeapons);
+            let step = if count > 1 { ((n.w - 28.0) / (count as f32 - 1.0)).min(24.0) } else { 24.0 };
             for b in &bs {
                 draw_rectangle(ix - 10.0, iy - 10.0, 20.0, 20.0, Color::from_rgba(225, 220, 204, 255));
                 building_icon(*b, vec2(ix, iy), 8.0);
-                ix += 24.0;
+                ix += step;
             }
             for u in &us {
                 draw_circle(ix, iy, 10.0, rgb(me.color));
                 unit_icon(*u, vec2(ix, iy), 7.0, WHITE);
-                ix += 24.0;
+                ix += step;
             }
             for i in &is {
                 let c = match i {
@@ -201,7 +207,7 @@ impl App {
                     Infra::Rail => TEXT_DIM,
                 };
                 draw_line(ix - 9.0, iy, ix + 9.0, iy, 4.0, c);
-                ix += 24.0;
+                ix += step;
             }
             if t == Tech::NuclearWeapons {
                 trefoil(vec2(ix, iy), 9.0, Color::new(0.95, 0.85, 0.1, 1.0), BLACK);

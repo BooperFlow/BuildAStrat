@@ -21,14 +21,17 @@ impl Client {
         let (w, r) = secure::connect(s, pw, PROTOCOL_VERSION)?;
         r.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut c = Client { w, r };
-        c.send(ClientMsg::Hello { name: name.into(), protocol: PROTOCOL_VERSION, token, rules: buildastrat_core::protocol::rules_fingerprint() });
+        c.send(ClientMsg::Hello { name: name.into(), protocol: PROTOCOL_VERSION, token, rules: buildastrat_core::protocol::rules_fingerprint(), spectate: false });
         Ok(c)
     }
     fn send(&mut self, m: ClientMsg) {
         self.w.send_json(&m).unwrap();
     }
     fn next(&mut self) -> ServerMsg {
-        self.r.recv_json().unwrap()
+        match self.r.recv_json().unwrap() {
+            ServerMsg::Packed(p) => buildastrat_core::protocol::unpack(&p).unwrap(),
+            m => m,
+        }
     }
     fn welcome(&mut self) -> (u8, String) {
         loop {

@@ -197,6 +197,45 @@ impl Gfx {
         self.text(s, cx - w / 2.0, cy + size as f32 * 0.36, size, color, bold);
     }
 
+    /// Размер шрифта и строка, которые помещаются в `max_w`: сначала шрифт
+    /// уменьшается (не меньше 75%), потом хвост заменяется многоточием.
+    pub fn fit(&self, s: &str, size: u16, max_w: f32, bold: bool) -> (u16, String) {
+        if max_w <= 0.0 || self.text_w(s, size, bold) <= max_w {
+            return (size, s.to_string());
+        }
+        let min = ((size as f32) * 0.75).round().max(8.0) as u16;
+        let mut sz = size;
+        while sz > min {
+            sz -= 1;
+            if self.text_w(s, sz, bold) <= max_w {
+                return (sz, s.to_string());
+            }
+        }
+        let chars: Vec<char> = s.chars().collect();
+        let mut n = chars.len();
+        while n > 0 {
+            n -= 1;
+            let cand: String = chars[..n].iter().collect::<String>().trim_end().to_string() + "…";
+            if self.text_w(&cand, sz, bold) <= max_w {
+                return (sz, cand);
+            }
+        }
+        (sz, String::new())
+    }
+
+    /// Текст, ужатый до ширины `max_w` (см. [`Gfx::fit`]).
+    pub fn text_fit(&self, s: &str, x: f32, y: f32, size: u16, max_w: f32, color: Color, bold: bool) {
+        let (sz, t) = self.fit(s, size, max_w, bold);
+        self.text(&t, x, y, sz, color, bold);
+    }
+
+    /// Текст по центру, ужатый до ширины `max_w`.
+    pub fn text_c_fit(&self, s: &str, cx: f32, cy: f32, size: u16, max_w: f32, color: Color, bold: bool) {
+        let (sz, t) = self.fit(s, size, max_w, bold);
+        let w = self.text_w(&t, sz, bold);
+        self.text(&t, cx - w / 2.0, cy + sz as f32 * 0.36, sz, color, bold);
+    }
+
     pub fn wrap(&self, s: &str, size: u16, max_w: f32) -> Vec<String> {
         let mut lines = Vec::new();
         for para in s.split('\n') {
@@ -225,7 +264,7 @@ impl Gfx {
             draw_rectangle(r.x, r.y, r.w, r.h * 0.5, Color::new(1.0, 1.0, 1.0, 0.04));
         }
         draw_rectangle_lines(r.x, r.y, r.w, r.h, 1.5, if hov { GILT } else { GILT_DIM });
-        self.text_c(label, r.x + r.w / 2.0, r.y + r.h / 2.0, size, if enabled { TEXT } else { TEXT_DIM }, true);
+        self.text_c_fit(label, r.x + r.w / 2.0, r.y + r.h / 2.0, size, r.w - 8.0, if enabled { TEXT } else { TEXT_DIM }, true);
         let hit = hov && enabled && left_click();
         if hit {
             crate::audio::play(crate::audio::Sfx::Click);

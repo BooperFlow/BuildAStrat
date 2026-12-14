@@ -826,10 +826,10 @@ impl App {
             }
             let compact = row_h < 40.0;
             let (ny, sy) = if compact { (rr.y + 14.0, rr.y + 27.0) } else { (rr.y + 17.0, rr.y + 32.0) };
-            self.gfx.text(name, rr.x + 44.0, ny, if compact { 14 } else { 15 }, if lock.is_some() { TEXT_DIM } else { TEXT }, true);
+            self.gfx.text_fit(name, rr.x + 44.0, ny, if compact { 14 } else { 15 }, rr.w - 50.0 - if lock.is_some() { 0.0 } else { 70.0 }, if lock.is_some() { TEXT_DIM } else { TEXT }, true);
             if let Some(t) = lock {
                 draw_rectangle(rr.x, rr.y, rr.w, rr.h, Color::new(0.0, 0.0, 0.0, 0.35));
-                self.gfx.text(&format!("нужно: {} ({})", t.def().name, t.def().year), rr.x + 44.0, sy, 11, SCIENCE, false);
+                self.gfx.text_fit(&format!("нужно: {} ({})", t.def().name, t.def().year), rr.x + 44.0, sy, 11, rr.w - 50.0, SCIENCE, false);
                 if hov {
                     let mut tip = tip;
                     tip.insert(1, (format!("Откроется исследованием «{}»", t.def().name), SCIENCE));
@@ -1138,7 +1138,7 @@ impl App {
         let viewer = self.backend.viewer();
         let my_turn = self.my_turn_in(st);
         let mm = Self::minimap_rect();
-        let w: f32 = 380.0;
+        let w: f32 = if compact() { 380.0 } else { 470.0 };
         let r = if compact() {
             let w = w.min(uw() - 12.0);
             Rect::new((uw() - w) / 2.0, Self::compact_bottom() - 150.0 - if self.orders_pending(st) { 40.0 } else { 0.0 }, w, 150.0)
@@ -1155,6 +1155,10 @@ impl App {
         if self.gfx.button(close, "×", true) {
             fr.actions.push(Action::Select(Selection::None));
         }
+        // меню действий — справа сверху, рядом с крестиком; текст не заходит под него
+        let act = Rect::new(close.x - 6.0 - 138.0, r.y + 8.0, 138.0, 26.0);
+        let full_w = r.x + r.w - 12.0 - tx;
+        let title_w = act.x - 8.0 - tx;
         match self.selection {
             Selection::Unit(id) => {
                 let Some(u) = st.units.get(&id) else { return };
@@ -1169,8 +1173,8 @@ impl App {
                 } else {
                     d.name.to_string()
                 };
-                self.gfx.text(&title, tx, r.y + 30.0, 20, GILT, true);
-                self.gfx.text(&st.players[u.owner as usize].name, tx, r.y + 48.0, 13, col, false);
+                self.gfx.text_fit(&title, tx, r.y + 30.0, 20, title_w, GILT, true);
+                self.gfx.text_fit(&st.players[u.owner as usize].name, tx, r.y + 48.0, 13, title_w, col, false);
                 self.bar(tx, r.y + 58.0, 150.0, u.hp, d.hp, "ОЗ");
                 let rank = match u.xp {
                     0..=1 => "",
@@ -1179,7 +1183,7 @@ impl App {
                 };
                 let dug = st.entrenchment(u);
                 let dig = if dug > 0 { format!(" · окоп +{dug}") } else { String::new() };
-                self.gfx.text(&format!("Ход: {}/{}   Атк {}/{}   Защ {}{rank}{dig}", fmt_moves(u.moves), fmt_moves(d.moves), d.atk, d.pierce, st.defense_value(u)), tx, r.y + 92.0, 13, TEXT, false);
+                self.gfx.text_fit(&format!("Ход: {}/{}   Атк {}/{}   Защ {}{rank}{dig}", fmt_moves(u.moves), fmt_moves(d.moves), d.atk, d.pierce, st.defense_value(u)), tx, r.y + 92.0, 13, full_w, TEXT, false);
                 let hint = if Some(u.owner) != viewer {
                     "Чужой юнит"
                 } else if !my_turn {
@@ -1189,16 +1193,16 @@ impl App {
                 } else {
                     if compact() { "Удерживайте палец: идти / атаковать" } else if st.is_realtime() { "ПКМ: идти / атаковать · рамка ЛКМ — группа" } else { "ПКМ: идти / атаковать (своих — с подтверждением)" }
                 };
-                self.gfx.text(hint, tx, r.y + 114.0, 13, TEXT_DIM, false);
+                self.gfx.text_fit(hint, tx, r.y + 114.0, 13, full_w, TEXT_DIM, false);
                 let supplied = st.is_supplied(id);
                 let mut info = if supplied { "Снабжение: лечится (+4/ход)".to_string() } else { "Нет снабжения — здоровье не восстанавливается".to_string() };
                 if d.uses_fuel {
                     info.push_str(" · тратит топливо");
                 }
-                self.gfx.text(&info, tx, r.y + 132.0, 12, if supplied { GOOD } else { FUEL }, false);
+                self.gfx.text_fit(&info, tx, r.y + 132.0, 12, full_w, if supplied { GOOD } else { FUEL }, false);
                 // действия юнита — в выпадающем меню
                 if Some(u.owner) == viewer && my_turn {
-                    let br = Rect::new(r.x + r.w - 150.0, r.y + 38.0, 138.0, 28.0);
+                    let br = act;
                     let o = u.owner;
                     let mut items: Vec<(String, bool, Action)> = Vec::new();
                     if u.kind == UnitKind::Settlers {
@@ -1261,7 +1265,7 @@ impl App {
                     }
                 }
                 if !u.cargo.is_empty() || d.capacity > 0 {
-                    self.gfx.text(&format!("Груз: {}/{} (ПКМ своим юнитом по кораблю — посадка)", u.cargo.len(), d.capacity), tx, r.y + 150.0, 11, TEXT_DIM, false);
+                    self.gfx.text_fit(&format!("Груз: {}/{} (ПКМ своим юнитом по кораблю — посадка)", u.cargo.len(), d.capacity), tx, r.y + 146.0, 11, full_w, TEXT_DIM, false);
                 }
             }
             Selection::Building(id) => {
@@ -1276,29 +1280,87 @@ impl App {
                 } else {
                     building_icon(b.kind, pc, 26.0);
                 }
-                self.gfx.text(d.name, tx, r.y + 30.0, 20, GILT, true);
-                self.gfx.text(&st.players[b.owner as usize].name, tx, r.y + 48.0, 13, col, false);
+                // владелец, столица и запасы рудника — одной строкой под названием
+                let mut sub = st.players[b.owner as usize].name.clone();
+                let me_owner = viewer.filter(|v| *v == b.owner);
+                if let Some(v) = me_owner {
+                    let me = &st.players[v as usize];
+                    if b.kind.is_city() && me.city_hall == b.hex {
+                        sub += if me.temp_since.is_some() { " · временная столица" } else { " · столица" };
+                    }
+                }
+                let mut sub_col = col;
+                if b.kind == BuildingKind::Mine {
+                    if let Some((dep, mined)) = st.map.get(b.hex).and_then(|t| t.deposit.map(|d| (d, t.mined))) {
+                        let left = dep.capacity().saturating_sub(mined);
+                        sub += &format!(" · запасы {left} из {}", dep.capacity());
+                        if left < 30 {
+                            sub_col = BAD;
+                        }
+                    }
+                }
+                let mut items: Vec<(String, bool, Action)> = Vec::new();
+                if me_owner.is_some() && my_turn {
+                    for to in GameState::upgrades(b.kind).iter() {
+                        let ok = st.check_upgrade(b.owner, b.hex, b.slot as usize, *to);
+                        items.push((format!("→ {}", to.def().name), ok.is_ok(), Action::Cmd(Command::Upgrade { hex: b.hex, slot: b.slot, to: *to })));
+                    }
+                }
+                if let Some(v) = me_owner {
+                    let me = &st.players[v as usize];
+                    if me.city_hall != b.hex && me.temp_since.is_some() && b.kind == BuildingKind::Town {
+                        let ok = st.check_move_capital(v, b.hex).is_ok() && my_turn;
+                        items.push((format!("Перенести столицу ({})", buildastrat_core::war::MOVE_CAPITAL_COST), ok, Action::Cmd(Command::MoveCapital { hex: b.hex })));
+                    }
+                    if !b.kind.is_city() {
+                        items.push((format!("Снести (+{})", d.cost / 4), my_turn, Action::Cmd(Command::Demolish { hex: b.hex, slot: b.slot })));
+                    }
+                }
+                let tw = if items.is_empty() { close.x - 8.0 - tx } else { title_w };
+                self.gfx.text_fit(d.name, tx, r.y + 30.0, 20, tw, GILT, true);
+                self.gfx.text_fit(&sub, tx, r.y + 48.0, 13, tw, sub_col, false);
                 self.bar(tx, r.y + 58.0, 150.0, b.hp, d.hp, "Прочн.");
-                if Some(b.owner) == viewer {
+                if !items.is_empty() {
+                    let open = self.dropdown == Some((252, 7));
+                    if self.gfx.button(act, if open { "Действия ▴" } else { "Действия ▾" }, true) {
+                        fr.actions.push(Action::Dropdown(if open { None } else { Some((252, 7)) }));
+                    }
+                    if act.contains(mouse()) && !open {
+                        let mut tip = vec![("Действия со зданием".to_string(), GILT)];
+                        for to in GameState::upgrades(b.kind).iter() {
+                            if let Err(e) = st.check_upgrade(b.owner, b.hex, b.slot as usize, *to) {
+                                tip.push((format!("«{}»: {e}", to.def().name), BAD));
+                            } else {
+                                tip.push((format!("«{}»: жители и работа остаются, платится разница", to.def().name), TEXT));
+                            }
+                        }
+                        if let Some(v) = me_owner {
+                            if let Err(e) = st.check_move_capital(v, b.hex) {
+                                if st.players[v as usize].temp_since.is_some() && b.kind == BuildingKind::Town {
+                                    tip.push((format!("Перенос столицы: {e}"), BAD));
+                                }
+                            }
+                        }
+                        fr.tooltip = tip;
+                    }
+                    if open {
+                        fr.overlay = Some((act, items));
+                    }
+                }
+                if me_owner.is_some() {
                     if let Some(s) = self.econ.as_ref().and_then(|e| e.2.status.get(&id)) {
                         let (t, c) = if s.active { ("Работает".to_string(), GOOD) } else { (format!("Простаивает: {}", s.reason.unwrap_or("?")), BAD) };
-                        self.gfx.text(&t, tx, r.y + 92.0, 14, c, true);
+                        self.gfx.text_fit(&t, tx, r.y + 92.0, 14, full_w, c, true);
                     }
                 }
                 let w = self.stat_row(tx, r.y + 114.0, &building_io(d), 13);
                 if d.workers > 0 {
-                    res_icon(Res::Population, vec2(tx + w + 8.0, r.y + 110.0), 6.0);
-                    self.gfx.text(&format!("рабочих {}", d.workers), tx + w + 18.0, r.y + 114.0, 12, TEXT_DIM, false);
+                    res_icon(Res::Population, vec2(tx + w + 6.0, r.y + 110.0), 6.0);
+                    self.gfx.text_fit(&format!("{} раб.", d.workers), tx + w + 15.0, r.y + 114.0, 12, full_w - w - 15.0, TEXT_DIM, false);
                 }
                 let mats: Vec<String> = d.io.iter().map(|(m, v)| format!("{} {}", signed(*v), m.name().to_lowercase())).collect();
                 if !mats.is_empty() {
-                    self.gfx.text(&mats.join(" · "), tx, r.y + 134.0, 12, TEXT, false);
-                }
-                if Some(b.owner) == viewer && !b.kind.is_city() {
-                    let br = Rect::new(r.x + r.w - 130.0, r.y + r.h - 38.0, 118.0, 28.0);
-                    if self.gfx.button(br, &format!("Снести (+{})", d.cost / 4), my_turn) {
-                        fr.actions.push(Action::Cmd(Command::Demolish { hex: b.hex, slot: b.slot }));
-                    }
+                    self.gfx.text_fit(&mats.join(" · "), tx, r.y + 134.0, 12, full_w, TEXT, false);
                 }
                 // город: жители, работа, привлекательность, склад и связь со столицей
                 if b.kind.is_city() && Some(b.owner) == viewer {
@@ -1314,53 +1376,28 @@ impl App {
                             }
                         };
                         let stock_total: i64 = buildastrat_core::defs::Material::ALL.iter().map(|m| b.store.get(*m)).sum();
-                        let rr = Rect::new(r.x, r.y - 96.0, r.w, 90.0);
+                        // над панелью, но левее кнопки хода, чтобы не закрывать её
+                        let rx = if compact() { r.x } else { r.x.min(Self::minimap_rect().x - 190.0 - r.w).max(350.0) };
+                        let rr = Rect::new(rx, r.y - 82.0, r.w, 76.0);
                         fr.rects.push(rr);
                         panel(rr);
-                        self.gfx.text(&format!("Жители {}/{} ({}) · работа {}/{} · лояльность {}%", cr.pop, cr.cap, signed(cr.growth), cr.jobs_used, cr.jobs, cr.loyalty), rr.x + 12.0, rr.y + 22.0, 13, TEXT, false);
+                        let tw = rr.w - 24.0;
+                        self.gfx.text_fit(&format!("Жители {}/{} ({}) · работа {}/{} · лояльность {}%", cr.pop, cr.cap, signed(cr.growth), cr.jobs_used, cr.jobs, cr.loyalty), rr.x + 12.0, rr.y + 22.0, 13, tw, TEXT, false);
                         let ac = if cr.attract >= 2 { GOOD } else if cr.attract <= -2 { BAD } else { TEXT };
                         let why: Vec<String> = cr.reasons.iter().map(|(t, v)| format!("{t} {}", signed(*v as i64))).collect();
                         let atext = format!("Привлекательность {}: {}", signed(cr.attract as i64), if why.is_empty() { "обычный город".to_string() } else { why.join(", ") });
-                        for (n, l) in self.gfx.wrap(&atext, 12, rr.w - 24.0).into_iter().take(2).enumerate() {
-                            self.gfx.text(&l, rr.x + 12.0, rr.y + 42.0 + n as f32 * 15.0, 12, ac, false);
+                        let lines = self.gfx.wrap(&atext, 12, tw);
+                        let n_lines = lines.len().min(2);
+                        for (n, l) in lines.iter().take(2).enumerate() {
+                            let l = if n == 1 && lines.len() > 2 { format!("{l} …") } else { l.clone() };
+                            self.gfx.text_fit(&l, rr.x + 12.0, rr.y + 41.0 + n as f32 * 15.0, 12, tw, ac, false);
                         }
                         let stext = if seat { format!("Склад: {link}") } else { format!("Склад {stock_total} ед. (мест {} на товар) · {link}", st.store_cap(b.owner, id)) };
-                        self.gfx.text(&stext, rr.x + 12.0, rr.y + 80.0, 12, if link.starts_with("нет") { BAD } else { TEXT_DIM }, false);
+                        let sy = rr.y + 41.0 + n_lines as f32 * 15.0 + 2.0;
+                        self.gfx.text_fit(&stext, rr.x + 12.0, sy.max(rr.y + 60.0), 12, tw, if link.starts_with("нет") { BAD } else { TEXT_DIM }, false);
                     }
                 }
-                // столица: где правительство и можно ли перенести
-                if let Some(v) = viewer.filter(|v| *v == b.owner && b.kind.is_city()) {
-                    let me = &st.players[v as usize];
-                    let br = Rect::new(r.x + r.w - 190.0, r.y + r.h - 38.0, 178.0, 28.0);
-                    if me.city_hall == b.hex {
-                        let t = if me.temp_since.is_some() { "временная столица" } else { "столица" };
-                        self.gfx.text(t, r.x + r.w - 12.0 - self.gfx.text_w(t, 13, true), r.y + r.h - 18.0, 13, GILT, true);
-                    } else if me.temp_since.is_some() && b.kind == BuildingKind::Town {
-                        let ok = st.check_move_capital(v, b.hex);
-                        if self.gfx.button(br, "Перенести столицу", ok.is_ok() && my_turn) {
-                            fr.actions.push(Action::Cmd(Command::MoveCapital { hex: b.hex }));
-                        }
-                        if br.contains(mouse()) {
-                            let mut tip = vec![("Перенести временную столицу сюда".into(), GILT), (format!("{} денег; отсчёт до постоянной начнётся заново", buildastrat_core::war::MOVE_CAPITAL_COST), TEXT)];
-                            if let Err(e) = ok {
-                                tip.push((e, BAD));
-                            }
-                            fr.tooltip = tip;
-                        }
-                    }
-                }
-                if Some(b.owner) == viewer && my_turn {
-                    let ups = GameState::upgrades(b.kind);
-                    for (n, to) in ups.iter().enumerate() {
-                        let ur = Rect::new(r.x + r.w - 190.0, r.y + 36.0 + n as f32 * 32.0, 178.0, 28.0);
-                        let ok = st.check_upgrade(b.owner, b.hex, b.slot as usize, *to);
-                        if self.gfx.button(ur, &format!("→ {}", to.def().name), ok.is_ok()) {
-                            fr.actions.push(Action::Cmd(Command::Upgrade { hex: b.hex, slot: b.slot, to: *to }));
-                        }
-                        if ur.contains(mouse()) {
-                            fr.tooltip = vec![(format!("Перестроить в «{}»", to.def().name), GILT), (ok.err().unwrap_or_else(|| "Жители и работа остаются, платится разница".into()), TEXT)];
-                        }
-                    }
+                if me_owner.is_some() && my_turn {
                     if b.kind == BuildingKind::Airfield {
                         self.plane_strip(st, id, r, fr);
                     }
@@ -1390,31 +1427,25 @@ impl App {
                         }
                     }
                 }
-                if b.kind == BuildingKind::Mine {
-                    if let Some((dep, mined)) = st.map.get(b.hex).and_then(|t| t.deposit.map(|d| (d, t.mined))) {
-                        let left = dep.capacity().saturating_sub(mined);
-                        self.gfx.text(&format!("Запасы: {left} из {}", dep.capacity()), r.x + r.w - 150.0, r.y + 30.0, 12, if left < 30 { BAD } else { TEXT_DIM }, false);
-                    }
-                }
             }
             Selection::Tile(h) => {
                 let Some(t) = st.map.get(h) else { return };
                 if st.map.index(h).is_some_and(|i| self.fog_state(st, i) == 0) {
                     draw_poly(pc.x, pc.y, 6, 36.0, 30.0, Color::new(0.09, 0.11, 0.14, 1.0));
                     self.gfx.text("Не разведано", tx, r.y + 30.0, 20, GILT, true);
-                    self.gfx.text("Отправьте сюда войска, чтобы увидеть местность", tx, r.y + 56.0, 13, TEXT_DIM, false);
+                    self.gfx.text_fit("Отправьте сюда войска, чтобы увидеть местность", tx, r.y + 56.0, 13, full_w, TEXT_DIM, false);
                     return;
                 }
                 draw_poly(pc.x, pc.y, 6, 36.0, 30.0, terrain_color(t.terrain));
                 if t.oil {
                     res_icon(Res::Crude, pc, 12.0);
                 }
-                self.gfx.text(t.terrain.name(), tx, r.y + 30.0, 20, GILT, true);
+                self.gfx.text_fit(t.terrain.name(), tx, r.y + 30.0, 20, if viewer.is_some() { title_w } else { full_w }, GILT, true);
                 let (note, col) = match viewer {
                     Some(v) if st.in_reach(v, h) => ("Можно строить: рядом ваш город", GOOD),
                     _ => ("Далеко от ваших городов", TEXT_DIM),
                 };
-                self.gfx.text(note, tx, r.y + 50.0, 13, col, false);
+                self.gfx.text_fit(note, tx, r.y + 50.0, 13, if viewer.is_some() { title_w } else { full_w }, col, false);
                 let mut y = r.y + 72.0;
                 let mut info = Vec::new();
                 if t.oil {
@@ -1444,21 +1475,20 @@ impl App {
                     None => "Непроходимо".into(),
                 });
                 for l in info.into_iter().take(4) {
-                    self.gfx.text(&l, tx, y, 13, TEXT, false);
+                    self.gfx.text_fit(&l, tx, y, 13, full_w, TEXT, false);
                     y += 18.0;
                 }
-                if viewer.is_some() {
-                    let mr = Rect::new(r.x + r.w - 150.0, r.y + r.h - 38.0, 138.0, 28.0);
-                    if self.gfx.button(mr, "Метка союзникам", true) {
-                        fr.actions.push(Action::Cmd(Command::Marker { hex: h, text: "Внимание!".into() }));
+                if let Some(v) = viewer {
+                    let mut items = vec![("Метка союзникам".to_string(), true, Action::Cmd(Command::Marker { hex: h, text: "Внимание!".into() }))];
+                    if t.terrain == buildastrat_core::Terrain::Swamp {
+                        items.push(("Осушить болото (80)".into(), st.in_reach(v, h) && my_turn, Action::Cmd(Command::Drain { hex: h })));
                     }
-                }
-                if t.terrain == buildastrat_core::Terrain::Swamp {
-                    if let Some(v) = viewer {
-                        let dr = Rect::new(r.x + r.w - 150.0, r.y + 38.0, 138.0, 28.0);
-                        if self.gfx.button(dr, "Осушить (80)", st.in_reach(v, h) && my_turn) {
-                            fr.actions.push(Action::Cmd(Command::Drain { hex: h }));
-                        }
+                    let open = self.dropdown == Some((252, 8));
+                    if self.gfx.button(act, if open { "Действия ▴" } else { "Действия ▾" }, true) {
+                        fr.actions.push(Action::Dropdown(if open { None } else { Some((252, 8)) }));
+                    }
+                    if open {
+                        fr.overlay = Some((act, items));
                     }
                 }
             }

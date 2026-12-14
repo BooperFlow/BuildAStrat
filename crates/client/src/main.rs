@@ -342,6 +342,28 @@ fn debug_screen(shell: &mut Shell) {
             app.paused = std::env::var("BUILDASTRAT_SCREEN").as_deref() == Ok("pause");
             app.shop_open = std::env::var_os("BUILDASTRAT_SHOP").is_some();
             app.mm_open = std::env::var_os("BUILDASTRAT_MINIMAP").is_some();
+            if let Some(w) = std::env::var("BUILDASTRAT_WINDOW").ok().and_then(|v| v.parse().ok()) {
+                app.window = w;
+            }
+            if let Some(l) = std::env::var("BUILDASTRAT_LAYER").ok().and_then(|v| v.parse().ok()) {
+                app.layer = l;
+            }
+            if let Some(t) = std::env::var("BUILDASTRAT_TAB").ok().and_then(|v| v.parse().ok()) {
+                app.shop_tab = t;
+                app.handbook_tab = t;
+            }
+            if std::env::var_os("BUILDASTRAT_SELECT").is_some() {
+                let sel = app.backend.state().map(|st| {
+                    let ch = st.players[0].city_hall;
+                    match std::env::var("BUILDASTRAT_SELECT").as_deref() {
+                        Ok("unit") => game::Selection::Unit(st.units.values().find(|u| u.owner == 0).unwrap().id),
+                        _ => game::Selection::Building(st.buildings.values().find(|b| b.hex == ch).unwrap().id),
+                    }
+                });
+                if let Some(s) = sel {
+                    app.selection = s;
+                }
+            }
             shell.screen = Screen::Game(Box::new(app));
         }
         Ok("host") => shell.on_menu(MenuOut::Host(buildastrat_server::ServerConfig {

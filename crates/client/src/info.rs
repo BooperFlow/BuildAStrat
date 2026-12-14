@@ -144,10 +144,13 @@ impl App {
     /// Панель инструментов над миникартой: слои, обзор, графики, справочник.
     pub fn draw_toolbar(&self, st: &GameState, fr: &mut Frame, mm: Rect) {
         let labels = [("Слой ▾", 0u8), ("Обзор", 1), ("Графики", 2), ("Справочник", 3)];
-        let w = (mm.w - 6.0 * 3.0) / 4.0;
-        let y = mm.y - 34.0;
+        // справа сверху, под «Требует внимания»: не мешает кнопке хода и миникарте
+        let need = labels.iter().map(|(l, _)| self.gfx.text_w(l, 11, true)).fold(0.0, f32::max) + 18.0;
+        let w = if crate::gfx::compact() { (mm.w - 6.0 * 3.0) / 4.0 } else { ((mm.w - 6.0 * 3.0) / 4.0).max(need) };
+        let y = if crate::gfx::compact() { mm.y - 34.0 } else { 38.0 + 46.0 };
+        let x0 = if crate::gfx::compact() { mm.x } else { uw() - 10.0 - (w * 4.0 + 18.0) };
         for (k, (l, id)) in labels.iter().enumerate() {
-            let r = Rect::new(mm.x + k as f32 * (w + 6.0), y, w, 28.0);
+            let r = Rect::new(x0 + k as f32 * (w + 6.0), y, w, 28.0);
             fr.rects.push(r);
             let label = if *id == 0 && self.layer > 0 { format!("{} ▾", LAYERS[self.layer as usize]) } else { l.to_string() };
             if self.gfx.button_sized(r, &label, true, 11) {
