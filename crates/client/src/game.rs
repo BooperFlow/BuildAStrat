@@ -373,7 +373,8 @@ impl App {
                 | GameEvent::PactProposed { from, to }
                 | GameEvent::PactDeclined { from, to }
                 | GameEvent::AidArrived { from, to } => Some(*from) == viewer || Some(*to) == viewer,
-                GameEvent::DepositExhausted { player, .. } => Some(*player) == viewer,
+                GameEvent::DepositExhausted { player, .. } | GameEvent::StoreOverflow { player, .. } => Some(*player) == viewer,
+                GameEvent::ConvoyCaptured { by, owner, .. } => Some(*by) == viewer || Some(*owner) == viewer,
                 // о чужом перехвате ПРО знают все (взрыв в небе виден)
                 // в тумане не рассказываем о чужих стычках вдали
                 GameEvent::Attack { attacker, hex, .. } => Some(*attacker) == viewer || !st.fog || viewer.is_some_and(|v| st.map.index(*hex).is_some_and(|i| st.visible_set(v)[i])),
@@ -393,7 +394,9 @@ impl App {
                     GameEvent::Capitulated { .. } | GameEvent::GameOver { .. } | GameEvent::CapitalMoved { .. } | GameEvent::GovernmentInExile { .. } => GILT,
                     GameEvent::PeaceSigned { .. } | GameEvent::PactSigned { .. } | GameEvent::PeaceProposed { .. } | GameEvent::PactProposed { .. } | GameEvent::AidArrived { .. } => ALLY,
                     GameEvent::NukeIntercepted { .. } | GameEvent::CapitalRestored { .. } => GOOD,
-                    GameEvent::DepositExhausted { .. } => FUEL,
+                    GameEvent::DepositExhausted { .. } | GameEvent::StoreOverflow { .. } => FUEL,
+                    GameEvent::ConvoyCaptured { by, .. } if Some(*by) == viewer => GOOD,
+                    GameEvent::ConvoyCaptured { .. } => BAD,
                     _ => TEXT,
                 };
                 (e.describe(st), col)

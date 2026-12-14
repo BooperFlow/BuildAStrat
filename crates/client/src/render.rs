@@ -34,6 +34,7 @@ fn lane(kind: Infra) -> Vec2 {
         Infra::PowerLine => vec2(0.0, -0.24),
         Infra::WaterPipe => vec2(-0.2, 0.13),
         Infra::OilPipe => vec2(0.2, 0.13),
+        Infra::Rail => vec2(0.0, 0.26),
     }
 }
 
@@ -320,6 +321,19 @@ impl App {
                 fill_hex(c, s * 1.005, Color::new(0.04, 0.06, 0.1, 0.42));
             }
         }
+        // грузы в пути: грузовики и поезда (неуправляемые)
+        if detail {
+            for cv in &st.convoys {
+                let (a, b) = (self.hex_screen(cv.hex()), self.hex_screen(cv.next_hex()));
+                let p = a + (b - a) * cv.progress.clamp(0.0, 1.0) + lane(if cv.rail { Infra::Rail } else { Infra::Road }) * s;
+                let col = rgb(st.players[cv.owner as usize].color);
+                let w = if cv.rail { 0.34 } else { 0.22 };
+                draw_rectangle(p.x - w * s, p.y - 0.1 * s, w * 2.0 * s * 0.7, 0.2 * s, col);
+                draw_rectangle(p.x - w * s + w * 1.4 * s, p.y - 0.06 * s, w * 0.6 * s, 0.16 * s, shade(col, 0.6));
+                draw_circle(p.x - w * 0.6 * s, p.y + 0.12 * s, 0.05 * s, BLACK);
+                draw_circle(p.x + w * 0.6 * s, p.y + 0.12 * s, 0.05 * s, BLACK);
+            }
+        }
         // 9. Выделение и наведение.
         let sel_slots: Vec<(Hex, usize)> = match self.selection {
             Selection::Unit(id) => st.units.get(&id).filter(|_| !st.is_realtime()).map(|u| vec![(u.hex, u.slot as usize)]).unwrap_or_default(),
@@ -455,6 +469,19 @@ fn infra_segment(kind: Infra, a: Vec2, b: Vec2, z: f32) {
             line(a, b, 5.0 * z, Color::from_rgba(120, 70, 30, 255));
             line(a, b, 3.0 * z, Color::from_rgba(35, 30, 28, 255));
         }
+        Infra::Rail => {
+            // шпалы и два рельса
+            let d = b - a;
+            let len = d.length().max(0.001);
+            let n = vec2(-d.y, d.x) / len;
+            let ties = (len / (6.0 * z)).ceil().max(1.0) as i32;
+            for k in 0..=ties {
+                let p = a + d * (k as f32 / ties as f32);
+                line(p - n * 3.5 * z, p + n * 3.5 * z, 1.6 * z, Color::from_rgba(95, 70, 45, 255));
+            }
+            line(a - n * 2.0 * z, b - n * 2.0 * z, 1.2 * z, Color::from_rgba(60, 60, 66, 255));
+            line(a + n * 2.0 * z, b + n * 2.0 * z, 1.2 * z, Color::from_rgba(60, 60, 66, 255));
+        }
     }
 }
 
@@ -470,6 +497,7 @@ fn infra_node(kind: Infra, p: Vec2, z: f32, connected: bool) {
         }
         Infra::WaterPipe => draw_circle(p.x, p.y, 4.0 * z, WATER),
         Infra::OilPipe => draw_circle(p.x, p.y, 4.0 * z, Color::from_rgba(120, 70, 30, 255)),
+        Infra::Rail => draw_rectangle(p.x - 3.0 * z, p.y - 3.0 * z, 6.0 * z, 6.0 * z, Color::from_rgba(70, 60, 50, 255)),
     }
 }
 

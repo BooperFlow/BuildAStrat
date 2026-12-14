@@ -14,6 +14,10 @@ struct Stats {
     nukes: u32,
     intercepts: u32,
     famines: u32,
+    lost_overflow: i64,
+    captured: u32,
+    rails: usize,
+    pop: Vec<i64>,
     leader30_won: Option<bool>,
     outcome: Option<String>,
 }
@@ -37,6 +41,8 @@ fn play(seed: u64, players: usize, max_turns: u32, size: MapSize) -> Stats {
                 GameEvent::NukeLaunched { .. } => s.nukes += 1,
                 GameEvent::NukeIntercepted { .. } => s.intercepts += 1,
                 GameEvent::Famine { .. } => s.famines += 1,
+                GameEvent::StoreOverflow { lost, .. } => s.lost_overflow += lost,
+                GameEvent::ConvoyCaptured { .. } => s.captured += 1,
                 _ => {}
             }
         }
@@ -51,6 +57,8 @@ fn play(seed: u64, players: usize, max_turns: u32, size: MapSize) -> Stats {
         }
     }
     s.turns = st.turn;
+    s.rails = st.map.tiles.iter().filter(|t| t.has(Infra::Rail)).count();
+    s.pop = st.players.iter().map(|p| p.population).collect();
     if let Some(o) = &st.outcome {
         s.outcome = Some(format!("{:?} {:?}", o.reason, o.winners));
         s.leader30_won = leader30.map(|l| o.winners.contains(&l));

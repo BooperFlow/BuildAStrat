@@ -151,6 +151,7 @@ impl App {
                     Infra::PowerLine => POWER,
                     Infra::WaterPipe => WATER,
                     Infra::OilPipe => FUEL,
+                    Infra::Rail => TEXT_DIM,
                 };
                 draw_line(ix - 9.0, iy, ix + 9.0, iy, 4.0, c);
                 ix += 24.0;

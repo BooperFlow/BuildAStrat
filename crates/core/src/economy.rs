@@ -53,6 +53,10 @@ pub struct EconomyReport {
     /// Продовольствие: выпуск и потребление (жители + войска) за ход.
     pub food_prod: i64,
     pub food_need: i64,
+    /// Сводка по городам: жители, вместимость, работа, привлекательность.
+    pub cities: BTreeMap<u32, crate::population::CityReport>,
+    /// Выпуск и расход зданий по складам (город или общий склад).
+    pub flows: Vec<crate::logistics::Flow>,
 }
 
 impl EconomyReport {
@@ -133,6 +137,12 @@ impl GameState {
         let mut bs: Vec<_> = self.buildings.values().filter(|b| b.owner == player).collect();
         bs.sort_by_key(|b| (b.kind.def().priority, b.id));
         let idx: Vec<usize> = bs.iter().map(|b| self.map.index(b.hex).unwrap_or(0)).collect();
+        // каждое здание работает на свой город: рабочие — его жители
+        let home: Vec<Option<u32>> = bs.iter().map(|b| if b.kind.is_city() { Some(b.id) } else { self.city_for(player, b.hex) }).collect();
+        let city_pops = self.city_pops(player);
+        let seat = self.seat_city(player);
+        // склад, с которого берёт и куда кладёт здание: город или общий (None)
+        let depot: Vec<Option<u32>> = home.iter().map(|h| h.filter(|c| Some(*c) != seat)).collect();
         let connected: Vec<bool> = bs.iter().zip(&idx).map(|(b, &i)| b.kind.is_city() || road[i]).collect();
         let mut active = connected.clone();
         let mut reason: Vec<Option<&'static str>> = connected.iter().map(|&c| (!c).then_some("Нет дороги к мэрии")).collect();
@@ -149,8 +159,10 @@ impl GameState {
                 *crude.entry(oc[i]).or_default() += d.crude_out;
             }
             let mut fuel = self.players[player as usize].fuel;
-            let mut workers = self.players[player as usize].population.max(0);
+            let mut workers: BTreeMap<u32, i64> = city_pops.clone();
+            let mut stateless = if city_pops.is_empty() { self.players[player as usize].population.max(0) } else { 0 };
             let mut stock = self.players[player as usize].stock;
+            let mut locals: BTreeMap<u32, crate::defs::Stock> = self.buildings.values().filter(|b| b.owner == player && b.kind.is_city()).map(|b| (b.id, b.store)).collect();
             let mut changed = false;
             for (k, b) in bs.iter().enumerate() {
                 if !active[k] {
@@ -167,11 +179,16 @@ impl GameState {
                     Some("Нет нефти")
                 } else if fuel < d.fuel_in {
                     Some("Нет топлива")
-                } else if workers < d.workers {
+                } else if d.workers > 0 && home[k].map_or(stateless, |c| workers.get(&c).copied().unwrap_or(0)) < d.workers {
                     Some("Нет рабочих")
                 } else if b.kind == crate::defs::BuildingKind::Mine && self.map.get(b.hex).and_then(|t| t.deposit.map(|d| t.mined >= d.capacity())).unwrap_or(false) {
                     Some("Залежь выработана")
-                } else if let Some((m, _)) = d.io.iter().find(|(m, v)| *v < 0 && stock.get(*m) < -v) {
+                } else if let Some((m, _)) = d.io.iter().find(|(m, v)| {
+                    // своё — со склада города; общий склад доступен, если город связан со столицей
+                    let local = depot[k].map_or(0, |c| locals.get(&c).map_or(0, |s| s.get(*m)));
+                    let national = if depot[k].is_none() || road[i] { stock.get(*m) } else { 0 };
+                    *v < 0 && local + national < -v
+                }) {
                     Some(match m {
                         crate::defs::Material::Ore => "Нет руды",
                         crate::defs::Material::Coal => "Нет угля",
@@ -189,9 +206,20 @@ impl GameState {
                         *w -= d.water_in;
                         *c -= d.crude_in;
                         fuel -= d.fuel_in;
-                        workers -= d.workers;
+                        match home[k] {
+                            Some(c) => *workers.entry(c).or_default() -= d.workers,
+                            None => stateless -= d.workers,
+                        }
                         for (m, v) in d.io.iter().filter(|(_, v)| *v < 0) {
-                            stock.add(*m, *v);
+                            let from_local = match depot[k].and_then(|c| locals.get_mut(&c)) {
+                                Some(s) => {
+                                    let t = (-v).min(s.get(*m));
+                                    s.add(*m, -t);
+                                    t
+                                }
+                                None => 0,
+                            };
+                            stock.add(*m, -(-v - from_local));
                         }
                     }
                     Some(r) => {
@@ -218,11 +246,13 @@ impl GameState {
                     // военная экономика: заводы выпускают больше снаряжения
                     let v = if *m == crate::defs::Material::Equipment && *v > 0 && war_economy { v * 3 / 2 } else { *v };
                     *rep.materials.entry(*m).or_default() += v;
+                    rep.flows.push((depot[k], *m, v));
                 }
                 // рудник добывает то, что лежит в клетке
                 if b.kind == crate::defs::BuildingKind::Mine {
                     if let Some(dep) = self.map.get(b.hex).and_then(|t| t.deposit) {
                         *rep.materials.entry(dep.material()).or_default() += MINE_OUTPUT;
+                        rep.flows.push((depot[k], dep.material(), MINE_OUTPUT));
                     }
                 }
                 rep.power_prod += d.power_out;
@@ -244,14 +274,21 @@ impl GameState {
         }
         let pop = self.players[player as usize].population.max(0);
         rep.population = pop;
-        // налоги: низкие 75%, обычные 100%, высокие 130%; военная экономика −20%
+        // налоги: низкие 75%, обычные 100%, высокие 130%; военная экономика −20%;
+        // жители захваченных городов платят по лояльности
         let tax = self.players[player as usize].tax;
-        let mut taxes = pop * [75, 100, 130][tax.min(2) as usize] / 100;
+        let loyal_pop: i64 = if city_pops.is_empty() {
+            pop
+        } else {
+            city_pops.iter().map(|(id, v)| v * self.buildings.get(id).map_or(100, |b| b.loyalty.clamp(0, 100)) as i64 / 100).sum()
+        };
+        let mut taxes = loyal_pop * [75, 100, 130][tax.min(2) as usize] / 100;
         if war_economy {
             taxes = taxes * 4 / 5;
         }
         rep.taxes = taxes;
         rep.income += rep.taxes;
+        // рост — по городам: у каждого своя вместимость и привлекательность
         rep.pop_growth = if pop < rep.pop_capacity {
             ((rep.pop_capacity - pop + 3) / 4).max(1)
         } else if pop > rep.pop_capacity {
@@ -266,19 +303,39 @@ impl GameState {
         *rep.materials.entry(crate::defs::Material::Food).or_default() -= rep.food_need;
         // рост только при сытости: еды не хватает и запасы малы — роста нет
         let net = rep.food_prod - rep.food_need;
-        if net < 0 && self.players[player as usize].stock.food + net < 10 {
+        let hungry = net < 0 && self.players[player as usize].stock.food + net < 10;
+        if !city_pops.is_empty() {
+            rep.cities = self.city_reports(player, &rep.status, !hungry);
+            rep.pop_growth = rep.cities.values().map(|c| c.growth).sum();
+        }
+        if hungry {
             rep.pop_growth = rep.pop_growth.min(0);
+            for c in rep.cities.values_mut() {
+                c.growth = c.growth.min(0);
+            }
         }
         if self.players[player as usize].knows(crate::tech::Tech::Electronics) {
             rep.science = rep.science * 3 / 2;
         }
         // высокие налоги и военная экономика тормозят рост, низкие — ускоряют
-        if rep.pop_growth > 0 {
-            if tax == 2 || war_economy {
-                rep.pop_growth = (rep.pop_growth + 1) / 2;
+        let adjust = |g: i64| {
+            if g <= 0 {
+                g
+            } else if tax == 2 || war_economy {
+                (g + 1) / 2
             } else if tax == 0 {
-                rep.pop_growth += 1;
+                g + 1
+            } else {
+                g
             }
+        };
+        if rep.cities.is_empty() {
+            rep.pop_growth = adjust(rep.pop_growth);
+        } else {
+            for c in rep.cities.values_mut() {
+                c.growth = adjust(c.growth);
+            }
+            rep.pop_growth = rep.cities.values().map(|c| c.growth).sum();
         }
         // содержание армии растёт быстрее её размера: большая армия разоряет
         let army: Vec<_> = self.units.values().filter(|u| u.owner == player).collect();

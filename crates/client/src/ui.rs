@@ -216,6 +216,17 @@ impl App {
                 out.push((format!("…и ещё простаивающих зданий: {more}"), TEXT_DIM, Action::Dropdown(None)));
             }
         }
+        // склады на пределе
+        for c in st.cities_of(v) {
+            let seat = st.seat_city(v) == Some(c.id);
+            let (cap, stock) = if seat { (st.national_cap(v), me.stock) } else { (st.store_cap(v, c.id), c.store) };
+            if buildastrat_core::defs::Material::ALL.iter().any(|m| stock.get(*m) * 10 >= cap * 9) {
+                out.push((if seat { "Общий склад почти полон — постройте склад у столицы".into() } else { "Склад города почти полон — постройте склад".into() }, FUEL, Action::Focus(Selection::Building(c.id), at(c.hex))));
+            }
+            if !seat && st.city_link(v, c.id).is_none() {
+                out.push(("Город без дороги в столицу — товары не вывозятся".into(), BAD, Action::Focus(Selection::Building(c.id), at(c.hex))));
+            }
+        }
         if !st.is_realtime() && self.my_turn_in(st) {
             let ready: Vec<&buildastrat_core::Unit> = st.units.values().filter(|u| u.owner == v && u.aboard.is_none() && u.moves > 0 && !u.attacked && u.moves == u.kind.def().moves).collect();
             if let Some(u) = ready.first() {
@@ -342,9 +353,12 @@ impl App {
             let s = &p.stock;
             let md = |m| e.and_then(|e| e.materials.get(&m).copied()).unwrap_or(0);
             use buildastrat_core::defs::Material as M;
+            let road = st.goods_in_transit(v);
+            let road_total: i64 = M::ALL.iter().map(|m| road.get(*m)).sum();
             let tip = format!(
-                "Склад материалов (за ход)\nСталь: {} ({})\nСнаряжение: {} ({})\nРуда: {} ({})\nУголь: {} ({})\nУран: {} ({})\nРудники → сталелитейный завод → сталь;\nвоенный завод → снаряжение",
-                s.steel, signed(md(M::Steel)), s.equipment, signed(md(M::Equipment)), s.ore, signed(md(M::Ore)), s.coal, signed(md(M::Coal)), s.uranium, signed(md(M::Uranium))
+                "Общий склад державы (выпуск за ход)\nСталь: {} ({})\nСнаряжение: {} ({})\nРуда: {} ({})\nУголь: {} ({})\nУран: {} ({})\nМест на складе: {} на товар\nВ пути из городов: {} ед.\nЗаводы городов кладут товар на местный склад;\nв столицу его везут грузовики и поезда",
+                s.steel, signed(md(M::Steel)), s.equipment, signed(md(M::Equipment)), s.ore, signed(md(M::Ore)), s.coal, signed(md(M::Coal)), s.uranium, signed(md(M::Uranium)),
+                st.national_cap(v), road_total
             );
             item(Res::Steel, format!("{} · {}", s.steel, s.equipment), format!("({}/{})", signed(md(M::Steel)), signed(md(M::Equipment))), TEXT_DIM, &tip);
         }
@@ -483,7 +497,13 @@ impl App {
                 v
             }
             1 => bs(&[B::HydroPlant, B::CoalPlant, B::SolarPlant, B::PowerPlant, B::NuclearPlant]),
-            2 => bs(&[B::Mine, B::SteelMill, B::MilitaryFactory, B::OilWell, B::Refinery, B::WaterPump]),
+            2 => {
+                let mut v = vec![Item::Head("Добыча и заводы")];
+                v.extend(bs(&[B::Mine, B::SteelMill, B::MilitaryFactory, B::OilWell, B::Refinery, B::WaterPump]));
+                v.push(Item::Head("Логистика"));
+                v.extend(bs(&[B::Warehouse]));
+                v
+            }
             3 => {
                 let mut v = vec![Item::Head("Армия")];
                 v.extend(bs(&[B::MilitaryBase, B::SupplyDepot, B::Bunker]));
@@ -672,6 +692,9 @@ impl App {
                 Item::I(k) => {
                     let mut tip = vec![(k.name().to_string(), GILT)];
                     tip.extend(self.gfx.wrap(k.desc(), 14, 300.0).into_iter().map(|l| (l, TEXT)));
+                    if k.steel() > 0 {
+                        tip.push((format!("Стоимость клетки: {} денег + {} стали", k.cost(), k.steel()), TEXT));
+                    }
                     tip.push(("Зажмите ЛКМ и ведите, чтобы прокладывать".into(), TEXT_DIM));
                     (Tool::Infra(*k), k.name(), k.cost(), tip)
                 }
@@ -739,6 +762,7 @@ impl App {
                         Infra::PowerLine => (Color::from_rgba(50, 50, 50, 255), POWER, 3.0),
                         Infra::WaterPipe => (Color::from_rgba(25, 55, 110, 255), WATER, 7.0),
                         Infra::OilPipe => (Color::from_rgba(120, 70, 30, 255), CRUDE, 7.0),
+                        Infra::Rail => (Color::from_rgba(95, 70, 45, 255), Color::from_rgba(60, 60, 66, 255), 8.0),
                     };
                     draw_line(lane[0].x, lane[0].y, lane[1].x, lane[1].y, t, c1);
                     draw_line(lane[0].x, lane[0].y, lane[1].x, lane[1].y, (t * 0.4).max(1.0), c2);
@@ -1201,6 +1225,34 @@ impl App {
                     let br = Rect::new(r.x + r.w - 130.0, r.y + r.h - 38.0, 118.0, 28.0);
                     if self.gfx.button(br, &format!("Снести (+{})", d.cost / 4), my_turn) {
                         fr.actions.push(Action::Cmd(Command::Demolish { hex: b.hex, slot: b.slot }));
+                    }
+                }
+                // город: жители, работа, привлекательность, склад и связь со столицей
+                if b.kind.is_city() && Some(b.owner) == viewer {
+                    if let Some(cr) = self.econ.as_ref().and_then(|e| e.2.cities.get(&id)) {
+                        let seat = st.seat_city(b.owner) == Some(id);
+                        let link = if seat {
+                            "общий склад державы".to_string()
+                        } else {
+                            match st.city_link(b.owner, id) {
+                                Some(true) => "в столицу — поездами".into(),
+                                Some(false) => "в столицу — грузовиками".into(),
+                                None => "нет дороги в столицу!".into(),
+                            }
+                        };
+                        let stock_total: i64 = buildastrat_core::defs::Material::ALL.iter().map(|m| b.store.get(*m)).sum();
+                        let rr = Rect::new(r.x, r.y - 96.0, r.w, 90.0);
+                        fr.rects.push(rr);
+                        panel(rr);
+                        self.gfx.text(&format!("Жители {}/{} ({}) · работа {}/{} · лояльность {}%", cr.pop, cr.cap, signed(cr.growth), cr.jobs_used, cr.jobs, cr.loyalty), rr.x + 12.0, rr.y + 22.0, 13, TEXT, false);
+                        let ac = if cr.attract >= 2 { GOOD } else if cr.attract <= -2 { BAD } else { TEXT };
+                        let why: Vec<String> = cr.reasons.iter().map(|(t, v)| format!("{t} {}", signed(*v as i64))).collect();
+                        let atext = format!("Привлекательность {}: {}", signed(cr.attract as i64), if why.is_empty() { "обычный город".to_string() } else { why.join(", ") });
+                        for (n, l) in self.gfx.wrap(&atext, 12, rr.w - 24.0).into_iter().take(2).enumerate() {
+                            self.gfx.text(&l, rr.x + 12.0, rr.y + 42.0 + n as f32 * 15.0, 12, ac, false);
+                        }
+                        let stext = if seat { format!("Склад: {link}") } else { format!("Склад {stock_total} ед. (мест {} на товар) · {link}", st.store_cap(b.owner, id)) };
+                        self.gfx.text(&stext, rr.x + 12.0, rr.y + 80.0, 12, if link.starts_with("нет") { BAD } else { TEXT_DIM }, false);
                     }
                 }
                 // столица: где правительство и можно ли перенести

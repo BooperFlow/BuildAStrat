@@ -59,8 +59,8 @@ impl GameState {
                 _ => None,
             };
         }
-        let c = t.terrain.move_cost()? as f32 + if t.river && !t.has(Infra::Road) { 1.0 } else { 0.0 };
-        Some(if t.has(Infra::Road) { 1.0 } else { c })
+        let c = t.terrain.move_cost()? as f32 + if t.river && !t.has(Infra::Road) && !t.has(Infra::Rail) { 1.0 } else { 0.0 };
+        Some(if t.has(Infra::Rail) { 0.5 } else if t.has(Infra::Road) { 1.0 } else { c })
     }
 
     /// Путь по клеткам (A*), без учёта очков хода.
@@ -174,6 +174,7 @@ impl GameState {
         self.rt_move(dt);
         self.rt_separate(dt);
         self.rt_combat(dt, &mut ev);
+        ev.extend(self.move_convoys(dt / ROUND_SECS));
         self.clock += dt;
         if self.clock >= ROUND_SECS {
             self.clock -= ROUND_SECS;

@@ -245,6 +245,15 @@ pub struct Building {
     pub hex: Hex,
     pub slot: u8,
     pub hp: i32,
+    /// Город: жителей в нём.
+    #[serde(default)]
+    pub pop: i64,
+    /// Город: лояльность жителей (0–100); у захваченных городов низкая.
+    #[serde(default = "full_will")]
+    pub loyalty: i32,
+    /// Город: местный склад (товары ждут отправки в столицу).
+    #[serde(default)]
+    pub store: Stock,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -379,6 +388,9 @@ pub struct GameState {
     /// Ленд-лиз в пути.
     #[serde(default)]
     pub shipments: Vec<crate::war::Shipment>,
+    /// Грузовики и поезда, везущие товары со складов городов в столицу.
+    #[serde(default)]
+    pub convoys: Vec<crate::logistics::Convoy>,
 }
 
 /// Предложение обмена между игроками: что отдаёт предлагающий и что хочет взамен.
@@ -482,6 +494,7 @@ impl GameState {
             firsts: BTreeSet::new(),
             rolls: cfg.seed,
             shipments: Vec::new(),
+            convoys: Vec::new(),
         };
         for (i, setup) in cfg.players.iter().take(n).enumerate() {
             let p = i as PlayerId;
@@ -518,7 +531,7 @@ impl GameState {
                 personality: crate::war::Personality::for_player(cfg.seed, i),
             });
             let id = st.alloc_id();
-            st.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex, slot: 0, hp: BuildingKind::CityHall.def().hp });
+            st.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex, slot: 0, hp: BuildingKind::CityHall.def().hp, pop: START_POPULATION, loyalty: 100, store: Stock::default() });
             let t = st.map.get_mut(hex).expect("start on map");
             t.slots = [Slot::Building(id); 6];
             t.infra |= Infra::Road.bit();
@@ -618,10 +631,12 @@ impl GameState {
         self.can_act(player)
     }
 
-    /// Клетки, куда юнит дойдёт в этот ход, и стоимость пути (Дейкстра).
+    /// Клетки, куда юнит дойдёт в этот ход, и стоимость пути в очках хода (Дейкстра).
+    /// Внутри счёт в четвертях очка: по рельсам шаг вдвое дешевле, чем по дороге.
     pub fn reachable(&self, unit_id: u32) -> HashMap<Hex, i32> {
         let mut out = HashMap::new();
         let Some(u) = self.units.get(&unit_id) else { return out };
+        let budget = u.moves * 2;
         let mut heap = BinaryHeap::new();
         out.insert(u.hex, 0);
         heap.push(Reverse((0, u.hex)));
@@ -629,7 +644,8 @@ impl GameState {
             if out.get(&h).is_some_and(|&c| c < cost) {
                 continue;
             }
-            let road_here = self.map.get(h).is_some_and(|t| t.has(Infra::Road));
+            let road_here = self.map.get(h).is_some_and(|t| t.has(Infra::Road) || t.has(Infra::Rail));
+            let rail_here = self.map.get(h).is_some_and(|t| t.has(Infra::Rail));
             let d = u.kind.def();
             for n in h.neighbors() {
                 let n = self.map.canon(n);
@@ -644,14 +660,20 @@ impl GameState {
                 } else {
                     let Some(tc) = t.terrain.move_cost() else { continue };
                     // переправа через реку без моста (дороги) — дольше
-                    tc + if t.river && !(road_here && t.has(Infra::Road)) { 1 } else { 0 }
+                    tc + if t.river && !(road_here && (t.has(Infra::Road) || t.has(Infra::Rail))) { 1 } else { 0 }
                 };
                 if self.has_enemy_unit(n, u.owner) || self.has_enemy_city_hall(n, u.owner) {
                     continue;
                 }
-                let step = if !d.naval && road_here && t.has(Infra::Road) { 1 } else { tc };
+                let step = if !d.naval && rail_here && t.has(Infra::Rail) {
+                    1
+                } else if !d.naval && road_here && (t.has(Infra::Road) || t.has(Infra::Rail)) {
+                    2
+                } else {
+                    tc * 2
+                };
                 let nc = cost + step;
-                if nc <= u.moves && out.get(&n).is_none_or(|&c| nc < c) {
+                if nc <= budget && out.get(&n).is_none_or(|&c| nc < c) {
                     out.insert(n, nc);
                     // зона контроля: войдя в клетку рядом с врагом, дальше не пройти
                     if !self.in_enemy_zoc(n, u.owner, d.naval) {
@@ -660,6 +682,8 @@ impl GameState {
                 }
             }
         }
+        // обратно в очки хода (с округлением вверх)
+        out.values_mut().for_each(|c| *c = (*c + 1) / 2);
         out
     }
 
@@ -755,6 +779,9 @@ impl GameState {
         if self.players[player as usize].money < kind.cost() {
             return Err("Недостаточно денег".into());
         }
+        if self.players[player as usize].stock.steel < kind.steel() {
+            return Err(format!("Нужно {} стали", kind.steel()));
+        }
         Ok(())
     }
 
@@ -782,8 +809,8 @@ impl GameState {
         if self.has_enemy_unit(hex, player) {
             return Err("В клетке враг".into());
         }
-        if self.players[player as usize].population < d.recruits {
-            return Err(format!("Не хватает жителей для призыва (нужно {})", d.recruits));
+        if self.people_near(player, hex) < d.recruits {
+            return Err(format!("В ближайшем городе не хватает жителей для призыва (нужно {})", d.recruits));
         }
         let near_spawner = self.buildings.values().any(|b| {
             b.owner == player
@@ -1148,7 +1175,7 @@ impl GameState {
                 self.players[player as usize].money -= kind.def().cost;
                 self.players[player as usize].stock.add(Material::Steel, -kind.def().steel);
                 let id = self.alloc_id();
-                self.buildings.insert(id, Building { id, kind, owner: player, hex, slot, hp: kind.def().hp });
+                self.buildings.insert(id, Building { id, kind, owner: player, hex, slot, hp: kind.def().hp, pop: 0, loyalty: 100, store: Stock::default() });
                 self.map.get_mut(hex).unwrap().slots[slot as usize] = Slot::Building(id);
                 self.recompute_territory();
                 if kind == BuildingKind::Skyscraper {
@@ -1159,6 +1186,7 @@ impl GameState {
             Command::PlaceInfra { kind, hex } => {
                 self.check_infra(player, kind, hex)?;
                 self.players[player as usize].money -= kind.cost();
+                self.players[player as usize].stock.add(Material::Steel, -kind.steel());
                 let t = self.map.get_mut(hex).unwrap();
                 if t.infra == 0 || t.infra_owner.is_none() {
                     t.infra_owner = Some(player);
@@ -1192,7 +1220,7 @@ impl GameState {
             Command::BuyUnit { kind, hex, slot } => {
                 self.check_buy_unit(player, kind, hex, slot as usize)?;
                 self.players[player as usize].money -= kind.def().cost;
-                self.players[player as usize].population -= kind.def().recruits;
+                self.take_people(player, hex, kind.def().recruits);
                 self.players[player as usize].stock.add(Material::Equipment, -kind.def().equipment);
                 self.players[player as usize].stock.add(Material::Steel, -kind.def().steel);
                 self.spawn_unit(kind, player, hex, slot, false);
@@ -1545,8 +1573,13 @@ impl GameState {
         for id in hidden_units {
             self.remove_unit(id);
         }
-        // вне наблюдения — последнее увиденное
+        // вне наблюдения — последнее увиденное; чужие грузы — только на виду
         self.apply_memory(p, &vis);
+        let map = &self.map;
+        self.convoys.retain(|c| c.owner == p || map.index(c.hex()).is_some_and(|i| vis[i]));
+        for b in self.buildings.values_mut().filter(|b| b.owner != p) {
+            b.store = Stock::default();
+        }
         let mut v = self;
         // чужие залежи и выработка вне наблюдения не видны точно — оставляем как есть
         for (i, pl) in v.players.iter_mut().enumerate() {
@@ -1663,6 +1696,9 @@ impl GameState {
             e.resize(words, 0);
         }
         self.seed_memory();
+        for p in 0..self.players.len() as PlayerId {
+            self.sync_city_pops(p);
+        }
         self.update_explored();
         self.ready.resize(self.players.len(), false);
         // в старых мирах нет залежей — разбросать
@@ -2007,7 +2043,7 @@ mod tests {
         let ch = st.players[0].city_hall;
         let base_hex = ch.neighbor(1).neighbor(1);
         let id = st.alloc_id();
-        st.buildings.insert(id, Building { id, kind: BuildingKind::MilitaryBase, owner: 0, hex: base_hex, slot: 0, hp: 20 });
+        st.buildings.insert(id, Building { id, kind: BuildingKind::MilitaryBase, owner: 0, hex: base_hex, slot: 0, hp: 20, pop: 0, loyalty: 100, store: Stock::default() });
         st.map.get_mut(base_hex).unwrap().slots[0] = Slot::Building(id);
         let on = st.spawn_unit(UnitKind::Infantry, 0, base_hex, 2, true);
         let next = base_hex.neighbor(0);

@@ -173,10 +173,12 @@ pub enum Infra {
     PowerLine,
     WaterPipe,
     OilPipe,
+    /// Железная дорога: быстрые поезда с грузом, войска по ней идут вдвое быстрее дороги.
+    Rail,
 }
 
 impl Infra {
-    pub const ALL: [Infra; 4] = [Infra::Road, Infra::PowerLine, Infra::WaterPipe, Infra::OilPipe];
+    pub const ALL: [Infra; 5] = [Infra::Road, Infra::Rail, Infra::PowerLine, Infra::WaterPipe, Infra::OilPipe];
 
     pub fn bit(self) -> u8 {
         match self {
@@ -184,6 +186,15 @@ impl Infra {
             Infra::PowerLine => 2,
             Infra::WaterPipe => 4,
             Infra::OilPipe => 8,
+            Infra::Rail => 16,
+        }
+    }
+
+    /// Сталь на прокладку одной клетки.
+    pub fn steel(self) -> i64 {
+        match self {
+            Infra::Rail => 2,
+            _ => 0,
         }
     }
 
@@ -193,6 +204,7 @@ impl Infra {
             Infra::PowerLine => "ЛЭП",
             Infra::WaterPipe => "Водопровод",
             Infra::OilPipe => "Нефтепровод",
+            Infra::Rail => "Железная дорога",
         }
     }
 
@@ -202,12 +214,13 @@ impl Infra {
             Infra::PowerLine => 8,
             Infra::WaterPipe => 8,
             Infra::OilPipe => 10,
+            Infra::Rail => 15,
         }
     }
 
     pub fn tech(self) -> Tech {
         match self {
-            Infra::Road | Infra::PowerLine => Tech::Electrification,
+            Infra::Road | Infra::PowerLine | Infra::Rail => Tech::Electrification,
             Infra::WaterPipe => Tech::WaterSupply,
             Infra::OilPipe => Tech::OilDrilling,
         }
@@ -215,10 +228,11 @@ impl Infra {
 
     pub fn desc(self) -> &'static str {
         match self {
-            Infra::Road => "Здания работают, только если их клетка связана дорогой с мэрией. По дорогам войска ходят вдвое быстрее.",
+            Infra::Road => "Здания работают, только если их клетка связана дорогой с мэрией. По дорогам войска ходят вдвое быстрее, а грузовики везут товары со складов городов в столицу.",
             Infra::PowerLine => "Объединяет клетки в энергосеть: электростанции питают потребителей в той же сети.",
             Infra::WaterPipe => "Объединяет клетки в водосеть: насосы снабжают жильё и НПЗ.",
             Infra::OilPipe => "Доставляет сырую нефть от вышек к НПЗ.",
+            Infra::Rail => "Поезд везёт со складов городов в столицу до 40 единиц груза за раз и быстро; войска по рельсам идут вдвое быстрее, чем по дороге. Стоит сталь.",
         }
     }
 }
@@ -258,6 +272,8 @@ pub enum BuildingKind {
     Abm,
     /// ДОТ: укрепление для войск в клетке.
     Bunker,
+    /// Склад: больше места для товаров города.
+    Warehouse,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -584,6 +600,17 @@ const BUNKER: BuildingDef = BuildingDef {
     tech: Some(Tech::Fortification),
     ..BASE
 };
+const WAREHOUSE: BuildingDef = BuildingDef {
+    name: "Склад",
+    desc: "Хранилище города: +120 места для каждого товара (у столицы — для общего склада державы +200). Без складов излишки пропадают.",
+    cost: 40,
+    hp: 14,
+    priority: 6,
+    workers: 1,
+    steel: 5,
+    tech: None,
+    ..BASE
+};
 const OFFICE: BuildingDef = BuildingDef {
     name: "Бизнес-центр",
     desc: "Крупный доход, но много электричества.",
@@ -676,7 +703,8 @@ const MILITARY_BASE: BuildingDef = BuildingDef {
 
 impl BuildingKind {
     /// Что продаётся в магазине.
-    pub const SHOP: [BuildingKind; 24] = [
+    pub const SHOP: [BuildingKind; 25] = [
+        BuildingKind::Warehouse,
         BuildingKind::Housing,
         BuildingKind::Skyscraper,
         BuildingKind::Farm,
@@ -731,6 +759,7 @@ impl BuildingKind {
             BuildingKind::Skyscraper => &SKYSCRAPER,
             BuildingKind::Abm => &ABM,
             BuildingKind::Bunker => &BUNKER,
+            BuildingKind::Warehouse => &WAREHOUSE,
         }
     }
 
@@ -917,7 +946,7 @@ const ARTILLERY: UnitDef = UnitDef {
 
 const SETTLERS: UnitDef = UnitDef {
     name: "Колонисты",
-    desc: "Основывают новый город на свободной земле (не ближе 4 клеток к другим городам). Не воюют.",
+    desc: "Четверо жителей уходят основывать новый город на свободной земле (не ближе 4 клеток к другим городам) и становятся его первыми жителями. Не воюют.",
     cost: 80,
     hp: 6,
     atk: 0,
@@ -929,7 +958,7 @@ const SETTLERS: UnitDef = UnitDef {
     needs_base: false,
     sight: 2,
     tech: Some(Tech::Urbanization),
-    recruits: 2,
+    recruits: 4,
     naval: false,
     deep: false,
     equipment: 1,

@@ -37,8 +37,49 @@ pub fn take_turn(st: &mut GameState, p: PlayerId) -> Vec<GameEvent> {
     military(st, p, &mut ev);
     settle(st, p, &mut ev);
     economy(st, p, &mut ev);
+    logistics(st, p, &mut ev);
     exec(st, p, Command::EndTurn, &mut ev);
     ev
+}
+
+/// Логистика: склады там, где товары пропадают, и железная дорога к городам.
+fn logistics(st: &mut GameState, p: PlayerId, ev: &mut Vec<GameEvent>) {
+    use crate::defs::Material;
+    let money = st.players[p as usize].money;
+    if money < 120 {
+        return;
+    }
+    let seat = st.seat_city(p);
+    // склад: где запасы подходят к пределу
+    let mut full: Vec<(u32, Hex)> = Vec::new();
+    for c in st.cities_of(p) {
+        let (cap, stock) = if Some(c.id) == seat { (st.national_cap(p), st.players[p as usize].stock) } else { (st.store_cap(p, c.id), c.store) };
+        if Material::ALL.iter().any(|m| stock.get(*m) * 10 >= cap * 8) {
+            full.push((c.id, c.hex));
+        }
+    }
+    if let Some((c, h)) = full.first().copied() {
+        try_build_at(st, p, BuildingKind::Warehouse, money - 40, ev, h, &|st, x| st.city_for(p, x) == Some(c));
+    }
+    // железная дорога к городам, когда хозяйство позволяет
+    let rich = st.players[p as usize].money > 450 && st.players[p as usize].stock.steel > 60 && st.turn > 15;
+    if !rich {
+        return;
+    }
+    let seat_hex = st.players[p as usize].city_hall;
+    let towns: Vec<u32> = st.cities_of(p).iter().filter(|c| Some(c.id) != seat).map(|c| c.id).collect();
+    for c in towns {
+        if st.city_link(p, c) != Some(false) {
+            continue;
+        }
+        let Some(path) = st.link_path(p, st.buildings[&c].hex, seat_hex, false) else { continue };
+        for h in path {
+            if !st.map.get(h).is_some_and(|t| t.has(Infra::Rail)) && !exec(st, p, Command::PlaceInfra { kind: Infra::Rail, hex: h }, ev) {
+                return;
+            }
+        }
+        return; // одна ветка за ход
+    }
 }
 
 /// Что бот знает о мире: под туманом войны — только увиденное и запомненное.
@@ -477,6 +518,10 @@ fn mine_on(st: &GameState, p: PlayerId, dep: crate::defs::Deposit) -> usize {
 
 fn try_build_where(st: &mut GameState, p: PlayerId, kind: BuildingKind, budget: i64, ev: &mut Vec<GameEvent>, ok: &dyn Fn(&GameState, Hex) -> bool) -> bool {
     let home = st.players[p as usize].city_hall;
+    try_build_at(st, p, kind, budget, ev, home, ok)
+}
+
+fn try_build_at(st: &mut GameState, p: PlayerId, kind: BuildingKind, budget: i64, ev: &mut Vec<GameEvent>, home: Hex, ok: &dyn Fn(&GameState, Hex) -> bool) -> bool {
     let cost = kind.def().cost;
     if budget < cost {
         return false;

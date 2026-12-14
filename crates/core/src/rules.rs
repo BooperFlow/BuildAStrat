@@ -107,24 +107,44 @@ impl GameState {
 
     /// Итоги хода игрока: доход, топливо, население, наука.
     fn settle(&mut self, p: PlayerId) -> Vec<GameEvent> {
+        self.sync_city_pops(p);
         let rep = self.economy(p);
         let pl = &mut self.players[p as usize];
         pl.money += rep.money_delta();
         pl.fuel = (pl.fuel + rep.fuel_delta()).max(0);
-        // голод: еды на складе и с полей не хватает — жители уходят, войска слабеют
-        let food = pl.stock.food + rep.materials.get(&crate::defs::Material::Food).copied().unwrap_or(0);
+        // товары — по складам: городские ждут отправки в столицу
+        self.apply_flows(p, &rep.flows);
+        let pl = &mut self.players[p as usize];
+        // голод: еды на общем складе не хватает — жители уходят, войска слабеют
+        let food = pl.stock.food - rep.food_need;
         let mut famine = None;
         if food < 0 {
             let deficit = -food;
             let died = (deficit * PEOPLE_PER_FOOD).min(pl.population).max(1).min(pl.population.max(0));
             pl.population -= died;
             famine = Some((deficit, died));
-        } else {
+        } else if rep.cities.is_empty() {
             pl.population = (pl.population + rep.pop_growth).max(0);
         }
-        for (m, d) in rep.materials.iter() {
-            pl.stock.add(*m, *d);
+        // по городам: рост каждого города, голод — поровну, затем переезды
+        if !rep.cities.is_empty() {
+            if famine.is_some() {
+                let target = self.players[p as usize].population;
+                let _ = target;
+                self.sync_city_pops(p);
+            } else {
+                for (id, c) in &rep.cities {
+                    if let Some(b) = self.buildings.get_mut(id) {
+                        b.pop = (b.pop + c.growth).max(0);
+                    }
+                }
+                self.total_from_cities(p);
+            }
+            let reps = self.economy(p).cities;
+            self.migrate(p, &reps);
         }
+        let pl = &mut self.players[p as usize];
+        pl.stock.food = food.max(0);
         let mut ev = vec![GameEvent::TurnEnded { player: p, money: rep.money_delta(), fuel: rep.fuel_delta() }];
         if let Some((deficit, died)) = famine {
             for u in self.units.values_mut().filter(|u| u.owner == p) {
@@ -133,6 +153,8 @@ impl GameState {
             self.change_will(p, -5);
             ev.push(GameEvent::Famine { player: p, deficit, died });
         }
+        ev.extend(self.overflow(p));
+        self.dispatch(p);
         // залежи конечны: рудники выбирают запасы
         let mines: Vec<Hex> = self
             .buildings
@@ -208,6 +230,9 @@ impl GameState {
             if !self.players[p as usize].defeated {
                 self.refresh_units(p);
             }
+        }
+        if !self.is_realtime() {
+            ev.extend(self.move_convoys(1.0));
         }
         ev.extend(self.round_update());
         if self.is_over() {
@@ -425,9 +450,13 @@ impl GameState {
 
     pub(crate) fn found_city(&mut self, p: PlayerId, unit: u32) -> R<Vec<GameEvent>> {
         let hex = self.check_found_city(p, unit)?;
+        let settlers = self.units[&unit].kind.def().recruits;
         self.remove_unit(unit);
+        self.sync_city_pops(p);
         let id = self.alloc_id();
-        self.buildings.insert(id, Building { id, kind: BuildingKind::Town, owner: p, hex, slot: 0, hp: BuildingKind::Town.def().hp });
+        // колонисты и есть первые жители города
+        self.buildings.insert(id, Building { id, kind: BuildingKind::Town, owner: p, hex, slot: 0, hp: BuildingKind::Town.def().hp, pop: settlers, loyalty: 100, store: crate::defs::Stock::default() });
+        self.players[p as usize].population += settlers;
         let t = self.map.get_mut(hex).unwrap();
         t.slots = [Slot::Building(id); 6];
         if t.infra == 0 {
@@ -682,8 +711,8 @@ impl GameState {
                     }
                     Slot::Building(id) => {
                         let Some(b) = self.buildings.get(&id).cloned() else { continue };
-                        if b.kind.is_city() && !city_hit.contains(&b.owner) {
-                            city_hit.push(b.owner);
+                        if b.kind.is_city() && !city_hit.contains(&(b.owner, b.id)) {
+                            city_hit.push((b.owner, b.id));
                         }
                         // города выдерживают удар с тяжёлым уроном, остальное — в пыль
                         let dmg = if b.kind.is_city() { if *h == target { 45 } else { 25 } } else { 1000 };
@@ -705,10 +734,13 @@ impl GameState {
             }
             t.fallout = FALLOUT_TURNS;
         }
-        // удар по городу уносит пятую часть жителей
-        for o in city_hit {
-            let pl = &mut self.players[o as usize];
-            pl.population -= pl.population.max(0) / 5;
+        // удар по городу уносит половину его жителей
+        for (o, id) in city_hit {
+            self.sync_city_pops(o);
+            if let Some(b) = self.buildings.get_mut(&id) {
+                b.pop -= b.pop.max(0) / 2;
+                self.total_from_cities(o);
+            }
         }
         self.recompute_territory();
         // ответный удар: у жертвы была готовая ракета и шахта, достающая до столицы агрессора
@@ -791,6 +823,9 @@ impl GameState {
         if amount > 0 {
             if pl.money < sum {
                 return Err(format!("Нужно {sum} денег"));
+            }
+            if pl.stock.get(m) + amount > self.national_cap(p) {
+                return Err("Общий склад полон — постройте склад у столицы".into());
             }
             Ok(-sum)
         } else {

@@ -193,6 +193,10 @@ pub enum GameEvent {
     AidArrived { from: u8, to: u8 },
     /// Залежь выработана.
     DepositExhausted { player: u8, hex: Hex },
+    /// Склад переполнен: излишки пропали.
+    StoreOverflow { player: u8, hex: Hex, lost: i64 },
+    /// Груз перехвачен противником.
+    ConvoyCaptured { by: u8, owner: u8, hex: Hex, load: i64 },
 }
 
 impl GameEvent {
@@ -280,6 +284,8 @@ impl GameEvent {
             }
             GameEvent::AidArrived { from, to } => format!("Ленд-лиз от {} прибыл к {}", name(from), name(to)),
             GameEvent::DepositExhausted { player, .. } => format!("{}: залежь выработана — рудник встал", name(player)),
+            GameEvent::StoreOverflow { player, lost, .. } => format!("{}: склад переполнен — пропало {lost} ед. товаров (постройте склад)", name(player)),
+            GameEvent::ConvoyCaptured { by, owner, load, .. } => format!("{} перехватил груз {} ({load} ед.)", name(by), name(owner)),
             GameEvent::TileCaptured { by, from, buildings, .. } => {
                 if *buildings > 0 {
                     format!("{} захватил клетку у {} вместе с постройками ({})", name(by), name(from), buildings)

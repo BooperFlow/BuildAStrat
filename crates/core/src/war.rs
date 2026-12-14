@@ -455,6 +455,9 @@ impl GameState {
         if let Some(a) = by.filter(|a| *a != b.owner) {
             self.add_score(a, b.owner, v);
         }
+        if b.kind.is_city() {
+            self.city_lost(b);
+        }
         match b.kind {
             BuildingKind::CityHall => ev.extend(self.lose_city_hall(b.owner, b.hex)),
             BuildingKind::Town => {
@@ -561,7 +564,7 @@ impl GameState {
         pl.old_capital = None;
         pl.capital_moved = turn;
         let id = self.alloc_id();
-        self.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex: h, slot: 0, hp: BuildingKind::CityHall.def().hp / 2 });
+        self.buildings.insert(id, Building { id, kind: BuildingKind::CityHall, owner: p, hex: h, slot: 0, hp: BuildingKind::CityHall.def().hp / 2, pop: 0, loyalty: 100, store: Stock::default() });
         let t = self.map.get_mut(h).unwrap();
         t.slots = [Slot::Building(id); 6];
         t.infra_owner = Some(p);
@@ -652,8 +655,13 @@ impl GameState {
         }
         match to {
             Some(w) => {
+                self.sync_city_pops(p);
+                self.sync_city_pops(w);
                 for b in self.buildings.values_mut().filter(|b| b.owner == p) {
                     b.owner = w;
+                    if b.kind.is_city() {
+                        b.loyalty = crate::population::CAPTURED_LOYALTY;
+                    }
                     if b.kind == BuildingKind::CityHall {
                         b.kind = BuildingKind::Town;
                         b.hp = b.hp.min(BuildingKind::Town.def().hp);
@@ -665,8 +673,7 @@ impl GameState {
                     }
                 }
                 self.players[w as usize].prestige += 50;
-                let pop = self.players[p as usize].population.max(0);
-                self.players[w as usize].population += pop / 2;
+                self.total_from_cities(w);
             }
             None => {
                 let bs: Vec<u32> = self.buildings.values().filter(|b| b.owner == p).map(|b| b.id).collect();
@@ -772,10 +779,18 @@ impl GameState {
             let d = st.map.dist(h, hex);
             d <= TOWN_RADIUS && cities.iter().all(|c| *c == hex || st.map.dist(*c, h) > d)
         };
+        self.sync_city_pops(from);
+        self.sync_city_pops(to);
         let ids: Vec<u32> = self.buildings.values().filter(|b| b.owner == from && b.kind != BuildingKind::CityHall && mine(self, b.hex)).map(|b| b.id).collect();
         for id in ids {
-            self.buildings.get_mut(&id).unwrap().owner = to;
+            let b = self.buildings.get_mut(&id).unwrap();
+            b.owner = to;
+            if b.kind.is_city() {
+                b.loyalty = crate::population::CAPTURED_LOYALTY;
+            }
         }
+        self.total_from_cities(from);
+        self.total_from_cities(to);
         let hexes: Vec<Hex> = hex.range(TOWN_RADIUS).map(|h| self.map.canon(h)).filter(|h| mine(self, *h)).collect();
         for h in &hexes {
             if let Some(t) = self.map.get_mut(*h) {
@@ -788,8 +803,11 @@ impl GameState {
         let us: Vec<u32> = self.units.values().filter(|u| u.owner == from && u.aboard.is_none() && hexes.contains(&u.hex)).map(|u| u.id).collect();
         for id in us {
             let r = self.units[&id].kind.def().recruits;
+            let h = self.units[&id].hex;
             self.remove_unit(id);
-            self.players[from as usize].population += r;
+            if let Some(c) = self.city_for(from, h) {
+                self.add_people(from, c, r);
+            }
         }
     }
 
@@ -990,6 +1008,10 @@ impl GameState {
             }
             if turn % 3 == 0 {
                 self.add_trust(p, if self.players[p as usize].trust < 50 { 1 } else { 0 });
+            }
+            // жители захваченных городов привыкают к новой власти
+            for b in self.buildings.values_mut().filter(|b| b.owner == p && b.kind.is_city()) {
+                b.loyalty = (b.loyalty + 4).min(100);
             }
             // воля к сопротивлению
             let at_war = !self.enemies_of(p).is_empty();
@@ -1375,7 +1397,7 @@ mod tests {
         let spot = st.map.canon(enemy.neighbor(1));
         let k = st.map.get(spot).unwrap().slots.iter().position(|s| *s == Slot::Empty).unwrap();
         let id = st.alloc_id();
-        st.buildings.insert(id, Building { id, kind: BuildingKind::Housing, owner: 1, hex: spot, slot: k as u8, hp: 12 });
+        st.buildings.insert(id, Building { id, kind: BuildingKind::Housing, owner: 1, hex: spot, slot: k as u8, hp: 12, pop: 0, loyalty: 100, store: Stock::default() });
         st.map.get_mut(spot).unwrap().slots[k] = Slot::Building(id);
         // а мэрию разрушили
         let hall = st.building_at(enemy, 0).unwrap().id;
@@ -1427,7 +1449,7 @@ mod tests {
             t.infra |= Infra::Road.bit() | Infra::PowerLine.bit();
             t.infra_owner = Some(p);
             let id = st.alloc_id();
-            st.buildings.insert(id, Building { id, kind: BuildingKind::MissileSilo, owner: p, hex: spot, slot: 0, hp: 25 });
+            st.buildings.insert(id, Building { id, kind: BuildingKind::MissileSilo, owner: p, hex: spot, slot: 0, hp: 25, pop: 0, loyalty: 100, store: Stock::default() });
             st.map.get_mut(spot).unwrap().slots[0] = Slot::Building(id);
         }
         if st.map.dist(a, b) <= NUKE_RANGE {
