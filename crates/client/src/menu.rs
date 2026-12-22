@@ -572,19 +572,23 @@ impl Menu {
         let fw = if nr { 220.0 } else { 260.0 };
         let mut y = r.y + 70.0;
         // разделы сворачиваются: на узком экране «Природа» свёрнута сразу
-        let section = |g: &Gfx, y: &mut f32, title: &str, open: &mut bool| {
-            let hr = Rect::new(lx - 6.0, *y, if nr { w - 44.0 } else { 480.0 }, 30.0);
+        // правая колонка (широкий экран): «Природа» над предпросмотром
+        let rx = r.x + 530.0;
+        let rw = w - 558.0;
+        let section = |g: &Gfx, x: f32, y: &mut f32, sw: f32, title: &str, open: &mut bool| {
+            let hr = Rect::new(x - 6.0, *y, sw, 30.0);
             let hov = hr.contains(umouse());
             draw_rectangle(hr.x, hr.y, hr.w, hr.h, if hov { PANEL_HI } else { Color::new(0.07, 0.12, 0.19, 1.0) });
-            g.text(&format!("{} {title}", if *open { "▾" } else { "▸" }), lx, *y + 21.0, 16, GILT, true);
+            g.text(&format!("{} {title}", if *open { "▾" } else { "▸" }), x, *y + 21.0, 16, GILT, true);
             if uclick(hr) {
                 *open = !*open;
                 crate::audio::play(crate::audio::Sfx::Click);
             }
             *y += 36.0;
         };
+        let sec_w = if nr { w - 44.0 } else { 486.0 };
         let mut open = self.world_open;
-        section(g, &mut y, "Мир", &mut open[0]);
+        section(g, lx, &mut y, sec_w, "Мир", &mut open[0]);
         if open[0] {
             g.text("Тип мира", lx, y + 22.0, 15, TEXT, false);
             let names: Vec<&str> = WorldType::ALL.iter().map(|t| t.name()).collect();
@@ -612,7 +616,7 @@ impl Menu {
             }
             y += 46.0;
         }
-        section(g, &mut y, "Правила", &mut open[1]);
+        section(g, lx, &mut y, sec_w, "Правила", &mut open[1]);
         if open[1] {
             g.text("Режим игры", lx, y + 22.0, 15, TEXT, false);
             let mut mi = usize::from(self.realtime);
@@ -651,28 +655,43 @@ impl Menu {
             }
             y += 6.0;
         }
-        section(g, &mut y, "Природа", &mut open[2]);
+        // «Природа»: на узком экране — дальше в той же колонке, на широком — справа сверху
+        let (nx, nfw) = if nr { (lx, fw) } else { (rx, 230.0) };
+        let ncx = if nr { cx } else { rx + rw - nfw };
+        let mut ny = if nr { y } else { r.y + 70.0 };
+        section(g, nx, &mut ny, if nr { sec_w } else { rw + 6.0 }, "Природа", &mut open[2]);
         if open[2] {
             let gen = &mut self.gen;
             for (label, v) in [("Вода", &mut gen.water), ("Рельеф (холмы, горы)", &mut gen.relief), ("Леса", &mut gen.forest), ("Пустыни", &mut gen.desert), ("Нефть", &mut gen.oil)] {
-                g.text(label, lx, y + 22.0, 15, TEXT, false);
+                g.text_fit(label, nx, ny + 22.0, 15, ncx - nx - 8.0, TEXT, false);
                 let mut i = *v as usize;
-                if g.choice(Rect::new(cx, y, fw, 34.0), &mut i, &MapGen::LEVELS) {
+                if g.choice(Rect::new(ncx, ny, nfw, 34.0), &mut i, &MapGen::LEVELS) {
                     *v = i as u8;
                 }
-                y += 40.0;
+                ny += 40.0;
             }
-            if g.button(Rect::new(lx, y + 4.0, 200.0, 32.0), "Сбросить", true) {
+            if g.button(Rect::new(ncx + nfw - 140.0, ny, 140.0, 30.0), "Сбросить", true) {
                 self.gen = MapGen::default();
             }
-            y += 40.0;
+            ny += 38.0;
         }
         self.world_open = open;
-        // на узком экране предпросмотр — под разделами
-        let y = y - 48.0;
 
-        // предпросмотр
-        let pr = if nr { Rect::new(lx, y + 48.0, w - 56.0, (r.y + h - 100.0 - (y + 48.0)).max(120.0)) } else { Rect::new(r.x + 530.0, r.y + 70.0, w - 560.0, h - 150.0) };
+        // предпросмотр: на широком экране — справа под «Природой», на узком — под разделами, если хватает места
+        let bottom = r.y + h - 96.0;
+        let pr = if nr { Rect::new(lx, ny + 6.0, w - 56.0, bottom - (ny + 6.0)) } else { Rect::new(rx, ny + 6.0, rw, bottom - (ny + 6.0)) };
+        if pr.h >= 90.0 {
+            self.draw_preview(g, pr);
+        }
+
+        if g.button(Rect::new(r.x + w - 228.0, r.y + h - 54.0, 200.0, 36.0), "Готово", true) || (is_key_pressed(KeyCode::Escape) && self.focus.is_none()) {
+            self.page = self.world_back;
+        }
+        None
+    }
+
+    /// Предпросмотр карты по текущим настройкам в прямоугольнике `pr`.
+    fn draw_preview(&mut self, g: &Gfx, pr: Rect) {
         draw_rectangle(pr.x, pr.y, pr.w, pr.h, OCEAN);
         draw_rectangle_lines(pr.x, pr.y, pr.w, pr.h, 1.5, GILT_DIM);
         let seed: u64 = self.seed.parse().unwrap_or(0);
@@ -699,10 +718,6 @@ impl Menu {
         }
         g.text("Предпросмотр (столицы ставятся при старте)", pr.x, pr.y + pr.h + 18.0, 12, TEXT_DIM, false);
 
-        if g.button(Rect::new(r.x + w - 228.0, r.y + h - 54.0, 200.0, 36.0), "Готово", true) || (is_key_pressed(KeyCode::Escape) && self.focus.is_none()) {
-            self.page = self.world_back;
-        }
-        None
     }
 }
 

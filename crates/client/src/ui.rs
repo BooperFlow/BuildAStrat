@@ -988,10 +988,21 @@ impl App {
         for b in st.buildings.values().filter(|b| b.kind == BuildingKind::CityHall && st.map.index(b.hex).is_some_and(|i| self.fog_state(st, i) > 0)) {
             star(to_mm(hex_center(b.hex)), 6.0, GILT);
         }
-        let a = to_mm(self.view.s2w(vec2(0.0, 0.0))).max(vec2(inner.x, inner.y));
-        let b = to_mm(self.view.s2w(vec2(screen_width(), screen_height()))).min(vec2(inner.x + inner.w, inner.y + inner.h));
-        if b.x > a.x && b.y > a.y {
-            draw_rectangle_lines(a.x, a.y, b.x - a.x, b.y - a.y, 1.5, WHITE);
+        if self.view.flat {
+            let a = to_mm(self.view.s2w(vec2(0.0, 0.0))).max(vec2(inner.x, inner.y));
+            let b = to_mm(self.view.s2w(vec2(screen_width(), screen_height()))).min(vec2(inner.x + inner.w, inner.y + inner.h));
+            if b.x > a.x && b.y > a.y {
+                draw_rectangle_lines(a.x, a.y, b.x - a.x, b.y - a.y, 1.5, WHITE);
+            }
+        } else {
+            // в перспективе видимая область — трапеция (дальний край шире)
+            let lo = vec2(inner.x, inner.y);
+            let hi = vec2(inner.x + inner.w, inner.y + inner.h);
+            let q = self.view.ground_quad().map(|p| to_mm(p).clamp(lo, hi));
+            for k in 0..4 {
+                let (a, b) = (q[k], q[(k + 1) % 4]);
+                draw_line(a.x, a.y, b.x, b.y, 1.5, WHITE);
+            }
         }
         if inner.contains(mouse()) && is_mouse_button_down(MouseButton::Left) {
             fr.actions.push(Action::LookAt(self.world_min + (mouse() - off) / scale));

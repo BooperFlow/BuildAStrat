@@ -8,15 +8,15 @@ use crate::mapcache::Layer;
 use buildastrat_core::{BuildingKind, GameState, Hex, Infra, Slot};
 use macroquad::prelude::*;
 
-fn tri(c: Vec2, s: f32, k: usize, col: Color) {
+pub(crate) fn tri(c: Vec2, s: f32, k: usize, col: Color) {
     draw_triangle(c, c + corner(k) * s, c + corner(k + 1) * s, col);
 }
 
-fn fill_hex(c: Vec2, s: f32, col: Color) {
+pub(crate) fn fill_hex(c: Vec2, s: f32, col: Color) {
     (0..6).for_each(|k| tri(c, s, k, col));
 }
 
-fn tri_outline(c: Vec2, s: f32, k: usize, t: f32, col: Color) {
+pub(crate) fn tri_outline(c: Vec2, s: f32, k: usize, t: f32, col: Color) {
     let (a, b) = (c + corner(k) * s * 0.97, c + corner(k + 1) * s * 0.97);
     let cc = c + (corner(k) + corner(k + 1)) * s * 0.06;
     for (p, q) in [(cc, a), (a, b), (b, cc)] {
@@ -24,12 +24,12 @@ fn tri_outline(c: Vec2, s: f32, k: usize, t: f32, col: Color) {
     }
 }
 
-fn line(a: Vec2, b: Vec2, t: f32, col: Color) {
+pub(crate) fn line(a: Vec2, b: Vec2, t: f32, col: Color) {
     draw_line(a.x, a.y, b.x, b.y, t, col);
 }
 
 /// Смещение «полосы» каждой сети от центра клетки, чтобы сети не накладывались.
-fn lane(kind: Infra) -> Vec2 {
+pub(crate) fn lane(kind: Infra) -> Vec2 {
     match kind {
         Infra::Road => vec2(0.0, 0.0),
         Infra::PowerLine => vec2(0.0, -0.24),
@@ -41,6 +41,9 @@ fn lane(kind: Infra) -> Vec2 {
 
 impl App {
     pub fn draw_map(&self, st: &GameState) {
+        if !self.view.flat {
+            return self.draw_map_3d(st);
+        }
         let z = self.view.zoom;
         let s = HEX * z;
         let (sw, sh) = (screen_width(), screen_height());
@@ -65,7 +68,7 @@ impl App {
         // 1–3. Местность, декор, реки и сетка — из кэша (готовые сетки, только видимые блоки).
         {
             let mut cache = self.map_cache.borrow_mut();
-            cache.ensure(st, viewer, &fog, z, show_grid, show_decor, |i| viewer.and_then(|v| st.seen_ago(v, i)).unwrap_or(0));
+            cache.ensure(st, viewer, &fog, z, show_grid, show_decor, false, |i| viewer.and_then(|v| st.seen_ago(v, i)).unwrap_or(0));
             cache.draw(&self.view, self.wrap_w, Layer::Base);
             if detail && show_decor {
                 cache.draw(&self.view, self.wrap_w, Layer::Decor);
@@ -542,14 +545,14 @@ impl App {
     }
 }
 
-fn hp_bar(center: Vec2, w: f32, f: f32) {
+pub(crate) fn hp_bar(center: Vec2, w: f32, f: f32) {
     let h = (w * 0.09).clamp(3.0, 6.0);
     draw_rectangle(center.x - w / 2.0 - 1.0, center.y - 1.0, w + 2.0, h + 2.0, BLACK);
     let col = if f > 0.6 { GOOD } else if f > 0.3 { COIN } else { BAD };
     draw_rectangle(center.x - w / 2.0, center.y, w * f.clamp(0.0, 1.0), h, col);
 }
 
-fn infra_segment(kind: Infra, a: Vec2, b: Vec2, z: f32) {
+pub(crate) fn infra_segment(kind: Infra, a: Vec2, b: Vec2, z: f32) {
     match kind {
         Infra::Road => {
             line(a, b, 9.0 * z, Color::from_rgba(60, 58, 55, 255));
@@ -584,7 +587,7 @@ fn infra_segment(kind: Infra, a: Vec2, b: Vec2, z: f32) {
     }
 }
 
-fn infra_node(kind: Infra, p: Vec2, z: f32, connected: bool) {
+pub(crate) fn infra_node(kind: Infra, p: Vec2, z: f32, connected: bool) {
     match kind {
         Infra::Road => draw_circle(p.x, p.y, 4.5 * z, Color::from_rgba(92, 90, 86, 255)),
         Infra::PowerLine => {
@@ -608,6 +611,9 @@ impl App {
             let d = p.x - self.view.pos.x;
             p.x -= (d / self.wrap_w).round() * self.wrap_w;
         }
+        if self.ground_mode.get() {
+            return p;
+        }
         self.view.w2s(p)
     }
 
@@ -618,7 +624,7 @@ impl App {
 
 impl App {
     /// Круглый значок юнита (как в Civ VI) с полоской здоровья.
-    fn draw_unit_badge(&self, st: &GameState, u: &buildastrat_core::Unit, p: Vec2, r: f32, viewer: Option<u8>) {
+    pub(crate) fn draw_unit_badge(&self, st: &GameState, u: &buildastrat_core::Unit, p: Vec2, r: f32, viewer: Option<u8>) {
         let col = rgb(st.players[u.owner as usize].color);
         let ready = !st.is_realtime() && Some(u.owner) == viewer && st.can_act(u.owner) && (u.moves > 0 && !u.attacked);
         let ally = viewer.is_some_and(|v| st.is_ally(v, u.owner));
@@ -709,7 +715,7 @@ impl App {
     /// Мелкая логистика своей державы: значок товара идёт от работающего здания на ближайший
     /// склад его города (или в мэрию), а сырьё для завода — обратно. С анимациями значки
     /// движутся, без них стоят на полпути, чтобы было видно, куда что идёт.
-    fn draw_deliveries(&self, st: &GameState, v: u8, e: &buildastrat_core::economy::EconomyReport, s: f32, visible: &[(usize, Hex, Vec2)]) {
+    pub(crate) fn draw_deliveries(&self, st: &GameState, v: u8, e: &buildastrat_core::economy::EconomyReport, s: f32, visible: &[(usize, Hex, Vec2)]) {
         use buildastrat_core::defs::Material;
         let shown: std::collections::HashSet<Hex> = visible.iter().map(|x| x.1).collect();
         let t = if self.settings.animations { get_time() as f32 * 0.4 } else { 0.0 };

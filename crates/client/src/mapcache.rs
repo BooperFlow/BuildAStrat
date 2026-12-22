@@ -32,8 +32,10 @@ pub enum Layer {
     Lines = 3,
     /// Затемнение разведанных, но не наблюдаемых клеток.
     Dark = 4,
+    /// Неразведанные клетки (только в 3D: поверх рельефа).
+    Fog = 5,
 }
-const LAYERS: usize = 5;
+const LAYERS: usize = 6;
 
 /// Построитель сеток с теми же фигурами, что и у macroquad.
 #[derive(Default)]
@@ -135,6 +137,9 @@ struct GVert {
 struct Block {
     rect: Rect,
     layers: [Vec<GpuMesh>; LAYERS],
+    /// 3D: рельеф и объёмный декор.
+    terrain: Vec<crate::scene3d::Gpu3>,
+    decor3: Vec<crate::scene3d::Gpu3>,
 }
 
 /// Что сейчас в кэше.
@@ -221,7 +226,9 @@ fn zoom_step(z: f32) -> i32 {
 impl MapCache {
     fn clear(&mut self) {
         let ctx = ctx();
-        for b in self.blocks.drain(..) {
+        for mut b in self.blocks.drain(..) {
+            crate::scene3d::free(&mut b.terrain);
+            crate::scene3d::free(&mut b.decor3);
             for l in b.layers {
                 for m in l {
                     ctx.delete_buffer(m.vb);
@@ -233,9 +240,10 @@ impl MapCache {
 
     /// Пересобрать, если изменилась карта, туман, настройки или ступень масштаба.
     /// `age(i)` — сколько ходов клетка вне наблюдения (для выцветания памяти).
-    pub fn ensure(&mut self, st: &GameState, viewer: Option<u8>, fog: &[u8], zoom: f32, grid: bool, decor: bool, age: impl Fn(usize) -> u32) {
-        let step = zoom_step(zoom);
-        let flags = u8::from(grid) | (u8::from(decor) << 1);
+    pub fn ensure(&mut self, st: &GameState, viewer: Option<u8>, fog: &[u8], zoom: f32, grid: bool, decor: bool, three: bool, age: impl Fn(usize) -> u32) {
+        // в 3D линии в мировых единицах: от масштаба не зависят
+        let step = if three { 0 } else { zoom_step(zoom) };
+        let flags = u8::from(grid) | (u8::from(decor) << 1) | (u8::from(three) << 2);
         let probe = (st.version, viewer.unwrap_or(255), step, flags);
         if self.probe == Some(probe) && !self.blocks.is_empty() {
             return;
@@ -256,17 +264,18 @@ impl MapCache {
             return;
         }
         self.hash = hash;
-        self.rebuild(st, fog, (1.25f32).powi(step), grid, &age);
+        self.rebuild(st, fog, (1.25f32).powi(step), grid, decor, three, &age);
         self.rebuilds += 1;
     }
 
-    fn rebuild(&mut self, st: &GameState, fog: &[u8], z: f32, grid: bool, age: &dyn Fn(usize) -> u32) {
+    fn rebuild(&mut self, st: &GameState, fog: &[u8], z: f32, grid: bool, show_decor: bool, three: bool, age: &dyn Fn(usize) -> u32) {
         // рисуем всё, что накопил macroquad, до работы с буферами напрямую
         unsafe { get_internal_gl() }.flush();
         self.clear();
         let s = HEX;
         let px = 1.0 / z;
         let mut builders: HashMap<(i32, i32), [Mb; LAYERS]> = HashMap::new();
+        let mut b3: HashMap<(i32, i32), (crate::scene3d::Mb3, crate::scene3d::Mb3)> = HashMap::new();
         for i in 0..st.map.tiles.len() {
             let h = st.map.hex_at(i);
             let c = hex_center(h);
@@ -274,15 +283,28 @@ impl MapCache {
             let b = builders.entry(key).or_default();
             let t = &st.map.tiles[i];
             let f = fog.get(i).copied().unwrap_or(2);
+            if three {
+                let e = b3.entry(key).or_default();
+                terrain3(&mut e.0, st, fog, i, h, c);
+                if f > 0 && show_decor {
+                    let y = tile_h(t.terrain, f);
+                    for k in 0..6 {
+                        if t.slots[k] == Slot::Empty {
+                            let p = c + slot_centroid(k) * s;
+                            crate::models3d::decor(&mut e.1, t.terrain, crate::view::ground(p, y), s * 0.42, (i * 6 + k) as u32, if f == 1 { 0.62 } else { 1.0 });
+                        }
+                    }
+                }
+            }
             if f == 0 {
-                fog_hex(&mut b[Layer::Base as usize], c, s, h);
+                fog_hex(&mut b[if three { Layer::Fog } else { Layer::Base } as usize], c, s, h);
                 continue;
             }
             let base = terrain_color(t.terrain);
-            for k in 0..6 {
+            for k in (0..6).filter(|_| !three) {
                 b[Layer::Base as usize].tri(c, c + corner(k) * s, c + corner(k + 1) * s, shade(base, [1.0, 0.95, 0.91, 0.94, 0.97, 1.03][k]));
             }
-            for k in 0..6 {
+            for k in (0..6).filter(|_| !three) {
                 if t.slots[k] == Slot::Empty {
                     decor(&mut b[Layer::Decor as usize], t.terrain, c + slot_centroid(k) * s, s * 0.2, k, px);
                 }
@@ -314,7 +336,7 @@ impl MapCache {
                 }
             }
             // прибой: светлая кромка воды у суши
-            if t.terrain.is_water() {
+            if t.terrain.is_water() && !three {
                 for k in 0..6 {
                     // сосед за ребром k (между углами k и k+1)
                     let n = st.map.get(edge_neighbor(h, k));
@@ -338,6 +360,8 @@ impl MapCache {
             .map(|((bx, by), mbs)| Block {
                 rect: Rect::new(bx as f32 * BLOCK - pad, by as f32 * BLOCK - pad, BLOCK + pad * 2.0, BLOCK + pad * 2.0),
                 layers: mbs.map(|m| m.finish().into_iter().map(upload).collect()),
+                terrain: b3.get_mut(&(bx, by)).map(|e| crate::scene3d::upload(std::mem::take(&mut e.0).finish())).unwrap_or_default(),
+                decor3: b3.get_mut(&(bx, by)).map(|e| crate::scene3d::upload(std::mem::take(&mut e.1).finish())).unwrap_or_default(),
             })
             .collect();
     }
@@ -354,10 +378,17 @@ impl MapCache {
         let ctx = gl.quad_context;
         ctx.begin_default_pass(mq::PassAction::Nothing);
         ctx.apply_pipeline(&pipeline);
+        let ground = (!view.flat).then(|| (crate::view::GroundCam::new(view, 0.25).m, view.ground_rect(HEX)));
         for k in copies {
             let off = k * wrap_w + shift;
-            let vis = Rect::new(view.pos.x - off - sw / 2.0 / z, view.pos.y - sh / 2.0 / z, sw / z, sh / z);
-            let mvp = Mat4::orthographic_rh_gl(vis.x, vis.x + vis.w, vis.y + vis.h, vis.y, -1.0, 1.0);
+            let (vis, mvp) = match ground {
+                // 3D: слой ложится на землю в перспективе
+                Some((m, r)) => (Rect::new(r.x - off, r.y, r.w, r.h), m * Mat4::from_translation(vec3(off, off * 0.0, 0.0))),
+                None => {
+                    let vis = Rect::new(view.pos.x - off - sw / 2.0 / z, view.pos.y - sh / 2.0 / z, sw / z, sh / z);
+                    (vis, Mat4::orthographic_rh_gl(vis.x, vis.x + vis.w, vis.y + vis.h, vis.y, -1.0, 1.0))
+                }
+            };
             ctx.apply_uniforms(mq::UniformsSource::table(&mvp));
             for b in self.blocks.iter().filter(|b| b.rect.overlaps(&vis)) {
                 for m in &b.layers[layer as usize] {
@@ -515,5 +546,105 @@ impl MiniCache {
             ctx.draw(0, m.n, 1);
         }
         ctx.end_render_pass();
+    }
+}
+
+/// Высота поверхности клетки в 3D (неразведанные — ровная земля, чтобы не выдать берег).
+pub fn tile_h(t: Terrain, fog: u8) -> f32 {
+    if fog == 0 {
+        return 0.0;
+    }
+    match t {
+        Terrain::Ocean => -16.0,
+        Terrain::Water => -9.0,
+        Terrain::Swamp => -0.6,
+        Terrain::Hills => 2.5,
+        Terrain::Mountains => 4.0,
+        Terrain::Ice => 1.0,
+        Terrain::Forest | Terrain::Jungle => 0.4,
+        _ => 0.0,
+    }
+}
+
+/// Цвет поверхности на высоте `y`: под водой — песок и глубина, у кромки — пляж.
+fn surface(base: Color, y: f32) -> Color {
+    let sand = Color::new(0.80, 0.74, 0.54, 1.0);
+    if y < -2.2 {
+        let t = ((-2.2 - y) / 7.0).clamp(0.0, 1.0).sqrt();
+        mix(sand, Color::new(0.10, 0.28, 0.36, 1.0), t)
+    } else if y < -0.4 {
+        mix(base, sand, 0.7)
+    } else {
+        base
+    }
+}
+
+/// Небольшой шум цвета по месту, чтобы ровные равнины не были «пластиком».
+fn jitter(p: Vec2) -> f32 {
+    let x = (p.x * 0.731 + p.y * 1.371).sin() * 43758.547;
+    0.965 + (x - x.floor()) * 0.07
+}
+
+/// Рельеф клетки: ровная середина на своей высоте, края плавно сходятся к соседям.
+fn terrain3(mb: &mut crate::scene3d::Mb3, st: &GameState, fog: &[u8], i: usize, h: Hex, c: Vec2) {
+    let s = HEX;
+    let t = &st.map.tiles[i];
+    let f = fog.get(i).copied().unwrap_or(2);
+    let my = tile_h(t.terrain, f);
+    let hn = |n: Hex| -> f32 {
+        match st.map.index(n) {
+            Some(j) => tile_h(st.map.tiles[j].terrain, fog.get(j).copied().unwrap_or(2)),
+            // за краем карты — открытый океан (если сама клетка не в тумане)
+            None => if f == 0 { 0.0 } else { -16.0 },
+        }
+    };
+    let nb: [f32; 6] = std::array::from_fn(|k| hn(edge_neighbor(h, k)));
+    let base = if f == 0 { Color::new(0.10, 0.12, 0.15, 1.0) } else { terrain_color(t.terrain) };
+    let col = |p: Vec2, y: f32| shade(surface(base, y), jitter(p));
+    let inner = 0.62;
+    let v = |p: Vec2, y: f32| crate::view::ground(p, y);
+    for k in 0..6 {
+        let (k1, kp) = ((k + 1) % 6, (k + 5) % 6);
+        let ck = c + corner(k) * s;
+        let ck1 = c + corner(k1) * s;
+        let mid = (ck + ck1) * 0.5;
+        let ik = c + corner(k) * s * inner;
+        let ik1 = c + corner(k1) * s * inner;
+        // угол k общий с соседями за рёбрами k-1 и k
+        let hk = (my + nb[kp] + nb[k]) / 3.0;
+        let hk1 = (my + nb[k] + nb[k1]) / 3.0;
+        let hm = (my + nb[k]) * 0.5;
+        let cc = v(c, my);
+        let (a, b) = (v(ik, my), v(ik1, my));
+        mb.tri(cc, b, a, col((c + ik + ik1) / 3.0, my));
+        let (pk, pm, pk1) = (v(ck, hk), v(mid, hm), v(ck1, hk1));
+        let ya = |p: Vec3| p.y;
+        mb.tri(a, pm, pk, col((ik + mid + ck) / 3.0, (my + hm + hk) / 3.0));
+        mb.tri(a, b, pm, col((ik + ik1 + mid) / 3.0, (my * 2.0 + hm) / 3.0));
+        mb.tri(b, pk1, pm, col((ik1 + ck1 + mid) / 3.0, (my + ya(pk1) + hm) / 3.0));
+    }
+}
+
+impl MapCache {
+    /// 3D: рельеф видимых блоков.
+    pub fn draw_terrain(&self, scene: &mut crate::scene3d::Scene, view: &View, wrap_w: f32) {
+        self.draw3(scene, view, wrap_w, false);
+    }
+
+    /// 3D: деревья, горы и прочий объёмный декор.
+    pub fn draw_decor(&self, scene: &mut crate::scene3d::Scene, view: &View, wrap_w: f32) {
+        self.draw3(scene, view, wrap_w, true);
+    }
+
+    fn draw3(&self, scene: &mut crate::scene3d::Scene, view: &View, wrap_w: f32, decor: bool) {
+        let r = view.ground_rect(HEX * 2.0);
+        let copies: &[f32] = if wrap_w > 0.0 { &[-1.0, 0.0, 1.0] } else { &[0.0] };
+        let shift = if wrap_w > 0.0 { (view.pos.x / wrap_w).round() * wrap_w } else { 0.0 };
+        for k in copies {
+            let off = k * wrap_w + shift;
+            let vis = Rect::new(r.x - off, r.y, r.w, r.h);
+            let meshes: Vec<&crate::scene3d::Gpu3> = self.blocks.iter().filter(|b| b.rect.overlaps(&vis)).flat_map(|b| if decor { b.decor3.iter() } else { b.terrain.iter() }).collect();
+            scene.draw(view, &meshes, &[vec3(off, 0.0, 0.0)], crate::scene3d::Shade::Lit);
+        }
     }
 }

@@ -190,6 +190,8 @@ pub struct Settings {
     pub positional_audio: bool,
     /// Без звука, когда окно не в фокусе.
     pub mute_unfocused: bool,
+    /// Трёхмерная карта (перспектива, рельеф, модели); выключено — классическая плоская.
+    pub graphics_3d: bool,
 }
 
 impl Default for Settings {
@@ -232,6 +234,7 @@ impl Default for Settings {
             alert_volume: 0.8,
             positional_audio: true,
             mute_unfocused: true,
+            graphics_3d: true,
         }
     }
 }
@@ -363,6 +366,11 @@ impl SettingsUi {
         let mut check_updates = false;
         match self.tab {
             0 => {
+                let (x, yy) = row(g, "Графика карты", "3D: рельеф, свет, модели; 2D: как раньше");
+                let mut gi = usize::from(!d.graphics_3d);
+                if g.choice(Rect::new(x + 60.0, yy, 220.0, 32.0), &mut gi, &["Новая (3D)", "Классическая (2D)"]) {
+                    d.graphics_3d = gi == 0;
+                }
                 let (x, yy) = row(g, "Полноэкранный режим", "");
                 g.toggle(Rect::new(x + 228.0, yy + 4.0, 52.0, 26.0), &mut d.fullscreen);
                 let (x, yy) = row(g, "Вертикальная синхронизация", "Ограничивает FPS частотой монитора (после перезапуска)");

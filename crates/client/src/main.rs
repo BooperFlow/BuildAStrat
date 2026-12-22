@@ -16,10 +16,13 @@ mod gfx;
 mod icons;
 mod info;
 mod mapcache;
+mod models3d;
 mod menu;
 mod netinfo;
 mod panels;
 mod render;
+mod render3d;
+mod scene3d;
 mod saves;
 mod settings;
 mod theme;
@@ -363,11 +366,22 @@ fn debug_screen(shell: &mut Shell) {
                 cfg.fog = false;
             }
             // BUILDASTRAT_LOAD=save.json — открыть сохранение
-            let backend = match std::env::var("BUILDASTRAT_LOAD").ok().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|j| buildastrat_core::save::parse_save(&j).ok()) {
+            let mut backend = match std::env::var("BUILDASTRAT_LOAD").ok().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|j| buildastrat_core::save::parse_save(&j).ok()) {
                 Some(sf) => Backend::local_state(sf.state),
                 None => Backend::local(&cfg),
             };
+            // BUILDASTRAT_SHOWCASE=1 — все виды зданий и юнитов вокруг столицы (проверка моделей)
+            if std::env::var_os("BUILDASTRAT_SHOWCASE").is_some() {
+                if let Backend::Local { state, .. } = &mut backend {
+                    showcase(state);
+                }
+                backend.refresh_view();
+            }
             let mut app = App::new(backend, shell.gfx.clone(), shell.settings.clone(), None);
+            // BUILDASTRAT_FLAT=1 — классическая плоская карта (сравнение с 3D)
+            if std::env::var_os("BUILDASTRAT_FLAT").is_some() {
+                app.settings.graphics_3d = false;
+            }
             app.paused = std::env::var("BUILDASTRAT_SCREEN").as_deref() == Ok("pause");
             app.shop_open = std::env::var_os("BUILDASTRAT_SHOP").is_some();
             app.mm_open = std::env::var_os("BUILDASTRAT_MINIMAP").is_some();
@@ -575,4 +589,61 @@ fn debug_screen(shell: &mut Shell) {
         Ok(p) => shell.menu.debug_page(p),
         _ => {}
     }
+}
+
+/// Отладка: по одному зданию каждого вида и по одному юниту каждого рода вокруг столицы.
+fn showcase(st: &mut buildastrat_core::GameState) {
+    use buildastrat_core::{BuildingKind as B, Slot, Terrain, UnitKind as U};
+    let cap = st.players[0].city_hall;
+    let kinds = [
+        B::Housing, B::Barracks, B::PanelBlock, B::Skyscraper, B::Office, B::University, B::ResearchLab, B::PowerPlant, B::CoalPlant, B::Chp, B::NuclearPlant, B::SolarPlant,
+        B::WindPlant, B::HydroPlant, B::HydroDam, B::WaterPump, B::OilWell, B::Refinery, B::Mine, B::SteelMill, B::MilitaryFactory, B::MilitaryBase, B::SupplyDepot, B::Bunker,
+        B::AirDefense, B::CoastalBattery, B::Abm, B::MissileSilo, B::Shipyard, B::Port, B::Fishery, B::Warehouse, B::Farm, B::Airfield, B::RailStation,
+    ];
+    let units = [U::Infantry, U::Apc, U::Tank, U::Artillery, U::Settlers, U::AntiTank, U::Reservists, U::Sapper, U::Saboteur, U::RocketArtillery, U::TacticalMissile, U::AaGun, U::ReconPlane, U::Fighter, U::Bomber, U::GroundAttack];
+    let ships = [U::Battleship, U::Carrier, U::Ssbn, U::PatrolBoat, U::Transport, U::Destroyer, U::Submarine, U::Cruiser];
+    // клетки по кольцам вокруг столицы
+    let mut ring: Vec<buildastrat_core::Hex> = cap.range(3).filter(|h| *h != cap && st.map.get(*h).is_some()).collect();
+    ring.sort_by_key(|h| (h.distance(cap), h.r, h.q));
+    let mut slots = ring.iter().flat_map(|h| (0..6u8).map(move |k| (*h, k)));
+    for (n, kind) in kinds.iter().enumerate() {
+        let Some((h, k)) = slots.next() else { break };
+        let t = st.map.get_mut(h).unwrap();
+        if matches!(t.slots[k as usize], Slot::Unit(_)) {
+            continue;
+        }
+        if t.terrain.is_water() {
+            t.terrain = Terrain::Plains;
+        }
+        let id = st.next_id;
+        st.next_id += 1;
+        let hp = kind.def().hp;
+        st.buildings.insert(id, buildastrat_core::Building { id, kind: *kind, owner: 0, hex: h, slot: k, hp: if n % 9 == 4 { hp / 3 } else { hp }, pop: 0, loyalty: 100, store: Default::default(), name: String::new(), rally: None, produce: None, repairing: false, building: if n == 2 { 3 } else { 0 } });
+        st.map.get_mut(h).unwrap().slots[k as usize] = Slot::Building(id);
+    }
+    for kind in units {
+        let Some((h, k)) = slots.next() else { break };
+        if st.map.get(h).is_some_and(|t| t.slots[k as usize] == Slot::Empty) {
+            if st.map.get(h).unwrap().terrain.is_water() {
+                st.map.get_mut(h).unwrap().terrain = Terrain::Plains;
+            }
+            st.spawn_unit_debug(kind, 0, h, k);
+        }
+    }
+    // море для кораблей: клетки к югу
+    let sea: Vec<buildastrat_core::Hex> = (0..3).map(|i| cap.neighbor(1).neighbor(1).neighbor(1).neighbor(1).neighbor(if i == 0 { 1 } else { 0 })).collect();
+    let mut sea_slots = sea.iter().flat_map(|h| (0..6u8).map(move |k| (*h, k)));
+    for h in &sea {
+        if let Some(t) = st.map.get_mut(*h) {
+            t.terrain = Terrain::Water;
+            t.slots = [Slot::Empty; 6];
+        }
+    }
+    for kind in ships {
+        let Some((h, k)) = sea_slots.next() else { break };
+        if st.map.get(h).is_some() {
+            st.spawn_unit_debug(kind, 0, h, k);
+        }
+    }
+    st.version += 1;
 }

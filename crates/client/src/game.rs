@@ -222,6 +222,10 @@ pub struct App {
     prev_version: u64,
     /// Плавное перемещение (только с анимациями): откуда (мир) и когда началось.
     pub tweens: HashMap<u32, (Vec2, f32)>,
+    /// 3D: шейдеры и буферы сцены.
+    pub scene: std::cell::RefCell<crate::scene3d::Scene>,
+    /// 3D: идёт рисование «на земле» — hex_screen отдаёт мировые координаты.
+    pub ground_mode: std::cell::Cell<bool>,
 }
 
 impl App {
@@ -232,7 +236,7 @@ impl App {
             settings,
             server,
             request: None,
-            view: View { pos: Vec2::ZERO, zoom: crate::gfx::platform_density() },
+            view: View { pos: Vec2::ZERO, zoom: crate::gfx::platform_density(), flat: false },
             tool: None,
             selection: Selection::None,
             shop_tab: 0,
@@ -289,6 +293,8 @@ impl App {
             prev_units: HashMap::new(),
             prev_version: u64::MAX,
             tweens: HashMap::new(),
+            scene: Default::default(),
+            ground_mode: Default::default(),
         };
         if app.server.is_some() {
             app.note("Вы — хост. Не закрывайте игру, пока идёт партия.", TEXT_DIM);
@@ -313,6 +319,9 @@ impl App {
     /// `blocked` — поверх открыто окно оболочки (настройки).
     pub fn frame(&mut self, blocked: bool) {
         self.time += get_frame_time();
+        self.view.flat = !self.settings.graphics_3d;
+        crate::view::set_three_d(!self.view.flat);
+        self.view.zoom = self.view.zoom.min(max_zoom());
         let now = self.time;
         self.floaters.retain(|f| now - f.born < 1.6);
         self.blasts.retain(|b| now - b.1 < 2.5);
@@ -718,7 +727,14 @@ impl App {
                     d.moved = true;
                 }
                 if d.moved && !d.boxsel {
-                    self.view.pos = d.cam - (mouse - d.start) / self.view.zoom;
+                    if self.view.flat {
+                        self.view.pos = d.cam - (mouse - d.start) / self.view.zoom;
+                    } else {
+                        // перспектива: точка земли под курсором остаётся под курсором
+                        self.view.pos = d.cam;
+                        let (a, b) = (self.view.s2w(d.start), self.view.s2w(mouse));
+                        self.view.pos = d.cam + (a - b);
+                    }
                 }
             } else {
                 self.click = d.left && !d.moved && !crate::touch::consumed();

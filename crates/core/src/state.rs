@@ -708,6 +708,12 @@ impl GameState {
         id
     }
 
+    /// Только для отладочных сцен клиента (витрина моделей).
+    #[doc(hidden)]
+    pub fn spawn_unit_debug(&mut self, kind: UnitKind, owner: PlayerId, hex: Hex, slot: u8) -> u32 {
+        self.spawn_unit(kind, owner, hex, slot, true)
+    }
+
     pub(crate) fn spawn_unit(&mut self, kind: UnitKind, owner: PlayerId, hex: Hex, slot: u8, ready: bool) -> u32 {
         let id = self.alloc_id();
         let d = kind.def();
