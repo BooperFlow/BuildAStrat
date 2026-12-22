@@ -767,7 +767,39 @@ pub fn vehicle(mb: &mut Mb3, kind: u8, base: Vec3, rot: f32, k: f32, own: Color)
 }
 
 /// Декор местности в пустом слоте: деревья, горы, холмы, кусты, камни.
-pub fn decor(mb: &mut Mb3, terrain: Terrain, p: Vec3, s: f32, seed: u32, dim: f32) {
+/// Хвойное дерево: ствол и три яруса хвои, верхние светлее.
+fn conifer(mb: &mut Mb3, q: Vec3, h: f32, s: f32, green: Color, rot: f32, d: &dyn Fn(Color) -> Color) {
+    mb.cone(q - vec3(0.0, 0.5, 0.0), s * 0.045, s * 0.03, h * 0.3 + 0.5, 4, rot, d(WOOD));
+    let tiers = [(0.18, 0.30, 0.50), (0.42, 0.23, 0.38), (0.62, 0.15, 0.38)];
+    for (n, (y, r, hh)) in tiers.into_iter().enumerate() {
+        mb.cone(q + vec3(0.0, h * y, 0.0), s * r * (h / s).sqrt(), 0.0, h * hh, 6, rot + n as f32 * 0.5, d(shade_c(green, 0.92 + n as f32 * 0.1)));
+    }
+}
+
+/// Лиственное дерево: ствол и гранёная крона из двух-трёх «облаков».
+fn broadleaf(mb: &mut Mb3, q: Vec3, h: f32, s: f32, green: Color, rot: f32, n: usize, d: &dyn Fn(Color) -> Color) {
+    mb.cone(q - vec3(0.0, 0.5, 0.0), s * 0.05, s * 0.035, h * 0.55 + 0.5, 4, rot, d(WOOD));
+    let r = s * 0.2 * (h / (s * 0.6)).sqrt();
+    mb.blob(q + vec3(0.0, h * 0.72, 0.0), r, r * 0.95, rot, d(green));
+    for i in 1..n {
+        let a = rot + i as f32 * 2.4;
+        mb.blob(q + vec3(a.cos() * r * 0.6, h * 0.6, a.sin() * r * 0.6), r * 0.7, r * 0.65, a, d(shade_c(green, 0.94 + i as f32 * 0.08)));
+    }
+}
+
+/// Пучок травы — три тонких лезвия.
+fn tuft(mb: &mut Mb3, q: Vec3, h: f32, col: Color, rot: f32) {
+    for i in 0..3 {
+        let a = rot + i as f32 * 2.1;
+        let tip = q + vec3(a.cos() * h * 0.35, h, a.sin() * h * 0.35);
+        let side = vec3(-a.sin(), 0.0, a.cos()) * h * 0.12;
+        mb.tri(q - side, tip, q + side, shade_c(col, 0.95 + i as f32 * 0.07));
+        mb.tri(q + side, tip, q - side, shade_c(col, 0.9 + i as f32 * 0.07));
+    }
+}
+
+/// Декор свободного слота. `gy` — высота земли в точке, чтобы всё стояло на рельефе.
+pub fn decor(mb: &mut Mb3, terrain: Terrain, p: Vec3, s: f32, seed: u32, dim: f32, gy: &dyn Fn(Vec2) -> f32) {
     let rnd = |i: u32| -> f32 {
         let x = seed.wrapping_mul(2654435761).wrapping_add(i.wrapping_mul(40503)) ^ 0x9e37_79b9;
         let x = x ^ (x >> 15);
@@ -775,89 +807,153 @@ pub fn decor(mb: &mut Mb3, terrain: Terrain, p: Vec3, s: f32, seed: u32, dim: f3
         (x >> 8) as f32 / (1u32 << 24) as f32
     };
     let d = |c: Color| shade_c(c, dim);
+    let d: &dyn Fn(Color) -> Color = &d;
+    // точка рядом с центром слота на земле; spread — доля радиуса
+    let at = |i: u32, spread: f32| -> Vec3 {
+        let q = vec2(p.x + (rnd(i) - 0.5) * s * spread, p.z + (rnd(i + 101) - 0.5) * s * spread);
+        vec3(q.x, gy(q), q.y)
+    };
+    let rock = |mb: &mut Mb3, q: Vec3, r: f32, i: u32| {
+        let c = mixc(Color::new(0.52, 0.50, 0.47, 1.0), Color::new(0.62, 0.58, 0.52, 1.0), rnd(i));
+        mb.blob(q, r, r * (0.5 + rnd(i + 1) * 0.3), rnd(i + 2) * 3.0, d(c));
+    };
     match terrain {
-        Terrain::Forest | Terrain::Tundra => {
-            let n = if terrain == Terrain::Tundra { 1 } else { 3 };
-            for i in 0..n {
-                let off = vec3(rnd(i) - 0.5, 0.0, rnd(i + 7) - 0.5) * s * 0.9;
-                let h = s * (0.55 + rnd(i + 3) * 0.35);
-                let q = p + off;
-                let green = if terrain == Terrain::Tundra { Color::new(0.25, 0.38, 0.30, 1.0) } else { mixc(Color::new(0.13, 0.36, 0.16, 1.0), Color::new(0.22, 0.45, 0.18, 1.0), rnd(i + 11)) };
-                mb.cyl(q, s * 0.05, h * 0.3, 4, d(WOOD));
-                mb.cone(q + vec3(0.0, h * 0.22, 0.0), s * 0.26, 0.0, h * 0.55, 6, rnd(i) * 3.0, d(green));
-                mb.cone(q + vec3(0.0, h * 0.5, 0.0), s * 0.19, 0.0, h * 0.5, 6, rnd(i) * 3.0 + 0.5, d(shade_c(green, 1.15)));
+        Terrain::Forest => {
+            for i in 0..5u32 {
+                let q = at(i * 3, 1.15);
+                let h = s * (0.5 + rnd(i * 3 + 1) * 0.4);
+                if rnd(i * 3 + 2) < 0.6 {
+                    let g = mixc(Color::new(0.12, 0.33, 0.22, 1.0), Color::new(0.18, 0.40, 0.22, 1.0), rnd(i + 40));
+                    conifer(mb, q, h, s, g, rnd(i + 50) * 3.0, d);
+                } else {
+                    let g = mixc(Color::new(0.24, 0.47, 0.18, 1.0), Color::new(0.40, 0.55, 0.20, 1.0), rnd(i + 40));
+                    broadleaf(mb, q, h * 0.85, s, g, rnd(i + 50) * 3.0, 2, d);
+                }
             }
-            if terrain == Terrain::Tundra {
-                mb.cone(p + vec3(s * 0.3, 0.0, -s * 0.2), s * 0.15, s * 0.05, s * 0.12, 5, 0.3, d(Color::new(0.55, 0.55, 0.55, 1.0)));
+            if rnd(90) > 0.5 {
+                rock(mb, at(91, 0.9), s * 0.08, 92);
             }
         }
+        Terrain::Tundra => {
+            for i in 0..2u32 {
+                if rnd(i + 60) > 0.35 {
+                    let g = Color::new(0.22, 0.36, 0.30, 1.0);
+                    conifer(mb, at(i * 3, 1.0), s * (0.35 + rnd(i + 3) * 0.2), s, g, rnd(i) * 3.0, d);
+                }
+            }
+            rock(mb, at(20, 1.0), s * (0.08 + rnd(21) * 0.06), 22);
+            tuft(mb, at(30, 1.0), s * 0.12, d(Color::new(0.62, 0.60, 0.45, 1.0)), rnd(31) * 3.0);
+        }
         Terrain::Jungle => {
-            for i in 0..3 {
-                let off = vec3(rnd(i) - 0.5, 0.0, rnd(i + 7) - 0.5) * s * 0.9;
-                let h = s * (0.45 + rnd(i + 3) * 0.3);
-                let q = p + off;
-                mb.cyl(q, s * 0.05, h, 4, d(WOOD));
-                let g = mixc(Color::new(0.10, 0.38, 0.14, 1.0), Color::new(0.25, 0.52, 0.16, 1.0), rnd(i + 5));
-                mb.ball(q + vec3(0.0, h, 0.0), s * (0.22 + rnd(i + 9) * 0.08), d(g));
-                mb.ball(q + vec3(s * 0.12, h * 0.85, s * 0.05), s * 0.16, d(shade_c(g, 1.15)));
+            for i in 0..5u32 {
+                let q = at(i * 3, 1.15);
+                let h = s * (0.45 + rnd(i * 3 + 1) * 0.4);
+                let g = mixc(Color::new(0.08, 0.36, 0.14, 1.0), Color::new(0.22, 0.52, 0.14, 1.0), rnd(i + 5));
+                if rnd(i + 70) < 0.35 {
+                    // пальма: тонкий ствол и веер листьев
+                    let top = q + vec3(0.0, h * 1.1, 0.0);
+                    mb.beam(q - vec3(0.0, 0.5, 0.0), top, s * 0.05, d(Color::new(0.45, 0.36, 0.24, 1.0)));
+                    for l in 0..5 {
+                        let a = l as f32 * 1.256 + rnd(i) * 3.0;
+                        let tip = top + vec3(a.cos() * s * 0.3, -s * 0.1, a.sin() * s * 0.3);
+                        let side = vec3(-a.sin(), 0.0, a.cos()) * s * 0.06;
+                        mb.tri(top, tip + side, tip - side, d(shade_c(g, 1.1)));
+                        mb.tri(top, tip - side, tip + side, d(g));
+                    }
+                } else {
+                    broadleaf(mb, q, h, s, g, rnd(i + 50) * 3.0, 3, d);
+                }
             }
         }
         Terrain::Hills => {
-            let g = mixc(Color::new(0.52, 0.50, 0.30, 1.0), Color::new(0.42, 0.48, 0.26, 1.0), rnd(1));
-            mb.cone(p, s * 0.62, s * 0.15, s * (0.28 + rnd(2) * 0.12), 7, rnd(3) * 3.0, d(g));
-            if rnd(4) > 0.5 {
-                mb.cone(p + vec3(s * 0.3, 0.0, s * 0.25), s * 0.35, s * 0.08, s * 0.18, 6, 1.0, d(shade_c(g, 1.08)));
+            let g = mixc(Color::new(0.50, 0.53, 0.30, 1.0), Color::new(0.58, 0.55, 0.33, 1.0), rnd(1));
+            let q = at(2, 0.4);
+            mb.blob(q - vec3(0.0, 0.6, 0.0), s * (0.42 + rnd(3) * 0.12), s * (0.22 + rnd(4) * 0.1), rnd(5) * 3.0, d(g));
+            for i in 0..2u32 {
+                if rnd(i + 10) > 0.4 {
+                    rock(mb, at(i + 12, 1.1), s * (0.06 + rnd(i + 14) * 0.06), i + 16);
+                }
             }
+            if rnd(20) > 0.55 {
+                broadleaf(mb, at(21, 1.1), s * 0.4, s, Color::new(0.30, 0.46, 0.20, 1.0), rnd(22) * 3.0, 1, d);
+            }
+            tuft(mb, at(25, 1.1), s * 0.13, d(Color::new(0.55, 0.58, 0.30, 1.0)), rnd(26) * 3.0);
         }
         Terrain::Mountains => {
+            let rock_c = mixc(Color::new(0.46, 0.43, 0.41, 1.0), Color::new(0.56, 0.51, 0.47, 1.0), rnd(2));
+            let snow = Color::new(0.95, 0.96, 0.98, 1.0);
+            let peak = |mb: &mut Mb3, q: Vec3, r: f32, h: f32, rot: f32, c: Color| {
+                // нижний пояс темнее, затем камень, затем снег — тремя ярусами
+                mb.cone(q - vec3(0.0, 0.8, 0.0), r, r * 0.62, h * 0.38 + 0.8, 6, rot, d(shade_c(c, 0.85)));
+                mb.cone(q + vec3(0.0, h * 0.38, 0.0), r * 0.62, r * 0.3, h * 0.3, 6, rot + 0.2, d(c));
+                mb.cone(q + vec3(0.0, h * 0.68, 0.0), r * 0.3, 0.0, h * 0.32, 6, rot + 0.4, d(snow));
+            };
             let h = s * (0.95 + rnd(1) * 0.45);
-            let rock = mixc(Color::new(0.45, 0.43, 0.42, 1.0), Color::new(0.55, 0.50, 0.46, 1.0), rnd(2));
             let rot = rnd(3) * 3.0;
-            mb.cone(p, s * 0.72, 0.0, h, 5, rot, d(rock));
-            // снежная шапка
-            let cap = 0.32;
-            mb.cone(p + vec3(0.0, h * (1.0 - cap), 0.0), s * 0.72 * cap * 1.04, 0.0, h * cap * 1.01, 5, rot, d(Color::new(0.94, 0.95, 0.97, 1.0)));
-            if rnd(4) > 0.4 {
-                let q = p + vec3((rnd(5) - 0.5) * s * 0.7, 0.0, (rnd(6) - 0.5) * s * 0.7);
-                mb.cone(q, s * 0.4, 0.0, h * 0.55, 5, rot + 1.0, d(shade_c(rock, 0.9)));
+            peak(mb, at(4, 0.3), s * 0.72, h, rot, rock_c);
+            if rnd(5) > 0.35 {
+                peak(mb, at(6, 1.0), s * 0.42, h * 0.6, rot + 1.0, shade_c(rock_c, 0.92));
             }
+            rock(mb, at(8, 1.2), s * 0.1, 9);
         }
         Terrain::Swamp => {
-            for i in 0..5 {
-                let q = p + vec3(rnd(i) - 0.5, 0.0, rnd(i + 5) - 0.5) * s * 0.9;
-                mb.beam(q, q + vec3((rnd(i + 2) - 0.5) * 2.0, s * 0.3, 0.0), 0.5, d(Color::new(0.35, 0.45, 0.22, 1.0)));
+            for i in 0..7u32 {
+                let q = at(i, 1.1);
+                let a = rnd(i + 2) * 6.28;
+                mb.beam(q, q + vec3(a.cos() * s * 0.05, s * (0.2 + rnd(i + 4) * 0.15), a.sin() * s * 0.05), s * 0.025, d(Color::new(0.40, 0.48, 0.22, 1.0)));
             }
-            if rnd(9) > 0.5 {
-                mb.cyl(p + vec3(s * 0.2, 0.0, 0.0), s * 0.04, s * 0.4, 4, d(Color::new(0.35, 0.30, 0.25, 1.0)));
+            if rnd(9) > 0.45 {
+                // засохшее дерево
+                let q = at(10, 0.8);
+                let c = d(Color::new(0.36, 0.31, 0.26, 1.0));
+                mb.beam(q, q + vec3(0.0, s * 0.45, 0.0), s * 0.05, c);
+                mb.beam(q + vec3(0.0, s * 0.3, 0.0), q + vec3(s * 0.12, s * 0.42, 0.0), s * 0.03, c);
             }
+            tuft(mb, at(12, 1.0), s * 0.14, d(Color::new(0.45, 0.52, 0.25, 1.0)), rnd(13) * 3.0);
         }
         Terrain::Desert => {
-            if rnd(1) > 0.55 {
-                // кактус
-                let q = p + vec3((rnd(2) - 0.5) * s * 0.6, 0.0, (rnd(3) - 0.5) * s * 0.6);
-                let c = d(Color::new(0.35, 0.52, 0.28, 1.0));
-                mb.cyl(q, s * 0.05, s * 0.4, 6, c);
-                mb.beam(q + vec3(0.0, s * 0.2, 0.0), q + vec3(s * 0.12, s * 0.22, 0.0), s * 0.07, c);
-                mb.beam(q + vec3(s * 0.12, s * 0.2, 0.0), q + vec3(s * 0.12, s * 0.32, 0.0), s * 0.07, c);
-            } else if rnd(4) > 0.4 {
-                mb.cone(p, s * 0.5, s * 0.1, s * 0.12, 6, rnd(5) * 3.0, d(Color::new(0.82, 0.72, 0.48, 1.0)));
+            if rnd(1) > 0.5 {
+                let q = at(2, 0.8);
+                let c = d(Color::new(0.33, 0.52, 0.30, 1.0));
+                let hh = s * (0.3 + rnd(7) * 0.15);
+                mb.cyl(q - vec3(0.0, 0.3, 0.0), s * 0.05, hh, 6, c);
+                mb.beam(q + vec3(0.0, hh * 0.45, 0.0), q + vec3(s * 0.12, hh * 0.5, 0.0), s * 0.06, c);
+                mb.beam(q + vec3(s * 0.12, hh * 0.45, 0.0), q + vec3(s * 0.12, hh * 0.8, 0.0), s * 0.06, c);
+            }
+            if rnd(4) > 0.45 {
+                rock(mb, at(5, 1.1), s * (0.07 + rnd(6) * 0.07), 8);
             }
         }
         Terrain::Plains | Terrain::Steppe => {
-            if rnd(1) > if terrain == Terrain::Plains { 0.55 } else { 0.75 } {
-                let q = p + vec3((rnd(2) - 0.5) * s * 0.7, 0.0, (rnd(3) - 0.5) * s * 0.7);
-                let g = if terrain == Terrain::Plains { Color::new(0.28, 0.48, 0.20, 1.0) } else { Color::new(0.50, 0.50, 0.25, 1.0) };
-                mb.ball(q + vec3(0.0, s * 0.08, 0.0), s * 0.14, d(g));
-                if rnd(4) > 0.6 {
-                    // одинокое дерево
-                    mb.cyl(q + vec3(s * 0.3, 0.0, 0.0), s * 0.04, s * 0.3, 4, d(WOOD));
-                    mb.ball(q + vec3(s * 0.3, s * 0.38, 0.0), s * 0.18, d(shade_c(g, 1.1)));
+            let plains = terrain == Terrain::Plains;
+            let grass = if plains { Color::new(0.38, 0.56, 0.22, 1.0) } else { Color::new(0.64, 0.60, 0.32, 1.0) };
+            for i in 0..3u32 {
+                tuft(mb, at(i * 2 + 40, 1.2), s * (0.09 + rnd(i + 45) * 0.06), d(grass), rnd(i + 48) * 3.0);
+            }
+            if plains && rnd(60) > 0.6 {
+                // полевые цветы
+                for i in 0..4u32 {
+                    let q = at(i + 61, 1.0) + vec3(0.0, s * 0.05, 0.0);
+                    let c = [Color::new(0.95, 0.85, 0.35, 1.0), Color::new(0.92, 0.92, 0.95, 1.0), Color::new(0.78, 0.40, 0.62, 1.0)][(rnd(i + 66) * 2.99) as usize];
+                    mb.blob(q, s * 0.025, s * 0.025, 0.0, d(c));
+                }
+            }
+            if rnd(1) > if plains { 0.6 } else { 0.8 } {
+                let g = if plains { Color::new(0.28, 0.48, 0.18, 1.0) } else { Color::new(0.48, 0.50, 0.24, 1.0) };
+                if rnd(4) > 0.55 {
+                    broadleaf(mb, at(3, 0.9), s * (0.45 + rnd(5) * 0.2), s, g, rnd(6) * 3.0, 2, d);
+                } else {
+                    let q = at(3, 0.9);
+                    mb.blob(q + vec3(0.0, s * 0.04, 0.0), s * 0.14, s * 0.1, rnd(6) * 3.0, d(g));
                 }
             }
         }
         Terrain::Ice => {
-            if rnd(1) > 0.5 {
-                mb.cone(p, s * 0.3, s * 0.12, s * 0.2, 5, rnd(2) * 3.0, d(Color::new(0.85, 0.92, 0.98, 1.0)));
+            if rnd(1) > 0.4 {
+                let q = at(2, 0.9);
+                let c = Color::new(0.82, 0.90, 0.98, 1.0);
+                mb.cone(q - vec3(0.0, 0.4, 0.0), s * 0.2, s * 0.06, s * (0.2 + rnd(3) * 0.25), 5, rnd(2) * 3.0, d(c));
+                mb.cone(q + vec3(s * 0.15, -0.4, s * 0.05), s * 0.12, 0.0, s * 0.18, 5, 0.6, d(shade_c(c, 0.93)));
             }
         }
         Terrain::Water | Terrain::Ocean => {}

@@ -287,14 +287,38 @@ impl MapCache {
                 let e = b3.entry(key).or_default();
                 terrain3(&mut e.0, st, fog, i, h, c);
                 if f > 0 && show_decor {
+                    let hs = HexSurf::new(st, fog, h, c);
+                    let gy = |q: Vec2| hs.at(q);
                     let y = tile_h(t.terrain, f);
                     for k in 0..6 {
                         if t.slots[k] == Slot::Empty {
                             let p = c + slot_centroid(k) * s;
-                            crate::models3d::decor(&mut e.1, t.terrain, crate::view::ground(p, y), s * 0.42, (i * 6 + k) as u32, if f == 1 { 0.62 } else { 1.0 });
+                            crate::models3d::decor(&mut e.1, t.terrain, crate::view::ground(p, y), s * 0.42, (i * 6 + k) as u32, if f == 1 { 0.62 } else { 1.0 }, &gy);
                         }
                     }
                 }
+            }
+            if f == 0 && three {
+                // неразведанное — море облаков над картой
+                let e = b3.entry(key).or_default();
+                let r = |n: i32| (((h.q * 73 + h.r * 151 + n * 37).rem_euclid(101)) as f32) / 101.0;
+                // крупные «гряды» облаков по низкочастотному шуму, чтобы не было однообразной россыпи
+                let big = 0.8 + 0.35 * noise3(c * 0.45, 0.0);
+                let puff = |mb: &mut crate::scene3d::Mb3, q: Vec2, y: f32, rr: f32, ry: f32, col: Color| {
+                    let prof = [(rr, 0.0), (rr * 0.86, ry * 0.52), (rr * 0.48, ry * 0.9), (0.0, ry)];
+                    mb.lathe(crate::view::ground(q, y), &prof, 10, col, false);
+                };
+                let white = Color::new(0.86, 0.89, 0.94, 1.0);
+                let y0 = 7.0 + r(1) * 2.0;
+                let jc = c + vec2(r(30) - 0.5, r(31) - 0.5) * s * 0.55;
+                puff(&mut e.1, jc, y0, s * (0.85 + r(32) * 0.35) * big, s * (0.24 + r(33) * 0.14) * big, white);
+                for n in 0..(1 + (r(34) > 0.55) as i32) {
+                    let a = r(5 + n) * 6.28 + n as f32 * 3.1;
+                    let q = c + vec2(a.cos(), a.sin()) * s * (0.3 + r(9 + n) * 0.25);
+                    let col = shade(white, 0.97 + r(12 + n) * 0.05);
+                    puff(&mut e.1, q, y0 + 1.0, s * (0.5 + r(18 + n) * 0.2) * big, s * (0.42 + r(21 + n) * 0.16) * big, col);
+                }
+                continue;
             }
             if f == 0 {
                 fog_hex(&mut b[if three { Layer::Fog } else { Layer::Base } as usize], c, s, h);
@@ -331,8 +355,10 @@ impl MapCache {
             }
             if grid && t.terrain != Terrain::Water {
                 for k in 0..6 {
-                    b[Layer::Spokes as usize].line(c, c + corner(k) * s, px, Color::new(0.0, 0.0, 0.0, 0.09));
-                    b[Layer::Lines as usize].line(c + corner(k) * s, c + corner(k + 1) * s, px, Color::new(0.0, 0.0, 0.0, 0.16));
+                    if !three {
+                        b[Layer::Spokes as usize].line(c, c + corner(k) * s, px, Color::new(0.0, 0.0, 0.0, 0.09));
+                    }
+                    b[Layer::Lines as usize].line(c + corner(k) * s, c + corner(k + 1) * s, px, Color::new(0.0, 0.0, 0.0, if three { 0.07 } else { 0.16 }));
                 }
             }
             // прибой: светлая кромка воды у суши
@@ -585,43 +611,201 @@ fn jitter(p: Vec2) -> f32 {
     0.965 + (x - x.floor()) * 0.07
 }
 
-/// Рельеф клетки: ровная середина на своей высоте, края плавно сходятся к соседям.
+/// Амплитуда мелкого рельефа (бугры, дюны, склоны) по типу местности.
+fn tile_amp(t: Terrain, fog: u8) -> f32 {
+    if fog == 0 {
+        return 0.0;
+    }
+    match t {
+        Terrain::Mountains => 3.2,
+        Terrain::Hills => 1.8,
+        Terrain::Desert => 0.9,
+        Terrain::Ocean => 2.5,
+        Terrain::Water => 1.6,
+        Terrain::Ice => 0.7,
+        Terrain::Forest | Terrain::Jungle | Terrain::Tundra => 0.55,
+        Terrain::Swamp => 0.15,
+        _ => 0.25,
+    }
+}
+
+/// Палитра 3D-карты: основной и «вторичный» тон (пятна сухой травы, светлого песка и т. п.).
+fn palette3(t: Terrain) -> (Color, Color) {
+    let c = |r: f32, g: f32, b: f32| Color::new(r, g, b, 1.0);
+    match t {
+        Terrain::Plains => (c(0.45, 0.62, 0.27), c(0.60, 0.65, 0.31)),
+        Terrain::Forest => (c(0.26, 0.43, 0.19), c(0.34, 0.47, 0.20)),
+        Terrain::Jungle => (c(0.16, 0.39, 0.17), c(0.24, 0.47, 0.18)),
+        Terrain::Hills => (c(0.52, 0.55, 0.31), c(0.63, 0.56, 0.36)),
+        Terrain::Mountains => (c(0.50, 0.47, 0.44), c(0.40, 0.38, 0.37)),
+        Terrain::Desert => (c(0.85, 0.72, 0.47), c(0.91, 0.80, 0.56)),
+        Terrain::Steppe => (c(0.69, 0.66, 0.37), c(0.60, 0.62, 0.33)),
+        Terrain::Tundra => (c(0.57, 0.61, 0.51), c(0.66, 0.66, 0.58)),
+        Terrain::Swamp => (c(0.33, 0.42, 0.26), c(0.27, 0.36, 0.25)),
+        Terrain::Ice => (c(0.90, 0.94, 0.98), c(0.80, 0.88, 0.95)),
+        Terrain::Water => (c(0.20, 0.42, 0.48), c(0.22, 0.45, 0.50)),
+        Terrain::Ocean => (c(0.10, 0.28, 0.38), c(0.12, 0.30, 0.40)),
+    }
+}
+
+/// Гладкий шум мира в [-1, 1]; по X периодичен с шириной глобуса, чтобы шов не рвался.
+fn noise3(p: Vec2, wrap: f32) -> f32 {
+    let kx = |f: f32| if wrap > 0.0 { (wrap * f / std::f32::consts::TAU).round().max(1.0) * std::f32::consts::TAU / wrap } else { f };
+    let (x, y) = (p.x, p.y);
+    let a = (x * kx(0.061) + (y * 0.047).sin() * 1.7).sin() * (y * 0.067 + (x * kx(0.023)).sin() * 1.3).cos();
+    let b = (x * kx(0.137) + y * 0.071 + 1.3).sin() * (y * 0.151 - (x * kx(0.051)).cos()).sin();
+    let c = (x * kx(0.29) - y * 0.21 + 0.7).sin() * (y * 0.33 + x * kx(0.11)).cos();
+    a * 0.55 + b * 0.30 + c * 0.15
+}
+
+fn smooth01(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Поверхность одной клетки: высота в любой точке (общая для сетки рельефа и для объектов).
+struct HexSurf {
+    c: Vec2,
+    my: f32,
+    amp: f32,
+    nb: [f32; 6],
+    namp: [f32; 6],
+    wrap: f32,
+}
+
+const INNER: f32 = 0.55;
+
+impl HexSurf {
+    fn new(st: &GameState, fog: &[u8], h: Hex, c: Vec2) -> Self {
+        let wrap = if st.map.wrap { st.map.width as f32 * HEX * 3f32.sqrt() } else { 0.0 };
+        let f = st.map.index(h).map_or(0, |i| fog.get(i).copied().unwrap_or(2));
+        let t = st.map.index(h).map(|i| st.map.tiles[i].terrain);
+        let (my, amp) = match t {
+            Some(t) => (tile_h(t, f), tile_amp(t, f)),
+            None => (-16.0, 0.0),
+        };
+        let mut nb = [0.0; 6];
+        let mut namp = [0.0; 6];
+        for k in 0..6 {
+            let n = edge_neighbor(h, k);
+            match st.map.index(n) {
+                Some(j) => {
+                    let fj = fog.get(j).copied().unwrap_or(2);
+                    nb[k] = tile_h(st.map.tiles[j].terrain, fj);
+                    namp[k] = tile_amp(st.map.tiles[j].terrain, fj);
+                }
+                None => nb[k] = if f == 0 { 0.0 } else { -16.0 },
+            }
+        }
+        HexSurf { c, my, amp, nb, namp, wrap }
+    }
+
+    /// Высота в точке сектора k с барицентрикой: r — доля к краю (0..1), t — вдоль края (0..1).
+    fn at_rt(&self, k: usize, r: f32, t: f32, p: Vec2) -> f32 {
+        let (k1, kp) = ((k + 1) % 6, (k + 5) % 6);
+        let edge = |me: f32, v: &[f32; 6]| {
+            let hk = (me + v[kp] + v[k]) / 3.0;
+            let hk1 = (me + v[k] + v[k1]) / 3.0;
+            let hm = (me + v[k]) * 0.5;
+            if t < 0.5 { hk + (hm - hk) * t * 2.0 } else { hm + (hk1 - hm) * (t - 0.5) * 2.0 }
+        };
+        let w = smooth01((r - INNER) / (1.0 - INNER));
+        let base = self.my + (edge(self.my, &self.nb) - self.my) * w;
+        let amp = self.amp + (edge(self.amp, &self.namp) - self.amp) * w;
+        base + amp * noise3(p, self.wrap)
+    }
+
+    /// Сектор и барицентрика точки p.
+    fn locate(&self, p: Vec2) -> (usize, f32, f32) {
+        let d = (p - self.c) / HEX;
+        let ang = d.y.atan2(d.x).to_degrees() + 30.0;
+        let k = (ang.rem_euclid(360.0) / 60.0).floor() as usize % 6;
+        let (a, b) = (corner(k), corner(k + 1));
+        // d = u*a + v*b
+        let det = a.x * b.y - a.y * b.x;
+        let u = (d.x * b.y - d.y * b.x) / det;
+        let v = (a.x * d.y - a.y * d.x) / det;
+        let r = (u + v).max(0.0);
+        let t = if r > 1e-4 { v / r } else { 0.5 };
+        (k, r.min(1.0), t.clamp(0.0, 1.0))
+    }
+
+    fn at(&self, p: Vec2) -> f32 {
+        let (k, r, t) = self.locate(p);
+        self.at_rt(k, r, t, p)
+    }
+}
+
+/// Высота земли в мировой точке (для зданий и войск), без учёта воды.
+pub fn ground_y(st: &GameState, fog: &[u8], p: Vec2) -> f32 {
+    let h = Hex::from_pixel(p.x, p.y, HEX);
+    HexSurf::new(st, fog, h, hex_center(h)).at(p)
+}
+
+/// Рельеф клетки: сетка по 9 граней на сектор, мелкие бугры по шуму, цвет плавно перетекает
+/// в соседние ландшафты, крутые склоны — камень.
 fn terrain3(mb: &mut crate::scene3d::Mb3, st: &GameState, fog: &[u8], i: usize, h: Hex, c: Vec2) {
+    const N: usize = 3;
     let s = HEX;
     let t = &st.map.tiles[i];
     let f = fog.get(i).copied().unwrap_or(2);
-    let my = tile_h(t.terrain, f);
-    let hn = |n: Hex| -> f32 {
-        match st.map.index(n) {
-            Some(j) => tile_h(st.map.tiles[j].terrain, fog.get(j).copied().unwrap_or(2)),
-            // за краем карты — открытый океан (если сама клетка не в тумане)
-            None => if f == 0 { 0.0 } else { -16.0 },
-        }
-    };
-    let nb: [f32; 6] = std::array::from_fn(|k| hn(edge_neighbor(h, k)));
-    let base = if f == 0 { Color::new(0.10, 0.12, 0.15, 1.0) } else { terrain_color(t.terrain) };
-    let col = |p: Vec2, y: f32| shade(surface(base, y), jitter(p));
-    let inner = 0.62;
-    let v = |p: Vec2, y: f32| crate::view::ground(p, y);
+    let hs = HexSurf::new(st, fog, h, c);
+    let wet = |t: Terrain| matches!(t, Terrain::Water | Terrain::Ocean);
+    let (pal, pal2) = palette3(t.terrain);
+    let rock = Color::new(0.47, 0.44, 0.41, 1.0);
+    let dark = Color::new(0.64, 0.70, 0.78, 1.0);
+    let nbc: [Option<(Color, Color)>; 6] = std::array::from_fn(|k| {
+        let j = st.map.index(edge_neighbor(h, k))?;
+        let tj = st.map.tiles[j].terrain;
+        (fog.get(j).copied().unwrap_or(2) > 0 && !wet(tj) && !wet(t.terrain)).then(|| palette3(tj))
+    });
     for k in 0..6 {
-        let (k1, kp) = ((k + 1) % 6, (k + 5) % 6);
-        let ck = c + corner(k) * s;
-        let ck1 = c + corner(k1) * s;
-        let mid = (ck + ck1) * 0.5;
-        let ik = c + corner(k) * s * inner;
-        let ik1 = c + corner(k1) * s * inner;
-        // угол k общий с соседями за рёбрами k-1 и k
-        let hk = (my + nb[kp] + nb[k]) / 3.0;
-        let hk1 = (my + nb[k] + nb[k1]) / 3.0;
-        let hm = (my + nb[k]) * 0.5;
-        let cc = v(c, my);
-        let (a, b) = (v(ik, my), v(ik1, my));
-        mb.tri(cc, b, a, col((c + ik + ik1) / 3.0, my));
-        let (pk, pm, pk1) = (v(ck, hk), v(mid, hm), v(ck1, hk1));
-        let ya = |p: Vec3| p.y;
-        mb.tri(a, pm, pk, col((ik + mid + ck) / 3.0, (my + hm + hk) / 3.0));
-        mb.tri(a, b, pm, col((ik + ik1 + mid) / 3.0, (my * 2.0 + hm) / 3.0));
-        mb.tri(b, pk1, pm, col((ik1 + ck1 + mid) / 3.0, (my + ya(pk1) + hm) / 3.0));
+        let ck = corner(k) * s;
+        let ck1 = corner(k + 1) * s;
+        let pt = |a: usize, b: usize| -> Vec3 {
+            let p = c + ck * (a as f32 / N as f32) + ck1 * (b as f32 / N as f32);
+            let r = (a + b) as f32 / N as f32;
+            let tt = if a + b > 0 { b as f32 / (a + b) as f32 } else { 0.5 };
+            crate::view::ground(p, hs.at_rt(k, r, tt, p))
+        };
+        let mut face = |p0: Vec3, p1: Vec3, p2: Vec3| {
+            let cen = (p0 + p1 + p2) / 3.0;
+            let cp = vec2(cen.x, cen.z);
+            let col = if f == 0 {
+                dark
+            } else {
+                // пятна второго тона и лёгкий шум яркости
+                let patch = smooth01(noise3(cp * 0.55 + vec2(91.0, 17.0), 0.0) * 1.4 + 0.5);
+                let mut col = mix(pal, pal2, patch);
+                // переход к соседу у края
+                let r = (cp - c).length() / s;
+                if let Some((nc, nc2)) = nbc[k] {
+                    let w = smooth01((r - 0.6) / 0.45) * 0.5;
+                    col = mix(col, mix(nc, nc2, patch), w);
+                }
+                // крутизна: камень на склонах
+                let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+                let steep = smooth01((0.93 - n.y.abs()) / 0.18);
+                if !wet(t.terrain) {
+                    col = mix(col, rock, steep * 0.75);
+                }
+                // снег на вершинах гор и ледников
+                if cen.y > 4.6 {
+                    col = mix(col, Color::new(0.95, 0.96, 0.98, 1.0), smooth01((cen.y - 4.6) / 1.2) * (1.0 - steep * 0.6));
+                }
+                shade(surface(col, cen.y), 1.0 + (jitter(cp) - 1.0) * 0.35)
+            };
+            mb.tri(p0, p1, p2, col);
+        };
+        for a in 0..N {
+            for b in 0..N - a {
+                // «верхний» треугольник; порядок обхода — гранью вверх
+                face(pt(a, b), pt(a, b + 1), pt(a + 1, b));
+                if a + b + 2 <= N {
+                    face(pt(a + 1, b), pt(a, b + 1), pt(a + 1, b + 1));
+                }
+            }
+        }
     }
 }
 

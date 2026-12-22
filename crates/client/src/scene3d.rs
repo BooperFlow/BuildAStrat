@@ -241,6 +241,31 @@ impl Mb3 {
         self.quad(b + corners[0], b + corners[3], b + corners[2], b + corners[1], col);
     }
 
+
+    /// Гранёный «камень/крона»: огранённый эллипсоид из 24 граней, верх светлее низа.
+    pub fn blob(&mut self, c: Vec3, r: f32, ry: f32, rot: f32, col: Color) {
+        let ring = |rr: f32, y: f32, k: usize, off: f32| {
+            let a = rot + off + k as f32 / 6.0 * std::f32::consts::TAU;
+            c + vec3(a.cos() * rr, y, a.sin() * rr)
+        };
+        let top = c + vec3(0.0, ry, 0.0);
+        let bot = c + vec3(0.0, -ry * 0.55, 0.0);
+        let (hi, lo) = (shade_c(col, 1.12), shade_c(col, 0.86));
+        let o = std::f32::consts::PI / 6.0;
+        for k in 0..6 {
+            let (a, b) = (ring(r * 0.72, ry * 0.5, k, 0.0), ring(r * 0.72, ry * 0.5, k + 1, 0.0));
+            let (m, n) = (ring(r, -ry * 0.1, k, o), ring(r, -ry * 0.1, k + 1, o));
+            self.tri(a, top, b, hi);
+            self.tri(a, b, m, col);
+            self.tri(m, n, bot, lo);
+        }
+        // зазоры между кольцами закрывают нижние треугольники соседних секторов
+        for k in 0..6 {
+            let a = ring(r * 0.72, ry * 0.5, k, 0.0);
+            let (pm, m) = (ring(r, -ry * 0.1, k + 5, o), ring(r, -ry * 0.1, k, o));
+            self.tri(a, m, pm, shade_c(col, 0.95));
+        }
+    }
     /// Шестиугольная плита (основание здания, площадка).
     pub fn hex_slab(&mut self, base: Vec3, r: f32, h: f32, col: Color) {
         self.cone(base, r, r, h, 6, std::f32::consts::PI / 6.0, col);
@@ -304,8 +329,8 @@ void main() {
     float hemi = 0.5 + 0.5 * n.y;
     vec3 c = color0.rgb / 255.0;
     // небо — холодный свет сверху, отражённый от земли — тёплый снизу, солнце — тёплое
-    vec3 amb = mix(vec3(0.30, 0.27, 0.24), vec3(0.50, 0.56, 0.66), hemi);
-    vec3 lit = c * (amb + vec3(1.0, 0.93, 0.80) * d * 0.72);
+    vec3 amb = mix(vec3(0.33, 0.29, 0.25), vec3(0.50, 0.57, 0.70), hemi);
+    vec3 lit = c * (amb + vec3(1.0, 0.91, 0.76) * d * 0.78);
     // мягкий блик сверху для объёма
     vec3 v = normalize(eye - p);
     float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.12;
@@ -320,8 +345,16 @@ precision mediump float;
 varying lowp vec4 col;
 varying mediump float fog;
 uniform vec4 fogcol;
+// цветокоррекция: чуть насыщеннее, мягкий S-контраст, тёплый оттенок
+vec3 grade(vec3 c) {
+    float l = dot(c, vec3(0.299, 0.587, 0.114));
+    c = mix(vec3(l), c, 1.12);
+    c = clamp(c, 0.0, 1.0);
+    c = mix(c, c * c * (3.0 - 2.0 * c), 0.22);
+    return c * vec3(1.02, 1.0, 0.97);
+}
 void main() {
-    gl_FragColor = vec4(mix(col.rgb, fogcol.rgb, fog), col.a);
+    gl_FragColor = vec4(grade(mix(col.rgb, fogcol.rgb, fog)), col.a);
 }
 "#;
 
@@ -358,6 +391,14 @@ uniform vec4 haze;
 uniform vec3 sun;
 uniform float time;
 uniform vec4 fogcol;
+// цветокоррекция: чуть насыщеннее, мягкий S-контраст, тёплый оттенок
+vec3 grade(vec3 c) {
+    float l = dot(c, vec3(0.299, 0.587, 0.114));
+    c = mix(vec3(l), c, 1.12);
+    c = clamp(c, 0.0, 1.0);
+    c = mix(c, c * c * (3.0 - 2.0 * c), 0.22);
+    return c * vec3(1.02, 1.0, 0.97);
+}
 void main() {
     // несколько бегущих волн дают нормаль поверхности
     vec2 p = mod(wp, 6283.0);
@@ -379,7 +420,7 @@ void main() {
     float dif = max(dot(n, sun), 0.0);
     c = c * (0.75 + 0.3 * dif) + vec3(1.0, 0.95, 0.85) * spec;
     float a = 0.80 + fres * 0.18;
-    gl_FragColor = vec4(mix(c, fogcol.rgb, fog), a);
+    gl_FragColor = vec4(grade(mix(c, fogcol.rgb, fog)), a);
 }
 "#;
 

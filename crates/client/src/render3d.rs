@@ -28,14 +28,6 @@ const UK: f32 = 2.3;
 const DEEP: Color = Color::new(0.07, 0.17, 0.26, 1.0);
 
 impl App {
-    /// Высота поверхности (с водой) в центре клетки.
-    fn surface_y(&self, st: &GameState, h: Hex, fog: &[u8]) -> f32 {
-        match st.map.index(h) {
-            Some(i) => tile_h(st.map.tiles[i].terrain, fog[i]).max(WATER_LEVEL),
-            None => WATER_LEVEL,
-        }
-    }
-
     /// Мировая точка ближайшей к камере копии (глобус).
     fn near_copy(&self, p: Vec2) -> Vec2 {
         let mut p = p;
@@ -117,6 +109,7 @@ impl App {
         let mut mb = Mb3::default();
         let mut badges: Vec<(Vec2, &buildastrat_core::Unit, f32)> = Vec::new();
         let mut marks: Vec<(Vec2, f32, u32, u32)> = Vec::new(); // (точка, высота, id здания, стройка)
+        let gy = |p: Vec2| crate::mapcache::ground_y(st, &fog, p).max(WATER_LEVEL);
         // руины разрушенных мэрий
         for pl in &st.players {
             let Some(rh) = pl.old_capital else { continue };
@@ -124,9 +117,8 @@ impl App {
                 if st.map.tiles[i].slots.iter().any(|x| matches!(x, Slot::Building(_))) {
                     continue;
                 }
-                let y = tile_h(st.map.tiles[i].terrain, fog[i]).max(WATER_LEVEL);
                 let mk = mb.mark();
-                m3::ruins(&mut mb, ground(c, y), BK * 1.4, rgb(pl.color), time);
+                m3::ruins(&mut mb, ground(c, gy(c)), BK * 1.4, rgb(pl.color), time);
                 if fog[i] == 1 {
                     mb.dim_since(mk, 0.6);
                 }
@@ -141,9 +133,9 @@ impl App {
                     let col = rgb(st.players[b.owner as usize].color);
                     let mk = mb.mark();
                     if b.kind == BuildingKind::CityHall {
-                        m3::city_hall(&mut mb, ground(c, y), BK * 1.6, col, time);
+                        m3::city_hall(&mut mb, ground(c, gy(c)), BK * 1.6, col, time);
                     } else {
-                        m3::town(&mut mb, ground(c, y), BK * 1.5, col, time, b.id);
+                        m3::town(&mut mb, ground(c, gy(c)), BK * 1.5, col, time, b.id);
                     }
                     if dim {
                         mb.dim_since(mk, 0.6);
@@ -166,20 +158,20 @@ impl App {
                         let rot = face + std::f32::consts::PI + (b.id % 3) as f32 * 0.0;
                         if b.building > 0 {
                             // стройка: фундамент, леса и кран
-                            mb.hex_slab(ground(p, y), 7.5 * BK, 0.6, Color::new(0.62, 0.60, 0.56, 1.0));
+                            mb.hex_slab(ground(p, gy(p)), 7.5 * BK, 0.6, Color::new(0.62, 0.60, 0.56, 1.0));
                             let hgt = 3.0 + 5.0 / (b.building as f32 + 1.0);
-                            m3::scaffold(&mut mb, ground(p, y + 0.6), BK * 0.75, hgt * 1.4);
+                            m3::scaffold(&mut mb, ground(p, gy(p) + 0.6), BK * 0.75, hgt * 1.4);
                         } else {
-                            m3::building(&mut mb, b.kind, ground(p, y), rot, BK, col, time, b.id);
+                            m3::building(&mut mb, b.kind, ground(p, gy(p)), rot, BK, col, time, b.id);
                         }
                         if dim {
                             mb.dim_since(mk, 0.6);
                         }
                         let max = b.kind.def().hp;
                         if detail && b.hp * 2 < max && b.building == 0 {
-                            m3::fire(&mut mb, ground(p, y + 3.0), BK, time, b.id);
+                            m3::fire(&mut mb, ground(p, gy(p) + 3.0), BK, time, b.id);
                         }
-                        marks.push((p, y, id, b.building.into()));
+                        marks.push((p, gy(p), id, b.building.into()));
                     }
                     Slot::Unit(id) => {
                         let Some(u) = st.units.get(&id) else { continue };
@@ -201,7 +193,7 @@ impl App {
                             }
                             None => (p, face),
                         };
-                        let uy = if u.kind.def().naval { WATER_LEVEL } else { y };
+                        let uy = if u.kind.def().naval { WATER_LEVEL } else { gy(pp) };
                         let col = rgb(st.players[u.owner as usize].color);
                         let bob = if u.kind.def().naval { (time * 1.3 + id as f32).sin() * 0.25 } else { 0.0 };
                         m3::unit(&mut mb, u.kind, ground(pp, uy + bob), rot, UK, col, time);
@@ -228,7 +220,7 @@ impl App {
                     let d = self.near_copy(vec2(gx, gy) * HEX) - p;
                     d.y.atan2(d.x)
                 }).unwrap_or(0.0);
-                let uy = if u.kind.def().naval { WATER_LEVEL } else { self.surface_y(st, u.hex, &fog) };
+                let uy = if u.kind.def().naval { WATER_LEVEL } else { gy(p) };
                 m3::unit(&mut mb, u.kind, ground(p, uy), rot, UK, rgb(st.players[u.owner as usize].color), time);
                 badges.push((p, u, uy));
             }
@@ -252,8 +244,8 @@ impl App {
                 let d = b - a;
                 let rot = if d.length() > 0.1 { d.y.atan2(d.x) } else { 0.0 };
                 let kind = if cv.sea { 2 } else if cv.rail { 1 } else { 0 };
-                let y = if cv.sea { WATER_LEVEL } else { self.surface_y(st, cv.hex(), &fog) };
-                m3::vehicle(&mut mb, kind, ground(p, y + 0.3), rot, 1.3, rgb(st.players[cv.owner as usize].color));
+                let y = if cv.sea { WATER_LEVEL } else { gy(p) };
+                m3::vehicle(&mut mb, kind, ground(p, gy(p) + 0.3), rot, 1.3, rgb(st.players[cv.owner as usize].color));
                 let main = buildastrat_core::defs::Material::ALL.into_iter().max_by_key(|m| cv.cargo.get(*m));
                 if let Some(m) = main.filter(|m| cv.cargo.get(*m) > 0) {
                     cargo_marks.push((p, y + 7.0, m));
